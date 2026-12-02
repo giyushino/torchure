@@ -4,10 +4,11 @@ A training stack for transformer language models, written in plain PyTorch.
 
 Most LLM training code builds on large frameworks: Megatron, DeepSpeed,
 Accelerate, or PyTorch's own `torch.distributed` sharding APIs. torchure
-implements those pieces itself: the device mesh, the collectives, and data,
-fully sharded, tensor and expert parallelism. Each one is small enough to
-read, and each is tested against PyTorch's own version. The only runtime
-dependencies are `torch`, `numpy`, `tokenizers` and `pyarrow`.
+implements those pieces itself: the device mesh, the collectives, and four
+kinds of parallelism (data, fully sharded data, tensor and expert). Each one
+is small enough to read, and each is tested against PyTorch's own version.
+The only runtime dependencies are `torch`, `numpy`, `tokenizers` and
+`pyarrow`.
 
 It's meant for:
 
@@ -22,7 +23,7 @@ It's meant for:
 | | |
 |---|---|
 | **Models** | Qwen3 (dense), OLMo 3 (sliding-window attention), and a Kimi-style mixture-of-experts model with linear attention |
-| **Experimental** | A masked-diffusion LM (`qwen3_diffusion_climbmix.json`, sampled with `torchure.inference.diffusion_generate`), a looped transformer (`looped_qwen3_climbmix.json`), and a Qwen3 + SigLIP VLM on COCO captions (`qwen3_vl_coco.json`, needs `uv sync --extra vision`). See `notes/EXPERIMENTAL_ARCHS.md` |
+| **Experimental** | A masked-diffusion LM, a looped transformer, and a Qwen3 + SigLIP VLM (see [Configs](#configs) and `notes/EXPERIMENTAL_ARCHS.md`) |
 | **Parallelism** | DDP, FSDP (a from-scratch FSDP2), HSDP, tensor + sequence parallel, expert parallel, freely combined on one device mesh |
 | **Data** | Streams datasets straight from the Hugging Face Hub, HTTP or local disk (jsonl, parquet, pre-tokenized shards) and tokenizes on the fly, so there's no preprocessing step. Weighted mixes of several datasets whose weights can change over training |
 | **Training** | bf16, fused linear + cross-entropy loss, `torch.compile`, activation checkpointing, document masking, WSD/cosine schedules, optional wandb logging |
@@ -35,7 +36,7 @@ You need Python 3.14, [uv](https://docs.astral.sh/uv/), and an NVIDIA GPU.
 
 ```bash
 git clone <this repo> && cd torchure
-uv sync                      # or: uv sync --extra wandb
+uv sync                      # extras: --extra wandb (logging), --extra vision (the VLM)
 ```
 
 > **Driver note:** torch is installed from PyTorch's CUDA 13.2 index, which
@@ -99,6 +100,9 @@ Starting points:
 | `qwen3_dense_mix_smoke.json` | a two-dataset mix whose weights change over training |
 | `olmo3_7b_dolma.json` | OLMo 3 7B |
 | `kimi_k31_4b_climbmix_fsdp_ep.json` | 4B mixture-of-experts with FSDP + expert parallel |
+| `qwen3_diffusion_climbmix.json` | experimental: masked-diffusion LM, sampled with `torchure.inference.diffusion_generate` |
+| `looped_qwen3_climbmix.json` | experimental: looped transformer |
+| `qwen3_vl_coco.json` | experimental: Qwen3 + SigLIP VLM on COCO captions (needs `uv sync --extra vision`) |
 
 ## Performance
 
@@ -150,15 +154,19 @@ types, the MoE work, and the data loader design.
 torchure/
   core/          device mesh, collectives, a minimal DTensor, grad clipping
   parallelism/   ddp, fsdp2, tensor parallel (+ comm overlap), expert parallel
-  models/        qwen3, olmo3, kimi_k31, shared layers and moe
-  dataloader/    streaming sources, mixing, packing, prefetch
+  models/        qwen3, olmo3, kimi_k31, looped, vlm, shared layers and moe
+  dataloader/    streaming sources, mixing, token shards, prefetch
   checkpoint/    sharded, async, reshardable checkpoints
+  objectives/    autoregressive and masked-diffusion objectives
   loss/          cross entropy and fused linear + cross entropy
+  optimizer/     optimizer and lr schedule builders
   train/         entrypoint, trainer
   profiling/     comm / compute overlap profiler
-  inference/     export, perplexity, chat
+  inference/     export, perplexity, chat, diffusion sampling
+  config.py      config loading, inheritance and validation
 configs/         run configs
 mixes/           data mix scripts
+scripts/         Modal launcher and sweeps, torchtitan comparison recipe
 tests/           standalone test scripts
 notes/           design notes, benchmarks, roadmap
 ```
@@ -174,7 +182,8 @@ uv run tests/tensor_parallel.py
 uv run tests/sharded_checkpoint.py
 ```
 
-`.github/workflows/ci.yml` has the full list CI runs.
+`.github/workflows/ci.yml` has the full list CI runs. `tests/fused_linear_ce.py`
+needs CUDA, so it isn't in CI. Lint with `uvx ruff@0.14.0 check .`.
 
 ## License
 
