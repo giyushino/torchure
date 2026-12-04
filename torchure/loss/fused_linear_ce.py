@@ -19,7 +19,19 @@ import torch
 from torchure.core.collective import all_reduce
 
 
-@torch.compile(dynamic=False)
+_COMPILED: dict = {}
+
+
+def _compiled(fn, device: torch.device):
+    """`fn` compiled (once) on cuda, as is on cpu."""
+    if device.type != "cuda":
+        return fn
+    if fn not in _COMPILED:
+        _COMPILED[fn] = torch.compile(fn, dynamic=False)
+    return _COMPILED[fn]
+
+
+# compiled on cuda, as is on cpu (see _compiled)
 def _chunk_fwd(
     hidden: torch.Tensor,      # (C, D) activation dtype (bf16 under autocast)
     weight: torch.Tensor,      # (V, D) pre-cast to hidden.dtype
@@ -101,16 +113,21 @@ class _FusedLinearCE(torch.autograd.Function):
 
         for s in range(0, N, chunk_size):
             e = min(s + chunk_size, N)
-            chunk_loss, gh, grad_logits = _chunk_fwd(hidden[s:e], w, labels[s:e], row_weight[s:e])
+            chunk_loss, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
+                hidden[s:e], w, labels[s:e], row_weight[s:e]
+            )
             loss_sum += chunk_loss
             grad_hidden[s:e] = gh
-            if grad_weight is not None:
+            if grad_weight is not None and hidden.is_cuda:
                 # bf16 GEMM accumulating straight into the fp32 buffer: no
                 # per-chunk bf16 (V, D) partial and no lossy rounding
                 torch.addmm(
                     grad_weight, grad_logits.t(), hidden[s:e],
                     out_dtype=torch.float32, out=grad_weight,
                 )
+            elif grad_weight is not None:
+                # the out_dtype overload is cuda-only
+                grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
             # otherwise it stays alive through the next chunk, at peak memory
             del grad_logits
 
@@ -160,18 +177,6 @@ def _vp_grads(logits, lse, target, row_weight, safe, owned, weight):
     return loss_sum, grad_logits @ weight, grad_logits
 
 
-_VP_COMPILED: dict = {}
-
-
-def _vp(fn, device: torch.device):
-    """`fn` compiled (once) on cuda, as is on cpu."""
-    if device.type != "cuda":
-        return fn
-    if fn not in _VP_COMPILED:
-        _VP_COMPILED[fn] = torch.compile(fn, dynamic=False)
-    return _VP_COMPILED[fn]
-
-
 class _VocabParallelFusedLinearCE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights):
@@ -196,13 +201,13 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
             owned = owned_all[s:e].float()
             safe = safe_all[s:e]
 
-            logits, row_max = _vp(_vp_logits, device)(hidden[s:e], w)
+            logits, row_max = _compiled(_vp_logits, device)(hidden[s:e], w)
             all_reduce(row_max, mesh, axis, "max")
-            stats = _vp(_vp_stats, device)(logits, row_max, safe, owned)
+            stats = _compiled(_vp_stats, device)(logits, row_max, safe, owned)
             all_reduce(stats, mesh, axis, "sum")
             lse = row_max + torch.log(stats[0])
 
-            chunk_loss, gh, grad_logits = _vp(_vp_grads, device)(
+            chunk_loss, gh, grad_logits = _compiled(_vp_grads, device)(
                 logits, lse, stats[1], row_weight, safe, owned, w
             )
             loss_sum += chunk_loss

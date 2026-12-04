@@ -12,8 +12,6 @@ from datetime import datetime
 
 import torch
 import torch.nn as nn
-from tokenizers import Tokenizer
-
 from torchure.checkpoint.checkpointer import Checkpointer, ShardLayout
 from torchure.core.collective import all_reduce
 from torchure.core.grad_helper import clip_grad_norm
@@ -32,7 +30,7 @@ from torchure.parallelism.expert_parallel import EP
 from torchure.parallelism.fsdp2 import FSDP
 from torchure.parallelism.pipeline_parallel import PP
 from torchure.parallelism.tensor_parallel import TP
-from torchure.utils import checkpoint_dir, debug_time
+from torchure.utils import checkpoint_dir, debug_time, load_tokenizer
 
 try:
     import wandb
@@ -74,8 +72,13 @@ class Trainer:
         torch.manual_seed(self.seed)
 
         self.benchmark = benchmark
-        self.device = torch.device(f"cuda:{local_rank}")
-        torch.cuda.set_device(local_rank)
+        # no cuda: the whole run on cpu in fp32 (no autocast), launched over
+        # gloo. far too slow to train anything real; it is how the tests run
+        # a mesh through the trainer without gpus (tests/trainer.py)
+        self.on_cuda = torch.cuda.is_available()
+        self.device = torch.device(f"cuda:{local_rank}" if self.on_cuda else "cpu")
+        if self.on_cuda:
+            torch.cuda.set_device(local_rank)
         self.mesh = self._build_mesh()
         self.dp_size = self.mesh.size("dp")
         # the mesh drops size-1 axes, default to 1
@@ -97,7 +100,7 @@ class Trainer:
         self.pp: PP | None = None
 
         self.ignore_index = self.config["objective"]["config"]["ignore_index"]
-        self.tokenizer = Tokenizer.from_pretrained(self.config["data"]["tokenizer"])
+        self.tokenizer = load_tokenizer(self.config["data"]["tokenizer"])
 
         self.model = self._build_model()
         self.model.activation_checkpointing = self.config["activation_checkpointing"]
@@ -111,7 +114,12 @@ class Trainer:
             assert getattr(self.model, "causal", True), (
                 "doc_mask is causal-only; it can't be combined with causal: false"
             )
-            self.model.doc_mask_eos = self.eos_id
+            if self.cp is not None:
+                # a cp rank sees only its tokens of a row: the ring masks by
+                # document instead, and the model's own doc mask stays off
+                self.cp.doc_eos = self.eos_id
+            else:
+                self.model.doc_mask_eos = self.eos_id
         # each data rank has own random stream, useful for random
         # dropout and masking. tp peers share dp coord
         torch.manual_seed(self.seed + 1 + self.mesh.coordinate("dp"))
@@ -136,6 +144,10 @@ class Trainer:
         )
         self.global_batch_size = self.config["data"]["global_batch_size"]
         self.micro_batch_size = self.config["data"]["micro_batch_size"]
+        # held-out loss every eval_every steps (None = never), on batches
+        # read once, here, so a bad eval.source fails at startup
+        self.eval_every = None if benchmark else self.config["eval"]["every"]
+        self.eval_batches = self._load_eval_batches() if self.eval_every else []
 
         # same on every rank, so every rank issues the same collectives
         seqs_per_backward = self.micro_batch_size * self.dp_size
@@ -230,7 +242,7 @@ class Trainer:
                 "train/tokens": step * tokens_per_step,
                 "perf/tps": tokens_per_step / step_time,
                 "perf/step_time": step_time,
-                "perf/peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30,
+                "perf/peak_mem_gib": self._peak_mem_gib(),
                 # the schedule's mix at this step
                 **({f"mix/{name}": w for name, w in self.dataloader.weights(step).items()}
                    if len(self.dataloader.names) > 1 else {}),
@@ -317,8 +329,9 @@ class Trainer:
             self.parallel = FSDP(
                 model,
                 self.mesh,
-                # one unit per block, same granularity as _compile
-                units=model.blocks,
+                # one unit per block, same granularity as _compile (an
+                # Identity is a block another pipeline stage holds)
+                units=[block for block in model.blocks if not isinstance(block, nn.Identity)],
                 shard_dim="dp_shard",
                 # hsdp: reduce-scatter on dp_shard, then all_reduce on dp_replicate
                 replicate_dim=replicate_dim if self.mesh.size(replicate_dim) > 1 else None,
@@ -382,8 +395,24 @@ class Trainer:
             self.mesh, model, **model.pp_plan(), dim="pp",
             schedule=self.config["pp"]["schedule"],
             # what micro_train_step's autocast makes the residual stream
-            act_dtype=torch.bfloat16,
+            act_dtype=torch.bfloat16 if self.on_cuda else torch.float32,
+            wire_shape=self._wire_shape,
         )
+
+    def _wire_shape(self, batch_seq: tuple[int, int]) -> tuple[int, int]:
+        """
+        (batch, seq) of the residual stream a pipeline stage hands the next,
+        for ids of shape `batch_seq`: a cp rank holds 1/cp of each row, and
+        tp's sequence parallel shards what is left along seq or batch.
+        """
+        batch, seq = batch_seq
+        seq //= self.cp_size
+        if self.tp is not None and self.tp.sequence_parallel:
+            if self.config["tp"]["sp_dim"] == "batch":
+                batch //= self.tp_size
+            else:
+                seq //= self.tp_size
+        return batch, seq
 
     def _tensor_parallelize(self, model: nn.Module) -> TP | None:
         """
@@ -401,6 +430,11 @@ class Trainer:
         tp_cfg = self.config["tp"]
         sequence_parallel = tp_cfg["sequence_parallel"]
         plan = model.tp_plan(self.tp_size, vocab_parallel=tp_cfg["vocab_parallel"])
+        # under pipeline parallel a stage holds only some of the modules
+        plan = {
+            role: [m for m in modules if not isinstance(m, nn.Identity)]
+            for role, modules in plan.items()
+        }
         # no regions (kimi shards only the vocab): nothing for sp to shard between
         sequence_parallel = sequence_parallel and bool(plan["regions"])
         # "batch" keeps each rank's chunk contiguous (no copies around the
@@ -470,6 +504,69 @@ class Trainer:
         )
     
     @debug_time
+    def _load_eval_batches(self) -> list[dict[str, torch.Tensor]]:
+        """
+        this dp rank's held-out microbatches (on cpu): the first
+        `eval.batches` of `eval.source`, read through the training loader's
+        code with the training data's row format. fixed for the whole run.
+        """
+        ev = self.config["eval"]
+        data_cfg = {
+            **self.config["data"], "source": ev["source"], "mix": None,
+            # one microbatch per rank per "step"
+            "global_batch_size": self.micro_batch_size * self.dp_size,
+        }
+        loader = build_dataloader(
+            data_cfg, self.tokenizer, self.ignore_index,
+            self.mesh.coordinate("dp"), self.dp_size, total_steps=1,
+            vision=(
+                (self.model.image_size, self.model.num_image_tokens)
+                if self.model.num_image_tokens is not None else None
+            ),
+        )
+        try:
+            stream = iter(loader)
+            return [next(stream) for _ in range(ev["batches"])]
+        finally:
+            loader.close()
+
+    @torch.no_grad()
+    def evaluate(self) -> float:
+        """
+        the objective's mean loss over the held-out batches, averaged over
+        the data ranks. a collective: every rank calls it on the same step.
+
+        the rng is seeded for the pass and put back after it, so an
+        objective that draws noise (masked diffusion) sees the same noise at
+        every eval, and training's random stream is the one it would have
+        been without the eval.
+        """
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state(self.device) if self.on_cuda else None
+        # shared by cp peers, which must draw the same noise for a row
+        torch.manual_seed(self.seed + 1 + self.mesh.coordinate("dp"))
+        loss = torch.zeros((), device=self.device)
+        batches = ({k: v.to(self.device) for k, v in batch.items()} for batch in self.eval_batches)
+        if self.pp is not None:
+            # stage by stage; only the last stage has the loss
+            loss += self.pp.evaluate(batches, lambda batch: self._stage_forward(batch, 1.0)).float()
+            all_reduce(loss, self.mesh, "pp", "sum")
+        else:
+            for batch in batches:
+                with self._autocast():
+                    loss += self.objective.compute_loss(self.model, batch).float()
+        loss /= len(self.eval_batches)
+        if self.parallelism == "fsdp":
+            # no backward came to reshard the root unit
+            self.parallel.reshard()
+        if self.mesh.size(self.sync_axis) > 1:
+            all_reduce(loss, self.mesh, self.sync_axis, "avg")
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng, self.device)
+        return loss.item()
+
+    @debug_time
     def _build_mesh(self) -> Mesh:
         """the config's mesh plus the derived data axis `dp` (core/mesh.py)."""
         return build_mesh(self.config["mesh"])
@@ -516,10 +613,18 @@ class Trainer:
             # prune before saving: if this save dies, keep_last_n complete
             # checkpoints are still there
             self.checkpointer.prune(self.keep_last_n, keep=(step,))
+        if self.tp is not None:
+            # only the tp=0 peer's copy of a tp-replicated param is saved
+            drift = self.tp.resync(self.model, self.optimizer)
+            if drift > 0:
+                print(
+                    f"rank {self.rank}: tp replicas had drifted by {drift:.3e} at step {step}; "
+                    "re-synced from tp coordinate 0"
+                )
         if self._writes_model_state():
             layout = self._shard_layout()
             self.checkpointer.save_model(self.model, step, layout)
-            self.checkpointer.save_optimizer(self.optimizer, step, layout)
+            self.checkpointer.save_optimizer(self.optimizer, step, layout, model=self.model)
         if self.rank == 0:
             self.checkpointer.save_scheduler(self.scheduler, step)
             self.checkpointer.save_trainer(
@@ -532,14 +637,10 @@ class Trainer:
             )
         if self._writes_dp_state():
             dp_rank = self.mesh.coordinate("dp")
-            self.checkpointer.save_rng(
-                {
-                    "cpu_rng": torch.get_rng_state(),
-                    "cuda_rng": torch.cuda.get_rng_state(self.device),
-                },
-                step,
-                dp_rank,
-            )
+            rng = {"cpu_rng": torch.get_rng_state()}
+            if self.on_cuda:
+                rng["cuda_rng"] = torch.cuda.get_rng_state(self.device)
+            self.checkpointer.save_rng(rng, step, dp_rank)
             self.checkpointer.save_dataloader(self.dataloader, step, dp_rank)
             # the prefetcher holds one batch training hasn't seen yet; save it
             # with the current data pass
@@ -601,21 +702,28 @@ class Trainer:
             return 0
 
         state = self.checkpointer.load_trainer(step)
-        # model/optimizer state reshards onto any mesh; the per-dp-rank
-        # dataloader files don't
-        assert state["config"]["mesh"] == self.config["mesh"] or not self.resume_dataloader, (
-            f"resume across a mesh change (checkpoint {state['config']['mesh']}, "
-            f"config {self.config['mesh']}) can't restore the per-rank dataloader "
-            "state; set checkpointing.resume_dataloader to false to reshuffle"
+        # model/optimizer state reshards onto any mesh. the dataloader files
+        # are one per dp coordinate, so they need the same number of data
+        # ranks (the other axes can change: fsdp <-> ddp, adding tp or cp)
+        saved_mesh = state["config"]["mesh"]
+        saved_dp = (
+            saved_mesh.get("dp", 1) * saved_mesh.get("dp_replicate", 1)
+            * saved_mesh.get("dp_shard", 1) * saved_mesh.get("ep", 1)
         )
-        saved_pp = state["config"]["mesh"].get("pp", 1)
-        assert saved_pp == self.pp_size, (
-            f"checkpoint was saved with mesh.pp={saved_pp}: each pipeline stage has its "
-            f"own files, so it resumes onto pp={saved_pp} only (this run: {self.pp_size})"
+        assert saved_dp == self.dp_size or not self.resume_dataloader, (
+            f"resume onto a different number of data ranks (checkpoint mesh {saved_mesh}: "
+            f"{saved_dp}, config {self.config['mesh']}: {self.dp_size}) can't restore the "
+            "per-rank dataloader state; set checkpointing.resume_dataloader to false to reshuffle"
         )
+        # each pipeline stage saved its own files; with a different stage
+        # count now, every tensor is looked up across all of them
+        saved_pp = saved_mesh.get("pp", 1)
+        parts = None
+        if saved_pp != self.pp_size:
+            parts = [f"pp{stage}_" for stage in range(saved_pp)] if saved_pp > 1 else [""]
         layout = self._shard_layout()
-        self.checkpointer.load_model(self.model, step, layout)
-        self._resume_optimizer(step, layout)
+        self.checkpointer.load_model(self.model, step, layout, parts=parts)
+        self._resume_optimizer(step, layout, parts)
 
         dp_rank = self.mesh.coordinate("dp")
         if self.resume_dataloader:
@@ -636,12 +744,13 @@ class Trainer:
             rng = state
         if rng is not None:
             torch.set_rng_state(rng["cpu_rng"])
-            torch.cuda.set_rng_state(rng["cuda_rng"], self.device)
+            if self.on_cuda and "cuda_rng" in rng:
+                torch.cuda.set_rng_state(rng["cuda_rng"], self.device)
         # .get: older checkpoints have no wandb_id
         self.resume_wandb_id = state.get("wandb_id")
         return state["step"]
 
-    def _resume_optimizer(self, step: int, layout: ShardLayout) -> None:
+    def _resume_optimizer(self, step: int, layout: ShardLayout, parts: list[str] | None = None) -> None:
         """
         per-param state (adam moments) comes from the checkpoint, hparams
         from this config. lr comes from the checkpoint when the scheduler is
@@ -652,7 +761,9 @@ class Trainer:
             {k: v for k, v in group.items() if k != "params"}
             for group in self.optimizer.param_groups
         ]
-        self.checkpointer.load_optimizer(self.optimizer, step, layout)
+        self.checkpointer.load_optimizer(
+            self.optimizer, step, layout, parts=parts, model=self.model
+        )
         lr_keys = ("lr", "initial_lr") if self.resume_scheduler else ()
         for group, hparams in zip(self.optimizer.param_groups, config_hparams, strict=True):
             group.update({k: v for k, v in hparams.items() if k not in lr_keys})
@@ -679,26 +790,43 @@ class Trainer:
             dims = dims + self.pp.shard_dims_of(param)
         return dims
 
+    def _autocast(self) -> torch.autocast:
+        """bf16 autocast on cuda; off on cpu, which runs fp32."""
+        return torch.autocast(
+            device_type=self.device.type, dtype=torch.bfloat16, enabled=self.on_cuda
+        )
+
+    def _peak_mem_gib(self) -> float:
+        return torch.cuda.max_memory_allocated() / 2**30 if self.on_cuda else 0.0
+
     def micro_train_step(self) -> torch.Tensor:
         batch = next(self.prefetcher)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with self._autocast():
             loss = self.objective.compute_loss(self.model, batch) / self.microbatches_per_step
 
         loss.backward()
         return loss.detach()
 
-    def _stage_forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    def _stage_forward(self, batch: dict[str, torch.Tensor], scale: float | None = None) -> torch.Tensor:
         """
         pipeline parallel: this stage's forward of one microbatch. the last
-        stage returns the loss; the others their output activations (their
-        final norm is an Identity). the previous stage's output arrives as
+        stage returns the loss, times `scale` (default: 1 / the step's
+        microbatches); the others their output activations (their final norm
+        is an Identity). the previous stage's output arrives as
         batch["inputs_embeds"].
         """
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        if scale is None:
+            scale = 1 / self.microbatches_per_step
+        with self._autocast():
             if self.pp.is_last:
-                return self.objective.compute_loss(self.model, batch) / self.microbatches_per_step
+                return self.objective.compute_loss(self.model, batch) * scale
             inputs = {k: v for k, v in batch.items() if k not in ("input_ids", "labels")}
-            return self.model(batch["input_ids"], return_final_hidden=True, **inputs)
+            ids = batch["input_ids"]
+            if self.cp is not None:
+                # what the objective does on the last stage
+                self.cp.set_documents(ids)
+                ids = self.cp.local(ids)
+            return self.model(ids, return_final_hidden=True, **inputs)
 
     def _sync_on_last(self) -> None:
         self.parallel.requires_sync = True
@@ -712,6 +840,8 @@ class Trainer:
             loss += self.pp.step(
                 lambda: next(self.prefetcher), self._stage_forward,
                 self.microbatches_per_step, before_last_backward=self._sync_on_last,
+                # fsdp: a stage's backwards don't each follow their own forward
+                before_backward=getattr(self.parallel, "prepare_backward", None),
             )
         else:
             for _ in range(self.microbatches_per_step - 1):
@@ -786,6 +916,15 @@ class Trainer:
             stop = False
             if checkpoint and (save or log or done % self.stop_check_every == 0):
                 stop = self._stop_requested()
+            if self.eval_every and (done % self.eval_every == 0 or done == end):
+                eval_start = time.perf_counter()
+                val_loss = self.evaluate()
+                if self.rank == 0:
+                    print(f"eval step={done} || val_loss={val_loss:.4f}")
+                    if self.wandb_run is not None:
+                        self.wandb_run.log({"eval/loss": val_loss}, step=done)
+                # not training time: keep it out of the window's step time
+                t0 += time.perf_counter() - eval_start
             if save or log or stop:
                 save = save or stop
                 if self.pp is not None:
@@ -820,7 +959,7 @@ class Trainer:
                 t0 = time.perf_counter()
 
         if self.rank == 0:
-            print(f"peak cuda mem: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+            print(f"peak cuda mem: {self._peak_mem_gib():.2f} GiB")
         return windows
 
     @debug_time

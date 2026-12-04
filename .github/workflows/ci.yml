@@ -51,7 +51,7 @@ jobs:
         run: uv run --no-sync tests/mixture_loader.py
       - name: "raw sources: jsonl byte ranges, zst/gz, parquet, captions, resume, http"
         run: uv run --no-sync tests/data_sources.py
-      - name: doc mask (packed row == each doc alone, qwen3 + olmo3 windows)
+      - name: doc mask (packed row == each doc alone, qwen3, llama3, olmo3 windows)
         run: uv run --no-sync tests/doc_mask.py
       - name: checkpointer roundtrip
         run: uv run --no-sync tests/checkpointer.py
@@ -69,7 +69,46 @@ jobs:
         run: uv run --no-sync tests/missing_grads.py --world-size 4
       - name: "expert parallel: dispatch, grads, meta build, checkpoint (gloo, up to 8 ranks)"
         run: uv run --no-sync tests/expert_parallel.py
-      - name: model contracts (olmo3, kimi k3.1)
+      - name: model contracts (olmo3, kimi k3.1, llama3)
         run: uv run --no-sync tests/models.py
       - name: "experimental archs: diffusion, looped, vlm (gloo, 2 ranks)"
         run: uv run --no-sync tests/experimental_archs.py
+
+  # the newer parallelisms and the trainer end to end, as their own jobs so
+  # the three run side by side. pinned to 4 cores on the dev box, tests/trainer.py
+  # takes ~15 min, context + pipeline parallel ~4 min, sigterm ~2 min
+  test-composition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - name: install (cpu torch)
+        run: |
+          uv venv -p 3.14
+          uv pip install --torch-backend=cpu -e '.[vision]'
+      - name: "context parallel: ring attention equivalence, windows, doc mask, up to fsdp x cp x tp (gloo, up to 8 ranks)"
+        run: uv run --no-sync tests/context_parallel.py
+      - name: "pipeline parallel: gpipe / 1f1b equivalence, pp x ddp, qwen3 / llama3 / olmo3 / looped / vlm (gloo, up to 4 ranks)"
+        run: uv run --no-sync tests/pipeline_parallel.py
+      - name: "trainer SIGTERM: one rank signalled, all checkpoint the same step, resume matches (gloo, 2 ranks)"
+        run: uv run --no-sync tests/sigterm.py
+
+  test-trainer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - name: install (cpu torch)
+        run: |
+          uv venv -p 3.14
+          uv pip install --torch-backend=cpu -e '.[vision]'
+      - name: "trainer on cpu: every layout (pp x fsdp x cp x tp, ep x tp) resumes the ddp reference's checkpoint and loss curve; eval loop (gloo, up to 16 ranks)"
+        run: uv run --no-sync tests/trainer.py

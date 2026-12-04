@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--backend",
         default=None,
-        help="process group backend (default: nccl). 'gloo' lets several ranks share "
+        help="process group backend (default: nccl; gloo without cuda). 'gloo' lets several ranks share "
              "one gpu, for smoke-testing a mesh on a single-gpu box: launch each rank "
              "by hand with RANK=i LOCAL_RANK=0 WORLD_SIZE=n",
     )
@@ -71,8 +71,10 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
-    # before init, or every rank's nccl context lands on gpu 0
-    torch.cuda.set_device(local_rank)
+    # before init, or every rank's nccl context lands on gpu 0. without
+    # cuda the trainer runs on cpu over gloo (fp32; for tests, not training)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     dist.init_process_group(args.backend, timeout=timedelta(minutes=10))
 
     try:

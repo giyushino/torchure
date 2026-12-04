@@ -41,6 +41,8 @@ class ARObjective:
             labels = torch.full_like(batch["labels"], self.ignore_index)
             labels[:, :-1] = batch["labels"][:, 1:]
             if self.cp is not None:
+                # document masking finds the documents on the full row
+                self.cp.set_documents(ids)
                 # after the shift: a token's target may be on another rank
                 ids, labels = self.cp.local(ids), self.cp.local(labels)
             hidden = model(ids, return_final_hidden=True, **model_inputs(batch))
