@@ -13,9 +13,18 @@ params it holds. every rank rebuilds the single-process reference locally
 (same seed, same deterministic batch), so nothing is gathered for the
 comparison.
 
-a scenario is a mesh (pp x dp), the schedule (gpipe / 1f1b), the number of
-microbatches per step, ddp on the dp axis and the model. pp together with
-fsdp, tp and cp is tested through the trainer instead (tests/trainer.py).
+a scenario is a mesh (pp x dp x cp x tp), the schedule (gpipe / 1f1b), the
+number of microbatches per step, what runs on the dp axes (ddp or fsdp) and
+the model. with tp, cp or fsdp on, each stage builds them over the modules
+it holds, in the trainer's order (pp -> tp -> cp -> fsdp / ddp), and the
+checks compare this rank's slice / shard of every grad and trained weight:
+
+    tp      vocab / sequence parallel options. under sequence parallel the
+            activations between stages are sharded along the sequence
+    cp      the ring runs inside every stage; grads sync over dp x cp
+    fsdp    a stage runs several forwards before their backwards, so the
+            pipeline calls fsdp.prepare_backward() before each backward.
+            `keep` turns reshard_after_forward off
 
 models: qwen3 (tied embedding / head, shared by the two end stages), olmo3
 and llama3 (untied: nothing shared; llama3 also tied), the looped qwen3 (the core is one block that costs
@@ -53,13 +62,18 @@ from torchure.core import collective as C
 from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh, build_mesh
 from torchure.core.meta import materialize
+from torchure.core.placement import Shard, padded_chunk
+from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
 from torchure.models.llama3.llama3 import Llama3
 from torchure.models.looped.looped import LoopedCore, LoopedQwen3
 from torchure.models.olmo3.olmo3 import Olmo3
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.models.vlm.vlm import Qwen3VL
+from torchure.parallelism.context_parallel import CP
 from torchure.parallelism.data_parallel import DDP
+from torchure.parallelism.fsdp2 import FSDP
 from torchure.parallelism.pipeline_parallel import PP, stage_blocks
+from torchure.parallelism.tensor_parallel import TP
 
 CFG = {
     "num_layers": 5,   # not a multiple of the stage counts: stages are uneven
@@ -101,16 +115,35 @@ class Scenario:
     dp: int = 1
     model: str = "qwen3"
     doc: bool = False
+    tp: int = 1
+    cp: int = 1
+    fsdp: bool = False
+    vocab: bool = False
+    sp: bool = False
+    # fsdp: reshard_after_forward off (units stay gathered from forward to backward)
+    keep: bool = False
 
     @property
     def world(self) -> int:
-        return self.pp * self.dp
+        return self.pp * self.dp * self.cp * self.tp
 
     @property
     def name(self) -> str:
-        dp = f" x ddp dp={self.dp}" if self.dp > 1 else ""
+        dp = f" x {'fsdp' if self.fsdp else 'ddp'} dp={self.dp}" if self.dp > 1 else ""
+        mesh = dp + (f" x cp={self.cp}" if self.cp > 1 else "") + (
+            f" x tp={self.tp}" if self.tp > 1 else ""
+        )
+        opts = "".join(f" + {o}" for o, on in (
+            ("vocab", self.vocab), ("sp", self.sp), ("keep gathered", self.keep),
+            ("doc mask", self.doc),
+        ) if on)
         model = "" if self.model == "qwen3" else f"{self.model} "
-        return f"{model}{self.schedule} pp={self.pp} m={self.m}{dp}{' + doc mask' if self.doc else ''}"
+        return f"{model}{self.schedule} pp={self.pp} m={self.m}{mesh}{opts}"
+
+    @property
+    def plain(self) -> bool:
+        """pp over ddp alone."""
+        return self.tp == 1 and self.cp == 1 and not self.fsdp
 
     @property
     def tied(self) -> bool:
@@ -138,6 +171,34 @@ SCENARIOS = [
     Scenario(3, "gpipe", m=3, doc=True, model="olmo3"),
     Scenario(2, "1f1b", model="vlm"),
     Scenario(2, "gpipe", dp=2, model="vlm"),
+    # x tensor parallel
+    Scenario(2, "1f1b", tp=2),
+    Scenario(2, "1f1b", tp=2, vocab=True, sp=True),
+    Scenario(3, "gpipe", m=3, tp=2, vocab=True, sp=True),
+    Scenario(2, "1f1b", dp=2, tp=2, sp=True),
+    Scenario(2, "1f1b", tp=2, vocab=True, sp=True, model="llama3"),
+    Scenario(2, "1f1b", tp=2, vocab=True, model="llama3 tied"),
+    # x context parallel
+    Scenario(2, "1f1b", cp=2),
+    Scenario(3, "gpipe", m=3, cp=2),
+    Scenario(2, "1f1b", dp=2, cp=2, doc=True),
+    Scenario(2, "1f1b", cp=2, model="olmo3"),
+    # x fsdp. 3 shards divide none of the dims: fsdp pads. pp=3 has a middle
+    # stage whose root unit holds nothing
+    Scenario(2, "1f1b", dp=2, fsdp=True),
+    Scenario(2, "gpipe", dp=2, fsdp=True),
+    Scenario(2, "1f1b", m=1, dp=2, fsdp=True),
+    Scenario(2, "gpipe", dp=3, fsdp=True),
+    Scenario(3, "1f1b", m=2, dp=2, fsdp=True),
+    Scenario(2, "gpipe", dp=2, fsdp=True, keep=True),
+    Scenario(2, "1f1b", dp=2, fsdp=True, keep=True),
+    Scenario(2, "1f1b", dp=2, fsdp=True, model="olmo3"),
+    # together
+    Scenario(2, "1f1b", dp=2, fsdp=True, tp=2, vocab=True, sp=True),
+    Scenario(2, "gpipe", dp=2, fsdp=True, cp=2),
+    Scenario(2, "1f1b", cp=2, tp=2, vocab=True, sp=True),
+    # the whole mesh, 16 ranks
+    Scenario(2, "1f1b", dp=2, fsdp=True, cp=2, tp=2, vocab=True, sp=True, doc=True),
 ]
 
 
@@ -183,9 +244,18 @@ def batch(step: int, micro: int, sc: Scenario) -> dict[str, torch.Tensor]:
     return {"input_ids": ids, "pixel_values": torch.rand(rows, 3, size, size, generator=g) * 2 - 1}
 
 
-def mean_ce(hidden: torch.Tensor, weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+def shifted(ids: torch.Tensor) -> torch.Tensor:
     labels = torch.full_like(ids, IGNORE)
     labels[:, :-1] = ids[:, 1:]
+    return labels
+
+
+def mean_ce(hidden, weight, labels, vocab_axis=None) -> torch.Tensor:
+    """mean cross entropy over the non-ignored (already shifted) labels."""
+    if vocab_axis is not None:
+        # the fused vocab-parallel loss: no full logits anywhere. a chunk size
+        # that doesn't divide the rows, so the last chunk is short
+        return fused_linear_cross_entropy(hidden, weight, labels, IGNORE, 7, vocab_axis=vocab_axis)
     logits = hidden @ weight.t()
     return F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE)
 
@@ -202,26 +272,81 @@ class Run:
         self.mesh, self.sc = mesh, sc
         cpu = torch.device("cpu")
         if meta:
+            assert sc.plain, "the meta build is checked for pp over ddp only"
             with torch.device("meta"):
                 self.model = new_model(sc)
             if sc.doc:
                 self.model.doc_mask_eos = EOS
         else:
             self.model = build_full(sc, seed)
-        self.pp = PP(mesh, self.model, **self.model.pp_plan(), schedule=sc.schedule)
+        # the trainer's order: pp keeps this stage's layers, tp cuts features,
+        # cp hooks attention, fsdp shards what is left (or ddp replicates it)
+        self.pp = PP(
+            mesh, self.model, **self.model.pp_plan(), schedule=sc.schedule,
+            wire_shape=self.wire_shape,
+        )
         if meta:
             materialize(self.model, cpu)
             torch.manual_seed(100 + dist.get_rank())
             self.model.init_weights()
             self.pp.finish_init()
-        self.par = DDP(self.model, mesh, dim="dp")
+        self.tp = None
+        if sc.tp > 1:
+            plan = self.model.tp_plan(sc.tp, vocab_parallel=sc.vocab)
+            # a stage holds only some of the modules
+            plan = {
+                role: [m for m in modules if not isinstance(m, nn.Identity)]
+                for role, modules in plan.items()
+            }
+            self.tp = TP(mesh, **plan, sequence_parallel=sc.sp)
+        self.cp = None
+        if sc.cp > 1:
+            self.cp = CP(mesh, **self.model.cp_plan(), doc_eos=EOS if sc.doc else None)
+            # a cp rank sees part of a row: the ring masks by document instead
+            self.model.doc_mask_eos = None
+        # cp ranks are data parallel over tokens: grads sync over them too
+        self.sync_axis = "dp_cp" if sc.cp > 1 else "dp"
+        if sc.fsdp:
+            self.par = FSDP(
+                self.model, mesh,
+                [b for b in self.model.blocks if not isinstance(b, nn.Identity)],
+                replicate_dim="dp_replicate_cp" if sc.cp > 1 else None,
+                reshard_after_forward=not sc.keep,
+            )
+        else:
+            self.par = DDP(self.model, mesh, dim=self.sync_axis)
+
+    def wire_shape(self, batch_seq: tuple[int, int]) -> tuple[int, int]:
+        """(batch, seq) of the residual stream between stages: cp and sequence parallel shard it."""
+        batch, seq = batch_seq
+        seq //= self.sc.cp
+        if self.sc.tp > 1 and self.sc.sp:
+            seq //= self.sc.tp
+        return batch, seq
 
     def compute(self, b: dict[str, torch.Tensor]) -> torch.Tensor:
+        ids = b["input_ids"]
         extra = {k: v for k, v in b.items() if k != "input_ids"}
-        hidden = self.model(b["input_ids"], return_final_hidden=True, **extra)
+        local = ids
+        if self.cp is not None:
+            self.cp.set_documents(ids)
+            local = self.cp.local(ids)
+        hidden = self.model(local, return_final_hidden=True, **extra)
         if not self.pp.is_last:
             return hidden
-        return mean_ce(hidden, self.model.lm_head.weight, b["input_ids"]) / self.sc.m
+        # what ARObjective does
+        if self.tp is not None:
+            hidden = self.tp.head_input(hidden)
+        labels = shifted(ids)
+        if self.cp is not None:
+            labels = self.cp.local(labels)
+        loss = mean_ce(
+            hidden, self.model.lm_head.weight, labels,
+            self.tp.vocab_axis if self.tp is not None else None,
+        )
+        if self.cp is not None:
+            loss = loss * self.cp.loss_scale((labels != IGNORE).sum())
+        return loss / self.sc.m
 
     def step(self, step: int) -> torch.Tensor:
         """one step's forwards and backwards; returns the full-batch loss (a collective)."""
@@ -235,22 +360,53 @@ class Run:
         def sync_on():
             self.par.requires_sync = True
 
+        def before_backward(b):
+            # what a forward left behind for its backward, put back: this
+            # backward comes after later microbatches' forwards
+            if self.sc.fsdp:
+                self.par.prepare_backward()
+            if self.cp is not None:
+                self.cp.set_documents(b["input_ids"])
+
         self.par.requires_sync = False
-        loss = self.pp.step(next_batch, self.compute, self.sc.m, before_last_backward=sync_on)
+        loss = self.pp.step(
+            next_batch, self.compute, self.sc.m, before_last_backward=sync_on,
+            before_backward=before_backward,
+        )
         # only the last stage has it
         C.all_reduce(loss, self.mesh, "pp", "sum")
-        if self.sc.dp > 1:
-            C.all_reduce(loss, self.mesh, "dp", "avg")
+        if self.mesh.size(self.sync_axis) > 1:
+            C.all_reduce(loss, self.mesh, self.sync_axis, "avg")
         return loss
+
+    def shard_dims_of(self, param) -> tuple[str, ...]:
+        dims = self.par.shard_dims + self.pp.shard_dims_of(param)
+        return dims + (self.tp.shard_dims_of(param) if self.tp is not None else ())
 
     def sync_and_clip(self, max_norm):
         self.par.sync()
         self.pp.sync()
+        if self.tp is not None:
+            self.tp.sync()
         return clip_grad_norm(
             self.model.parameters(), self.mesh, max_norm,
-            shard_dims_of=self.pp.shard_dims_of,
+            shard_dims_of=self.shard_dims_of,
             counts=self.pp.counts,
         )
+
+    def local(self, ref: torch.Tensor, param) -> torch.Tensor:
+        """this rank's piece of a full tensor laid out like `param`: tp's slice, then fsdp's shard."""
+        dim = self.tp.shard_dim_of(param) if self.tp is not None else None
+        if dim is not None:
+            ref = Shard(dim).local_slice(ref, self.mesh.size("tp"), self.mesh.coordinate("tp"))
+        if self.par.shard_dim_of(param) is not None:
+            length, start, valid = padded_chunk(
+                ref.shape[0], self.mesh.size("dp_shard"), self.mesh.coordinate("dp_shard")
+            )
+            out = ref.new_zeros((length, *ref.shape[1:]))
+            out[:valid] = ref[start:start + valid]
+            ref = out
+        return ref
 
 
 def ref_step(ref: nn.Module, step: int, sc: Scenario) -> torch.Tensor:
@@ -259,7 +415,7 @@ def ref_step(ref: nn.Module, step: int, sc: Scenario) -> torch.Tensor:
         full = batch(step, micro, sc)
         ids = full.pop("input_ids")
         hidden = ref(ids, return_final_hidden=True, **full)
-        loss = mean_ce(hidden, ref.lm_head.weight, ids) / sc.m
+        loss = mean_ce(hidden, ref.lm_head.weight, shifted(ids)) / sc.m
         loss.backward()
         total += float(loss.detach())
     return torch.tensor(total)
@@ -338,7 +494,9 @@ def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> 
     run.sync_and_clip(None)
     checks.close(f"{tag}loss", loss, ref_loss, atol=1e-5)
     for name, p in run.model.named_parameters():
-        checks.close(f"{tag}grad {name}", p.grad, ref_grads[ref_name(name, sc)], atol=1e-5)
+        checks.close(
+            f"{tag}grad {name}", p.grad, run.local(ref_grads[ref_name(name, sc)], p), atol=1e-5
+        )
 
 
 def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
@@ -367,7 +525,7 @@ def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     for name, p in run.model.named_parameters():
         # loose: see tests/tensor_parallel.py
         checks.close(
-            f"trained {name}", p.data, trained[ref_name(name, sc)].data,
+            f"trained {name}", p.data, run.local(trained[ref_name(name, sc)].data, p),
             rtol=1e-3, atol=1e-3,
         )
 
@@ -425,9 +583,10 @@ def _worker(rank: int, world_size: int, sc: Scenario, port: int, bubble: bool):
     os.environ["MASTER_PORT"] = str(port)
     torch.set_num_threads(1)
     dist.init_process_group(
-        "gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=60)
+        "gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
     )
-    mesh = build_mesh({"pp": sc.pp, "dp_shard": sc.dp})
+    # the trainer's mesh, with its derived dp / dp_cp / dp_replicate_cp axes
+    mesh = build_mesh({"pp": sc.pp, "dp_shard": sc.dp, "cp": sc.cp, "tp": sc.tp})
     checks = Checks()
     try:
         if bubble:
@@ -437,7 +596,8 @@ def _worker(rank: int, world_size: int, sc: Scenario, port: int, bubble: bool):
             check_one_step(mesh, sc, checks, act_ckpt=False)
             check_one_step(mesh, sc, checks, act_ckpt=True)
             check_training(mesh, sc, checks)
-            check_meta_init(mesh, sc, checks)
+            if sc.plain:
+                check_meta_init(mesh, sc, checks)
             msg = "PASS"
             if checks.errors:
                 msg = f"{len(checks.errors)} mismatch(es): " + " | ".join(checks.errors[:4])

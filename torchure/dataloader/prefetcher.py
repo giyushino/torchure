@@ -13,6 +13,16 @@ one does, the prefetcher ends too.
 import torch
 
 
+def move_batch(batch: dict[str, torch.Tensor], device, non_blocking=False):
+    """Packed-text labels are the input tensor itself. Transfer it just once."""
+    shared = batch["labels"] is batch["input_ids"]
+    moved = {k: v.to(device, non_blocking=non_blocking) for k, v in batch.items()
+             if not (shared and k == "labels")}
+    if shared:
+        moved["labels"] = moved["input_ids"]
+    return moved
+
+
 class CUDAPrefetcher:
     """
     copies batch N+1 to the gpu on a side stream while batch N computes.
@@ -41,7 +51,7 @@ class CUDAPrefetcher:
             return {"next_batch": None}
         if self.stream is not None:
             torch.cuda.current_stream().wait_stream(self.stream)
-        return {"next_batch": {k: v.cpu() for k, v in self.next_batch.items()}}
+        return {"next_batch": move_batch(self.next_batch, "cpu")}
 
     def _preload(self, batch: dict[str, torch.Tensor] | None = None) -> None:
         if batch is None:
@@ -54,9 +64,7 @@ class CUDAPrefetcher:
             self.next_batch = batch
             return
         with torch.cuda.stream(self.stream):
-            self.next_batch = {
-                k: v.to(self.device, non_blocking=True) for k, v in batch.items()
-            }
+            self.next_batch = move_batch(batch, self.device, non_blocking=True)
 
     def __iter__(self):
         return self
@@ -68,7 +76,8 @@ class CUDAPrefetcher:
         if self.stream is not None:
             torch.cuda.current_stream().wait_stream(self.stream)
             # so the allocator doesn't free them while compute still uses them
-            for v in batch.values():
-                v.record_stream(torch.cuda.current_stream())
+            current = torch.cuda.current_stream()
+            for v in set(batch.values()):
+                v.record_stream(current)
         self._preload()
         return batch

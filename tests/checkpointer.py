@@ -213,10 +213,15 @@ def check_per_rank_markers(tmp: str) -> None:
     r1.commit(5)
     assert r0.latest() == 5 and r1.latest() == 5
 
-    # re-saving the step withdraws that rank's marker until it commits again
-    r0.save_model(model, 5)
-    assert r0.latest() is None, "a step being rewritten must not read as complete"
-    r0.commit(5)
+    # A different writer/layout must never reopen a published step.
+    before = r0._load(5, "model.pt")
+    try:
+        Checkpointer(path).save_model(build_model(seed=3), 5)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("overwrote a complete checkpoint")
+    torch.testing.assert_close(r0._load(5, "model.pt"), before)
     assert r0.latest() == 5
 
     # checkpoints written before per-rank markers carry a single .complete
@@ -333,6 +338,18 @@ def check_inference_load(tmp: str) -> None:
         model.named_parameters(), loaded.named_parameters(), strict=True
     ):
         assert torch.equal(p, q), f"{name} differs after the inference load"
+
+    # What export and inference both call: reconstruct an unpartitioned model
+    # without knowing the original stage count, or needing a trainer object.
+    for rank, index in enumerate((0, 2)):
+        stage = nn.Module()
+        stage.add_module(str(index), model[index])
+        writer = Checkpointer(ckpt.checkpoint_save_path, rank, 2, part=f"pp{rank}_")
+        writer.save_model(stage, 8)
+        writer.commit(8)
+    loaded = build_model(seed=3)
+    ckpt.load_model(loaded, 8)
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict())
 
 
 def main() -> None:

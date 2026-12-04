@@ -243,14 +243,18 @@ def _param_names(model: nn.Module, params: list[nn.Parameter]) -> list[list[str]
     return [names.get(id(param), []) for param in params]
 
 
-def _snapshot(obj):
+def _snapshot(obj, memo=None):
     """a cpu copy of `obj` that later training steps can't mutate."""
+    if memo is None:
+        memo = {}
     if torch.is_tensor(obj):
-        return obj.detach().to("cpu", copy=True)
+        if id(obj) not in memo:
+            memo[id(obj)] = obj.detach().to("cpu", copy=True)
+        return memo[id(obj)]
     if isinstance(obj, dict):
-        return {k: _snapshot(v) for k, v in obj.items()}
+        return {k: _snapshot(v, memo) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_snapshot(v) for v in obj)
+        return type(obj)(_snapshot(v, memo) for v in obj)
     return copy.deepcopy(obj)
 
 
@@ -318,8 +322,9 @@ class Checkpointer:
         """write `state` to <step>/<name>: now, or at commit() when async."""
         step_dir = self._step_dir(step, create=True)
         if self._begun != step:
-            # re-saving over an old step dir: drop this rank's markers first,
-            # so the dir can't read as complete while its files are rewritten
+            self.wait()
+            if self.is_complete(step):
+                raise FileExistsError(f"checkpoint {step_dir} is already complete; use a new run directory")
             self._begun = step
             for entry in os.listdir(step_dir):
                 m = _DONE.match(entry)
@@ -341,6 +346,8 @@ class Checkpointer:
         mark `step` as saved by this rank, once all its files are on disk.
         async: start the background write and return.
         """
+        if self._begun is None and self.is_complete(step):
+            return
         marker = os.path.join(
             self._step_dir(step, create=True), f".done{self.rank}of{self.world_size}"
         )
@@ -499,6 +506,8 @@ class Checkpointer:
             for name, p in model.named_parameters(remove_duplicate=False)
             if id(p) in layout.splits
         }
+        if parts is None and not self.part:
+            parts = self.parts_for(step, stages=1)
         if parts is None:
             shards, meta = self._load_shards(step, f"{self.part}model", pick_of)
             sources = dict.fromkeys(shards[0], (shards, meta))
@@ -521,6 +530,18 @@ class Checkpointer:
                 layout,
             )
         model.load_state_dict(state)
+
+    def parts_for(self, step: int, stages: int) -> list[str] | None:
+        """Part prefixes for a layout change; None when the stage layout matches."""
+        saved = sorted({
+            int(m[1]) for name in os.listdir(self._step_dir(step))
+            if (m := re.fullmatch(r"pp(\d+)_model(?:_shard0)?\.pt", name))
+        })
+        if saved and saved != list(range(len(saved))):
+            raise ValueError(f"incomplete pipeline stage list at checkpoint {step}: {saved}")
+        if (len(saved) or 1) == stages:
+            return None
+        return [f"pp{i}_" for i in saved] or [""]
 
     def _read_param_state(
         self, shards: list[dict], meta: dict, idx: int, param: nn.Parameter, layout: ShardLayout

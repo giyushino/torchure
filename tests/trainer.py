@@ -135,7 +135,9 @@ SCENARIOS = [
     Scenario("pp=2 x ddp dp=2 x tp=2, no vocab / sequence parallel", {"pp": 2, "dp": 2, "tp": 2},
              {"tp": {"vocab_parallel": False, "sequence_parallel": False}}),
     Scenario("pp=2 x ddp dp=2 x cp=2", {"pp": 2, "dp": 2, "cp": 2}),
-    Scenario("pp=2 x ddp dp=2 x cp=2 + doc_mask", {"pp": 2, "dp": 2, "cp": 2}, doc_mask=True),
+    # the ring is re-run in backward, after later microbatches' forwards
+    Scenario("pp=2 x ddp dp=2 x cp=2 + doc_mask + activation checkpointing",
+             {"pp": 2, "dp": 2, "cp": 2}, {"activation_checkpointing": True}, doc_mask=True),
     Scenario("pp=2 x fsdp dp_shard=2 (1f1b)", {"pp": 2, "dp_shard": 2}, FSDP),
     Scenario("pp=2 x fsdp dp_shard=2 (gpipe) + activation checkpointing", {"pp": 2, "dp_shard": 2},
              {**FSDP, "pp": {"schedule": "gpipe"}, "activation_checkpointing": True}),

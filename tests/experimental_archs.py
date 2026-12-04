@@ -15,6 +15,7 @@ weighted fused loss on the vocab-parallel path.
 
 import os
 from datetime import timedelta
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -31,6 +32,8 @@ from torchure.models.vlm.vlm import Qwen3VL
 from torchure.objectives.autoregressive import ARObjective
 from torchure.objectives.masked_diffusion import MaskedDiffusionObjective
 from torchure.parallelism.fsdp2 import FSDP
+from torchure.parallelism.data_parallel import DDP
+from torchure.train.trainer import Trainer
 
 VOCAB = 64
 SEQ = 12
@@ -293,9 +296,44 @@ def _fsdp_worker(rank: int, world_size: int, port: int, failures):
             for p in model.parameters():
                 p.grad = None
     _check_weighted_vocab_parallel(mesh, rank, world_size, errors)
+    _check_caption_accumulation(mesh, rank, world_size)
     if errors:
         failures.append(f"rank {rank}: mismatch in {sorted(set(errors))[:6]}")
     dist.destroy_process_group()
+
+
+def _check_caption_accumulation(mesh, rank, world):
+    """Two unequal microbatches/rank (one all ignored) vs a single global token mean."""
+    x, pixels = vlm_batch(2 * world)
+    labels = x.clone()
+    for i, row in enumerate(labels):
+        row[:SEQ - 2 * i] = -100
+    full = {"input_ids": x, "labels": labels, "pixel_values": pixels}
+    ref = build(Qwen3VL, VLM)
+    reference = ARObjective(fused_linear_ce=False).compute_loss(ref, full)
+    reference.backward()
+    torch.optim.SGD(ref.parameters(), lr=0.1).step()
+
+    t = Trainer.__new__(Trainer)
+    t.device, t.on_cuda = torch.device("cpu"), False
+    t.mesh, t.dp_size, t.sync_axis, t.parallelism = mesh, world, "dp", "ddp"
+    t.seed = 42
+    t.config = {"data": {"seq_len": SEQ}}
+    t.micro_batch_size, t.microbatches_per_step = 1, 2
+    t.model = build(Qwen3VL, VLM)
+    t.parallel = DDP(t.model, mesh)
+    t.tp = t.cp = t.ep = t.pp = t.max_norm = None
+    t.dataloader = SimpleNamespace(keys=tuple(full))
+    t.eval_batches = [{k: v[i:i + 1] for k, v in full.items()} for i in (rank, world + rank)]
+    t.prefetcher = iter(t.eval_batches)
+    t.objective = ARObjective()
+    t.optimizer = torch.optim.SGD(t.model.parameters(), lr=0.1)
+    t.scheduler = torch.optim.lr_scheduler.ConstantLR(t.optimizer, factor=1.0)
+    torch.testing.assert_close(torch.tensor(t.evaluate()), reference.detach())
+    loss = t.train_step()["loss"]
+    dist.all_reduce(loss)
+    torch.testing.assert_close(loss / world, reference.detach())
+    torch.testing.assert_close(t.model.state_dict(), ref.state_dict(), atol=1e-5, rtol=1e-4)
 
 
 def _check_weighted_vocab_parallel(mesh, rank, world_size, errors):
@@ -323,6 +361,11 @@ def _check_weighted_vocab_parallel(mesh, rank, world_size, errors):
     )
     loss.backward()
     expected = (nll * weights).sum() / (labels != -100).sum()
+    with torch.no_grad():
+        for shard, axis in ((head, None), (w, (mesh, "dp"))):
+            actual = fused_linear_cross_entropy(h, shard, labels, chunk_size=7,
+                                                vocab_axis=axis, weights=weights)
+            torch.testing.assert_close(actual, expected)
     for name, got, want in [
         ("loss", loss, expected),
         ("grad_hidden", h.grad, h_ref.grad),

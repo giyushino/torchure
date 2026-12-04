@@ -22,6 +22,7 @@ import torch
 
 from torchure.config import ConfigError, load_config
 from torchure.dataloader.mixture import MixtureLoader, SourceStream, allocate, normalize
+from torchure.dataloader.prefetcher import move_batch
 from torchure.dataloader.shards import TokenSource, write_index
 
 SEQ_LEN = 16
@@ -265,6 +266,25 @@ def main() -> None:
         test_streams_disjoint(tmp)
         test_plan_and_ranks(mix)
         test_resume(mix)
+        cfg = data_cfg(mix)
+        a = MixtureLoader(cfg, 0, 1, 20)
+        a.reseed(103, step=12)
+        rows = torch.cat(run(a, a.micro_per_step))[:, 0] // 10**8
+        # step 12 is in the second phase: half of 16 rows from code
+        assert (rows == 2).sum() == 8
+        packed = next(a)
+        assert packed["labels"] is packed["input_ids"]
+        moved = move_batch(packed, "meta")
+        assert moved["labels"] is moved["input_ids"]
+        moved = move_batch({**packed, "labels": packed["labels"].clone()}, "meta")
+        assert moved["labels"] is not moved["input_ids"]
+        state = a.state_dict()
+        b = MixtureLoader(cfg, 0, 1, 20)
+        b.load_state_dict(state)
+        for x, y in zip(run(a, 20), run(b, 20), strict=True):
+            assert torch.equal(x, y)
+        a.close()
+        b.close()
         test_tokenizer_mismatch(mix)
         test_config(mix)
         test_http(tmp, mix)

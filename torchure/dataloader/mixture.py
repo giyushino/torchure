@@ -232,6 +232,7 @@ class SourceStream:
         return {"epoch": self.epoch, "window": self.window, "pos": self.pos}
 
     def load_state_dict(self, state: dict) -> None:
+        self._blocks.clear()
         for futures in self._pending.values():
             for f in futures:
                 f.cancel()
@@ -371,10 +372,12 @@ class MixtureLoader:
         self._labels: np.ndarray | None = None
         self._labels_credit = self._credit
 
-    def reseed(self, seed: int) -> None:
+    def reseed(self, seed: int, step: int = 0) -> None:
         """a different shuffle (block order, windows, step plans). before the first batch only."""
         assert self.micro_index == 0, "reseed before iterating"
         self.seed = seed
+        self.micro_index = step * self.micro_per_step
+        self._next_step = step
         for stream in self.streams.values():
             stream.seed = seed
 
@@ -419,8 +422,7 @@ class MixtureLoader:
         if "labels" in self.keys:
             batch["labels"] = stacked("labels", torch.int64)
         else:
-            batch["labels"] = torch.empty_like(batch["input_ids"], pin_memory=self.pin_memory)
-            batch["labels"].copy_(batch["input_ids"])
+            batch["labels"] = batch["input_ids"]
         if "pixel_values" in self.keys:
             # uint8: normalizing is the vision model's job (siglip and clip
             # differ), on the gpu, after a 4x smaller host->device copy
@@ -437,6 +439,7 @@ class MixtureLoader:
         credit = self._labels_credit if step == self._labels_step else self._credit
         return {
             "micro_index": self.micro_index,
+            "seed": self.seed,
             "credit": dict(zip(self.names, credit.tolist(), strict=True)),
             "streams": {name: s.state_dict() for name, s in self.streams.items()},
             "mix_text": self.mix_text,
@@ -452,6 +455,9 @@ class MixtureLoader:
             print(f"note: data.{'mix' if self.mix_path else 'source'} "
                   f"({self.mix_path or self.mix_text}) changed since the checkpoint; "
                   "the new schedule applies from here")
+        self.seed = state.get("seed", self.seed)
+        for stream in self.streams.values():
+            stream.seed = self.seed
         self.micro_index = state["micro_index"]
         # a source added since the checkpoint starts fresh; one removed is dropped
         self._credit = np.array([state["credit"].get(name, 0.0) for name in self.names])
