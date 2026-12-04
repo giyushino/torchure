@@ -256,6 +256,41 @@ def test_ring_send_recv(mesh, dim, device):
     torch.testing.assert_close(t, x)
 
 
+def test_ring_reverse(mesh, dim, device):
+    # shift=-1 receives from coordinate+1, and undoes a shift=1 hop
+    c, g = mesh.coordinate(dim), mesh.size(dim)
+    x = rank_pattern((4,), c, device)
+    recv = C.ring_send_recv(x, mesh, dim, shift=-1)
+    torch.testing.assert_close(recv, rank_pattern((4,), (c + 1) % g, device))
+    back = C.ring_send_recv(C.ring_send_recv(x, mesh, dim), mesh, dim, shift=-1)
+    torch.testing.assert_close(back, x)
+
+
+def test_send_recv(mesh, dim, device):
+    # directed p2p between neighbours: a one-way pass down the line, then
+    # both directions in one batched call (two blocking calls would deadlock)
+    c, g = mesh.coordinate(dim), mesh.size(dim)
+    if g < 2:
+        raise Skip("needs group size >= 2")
+    x = rank_pattern((4, 3), c, device)
+    got = torch.full((4, 3), -999.0, device=device)
+    C.send_recv(
+        mesh, dim,
+        send=x if c < g - 1 else None, dst=c + 1 if c < g - 1 else None,
+        recv=got if c > 0 else None, src=c - 1 if c > 0 else None,
+    )
+    if c > 0:
+        torch.testing.assert_close(got, rank_pattern((4, 3), c - 1, device))
+
+    # pairs (0,1), (2,3), ... swap
+    peer = c + 1 if c % 2 == 0 else c - 1
+    if peer < g:
+        swapped = torch.empty((4, 3), device=device)
+        C.send_recv(mesh, dim, send=x, dst=peer, recv=swapped, src=peer)
+        torch.testing.assert_close(swapped, rank_pattern((4, 3), peer, device))
+        torch.testing.assert_close(x, rank_pattern((4, 3), c, device))
+
+
 def test_async_matches_sync(mesh, dim, device):
     # correctness of the (tensor, work) handle path; overlap itself is
     # measured later in the ddp profiler trace, not asserted here
@@ -354,6 +389,8 @@ TESTS = [
     test_fsdp_identity,
     test_all_to_all,
     test_ring_send_recv,
+    test_ring_reverse,
+    test_send_recv,
     test_async_matches_sync,
     test_subgroup_isolation,
     test_mesh_flatten,
