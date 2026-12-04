@@ -1,10 +1,16 @@
 """
-perplexity of a checkpoint over freshly streamed batches of its training set.
+perplexity of a checkpoint over freshly streamed batches of its training set
+(or, with a config that has `eval.source`, of that held-out set).
 
-there is no held-out split, so this is in-distribution perplexity: a
-progress / sanity signal, not a benchmark. the data seed is bumped from the
-training config's so the batches don't come in the order the run trained
-on, but they can still overlap what it saw.
+without eval.source this is in-distribution perplexity: a progress / sanity
+signal, not a benchmark. the data seed is bumped from the training config's
+so the batches don't come in the order the run trained on, but they can
+still overlap what it saw.
+
+the loss is the config's objective. for AR that is the token nll. for masked
+diffusion it is the objective's bound on the nll (one noise level per row,
+seeded), so the number printed is an upper bound on the perplexity, not
+comparable with an AR model's.
 
     uv run -m torchure.inference.eval_ppl \
         --config configs/qwen3_dense_climbmix_ddp.json --step 42000
@@ -16,7 +22,7 @@ import torch
 
 from torchure.dataloader.builder import build_dataloader
 from torchure.inference.common import load_config, load_model_and_tokenizer
-from torchure.loss.cross_entropy import cross_entropy_loss
+from torchure.objectives.builder import build_objective
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,7 +41,15 @@ def main() -> None:
 
     data_cfg = dict(config["data"])
     data_cfg["seed"] = data_cfg["seed"] + 1
+    if config["eval"]["source"] is not None:
+        data_cfg.update(source=config["eval"]["source"], mix=None)
     ignore_index = config["objective"]["config"]["ignore_index"]
+    objective = build_objective(config["objective"]["name"], config["objective"]["config"])
+    # an objective that isn't the token nll reports a bound on it
+    bound = config["objective"]["name"] != "AR"
+    kind = "nll bound" if bound else "loss"
+    # the same noise on every run of this script (masked diffusion)
+    torch.manual_seed(config["seed"])
     loader = build_dataloader(
         data_cfg, tokenizer, ignore_index, dp_rank=0, dp_size=1,
         total_steps=config["optimizer"]["scheduler"]["total_steps"],
@@ -45,22 +59,19 @@ def main() -> None:
     it = iter(loader)
     with torch.no_grad():
         for i in range(args.num_batches):
-            batch = next(it)
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                logits = model(input_ids)
-            loss = cross_entropy_loss(labels, logits.float(), ignore_index)
+            batch = {k: v.to(device) for k, v in next(it).items()}
+            with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
+                loss = objective.compute_loss(model, batch).float()
             losses.append(loss.item())
             running = sum(losses) / len(losses)
-            print(f"batch {i + 1}/{args.num_batches} || loss={loss.item():.4f} "
-                  f"|| running avg loss={running:.4f} || running ppl={math.exp(running):.2f}")
+            print(f"batch {i + 1}/{args.num_batches} || {kind}={loss.item():.4f} "
+                  f"|| running avg {kind}={running:.4f} || running ppl={math.exp(running):.2f}")
 
     avg_loss = sum(losses) / len(losses)
     loader.close()
     n_tokens = len(losses) * data_cfg["micro_batch_size"] * data_cfg["seq_len"]
-    print(f"\n{len(losses)} batches ({n_tokens} tokens) || avg loss={avg_loss:.4f} "
-          f"|| perplexity={math.exp(avg_loss):.2f}")
+    print(f"\n{len(losses)} batches ({n_tokens} tokens) || avg {kind}={avg_loss:.4f} "
+          f"|| perplexity{' <=' if bound else '='}{math.exp(avg_loss):.2f}")
 
 
 if __name__ == "__main__":

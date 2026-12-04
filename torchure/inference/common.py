@@ -3,16 +3,14 @@ shared model / tokenizer / checkpoint loading for the one-off inference
 scripts (perplexity eval, chat repl). they run outside the Trainer: a single
 process, straight off a checkpoint dir on disk.
 """
-from tokenizers import Tokenizer
-
 from torchure.checkpoint.checkpointer import Checkpointer
 from torchure.models.builder import build_model
 from torchure.config import load_config  # noqa: F401 -- re-exported for the scripts
-from torchure.utils import checkpoint_dir
+from torchure.utils import checkpoint_dir, load_tokenizer
 
 
 def load_model_and_tokenizer(config: dict, step: int, device: str):
-    tokenizer = Tokenizer.from_pretrained(config["data"]["tokenizer"])
+    tokenizer = load_tokenizer(config["data"]["tokenizer"])
     model = build_model(config["model"]["name"], config["model"]["config"])
 
     # the default (unsharded) layout: a checkpoint saved sharded by fsdp
