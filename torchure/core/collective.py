@@ -322,7 +322,13 @@ def ring_send_recv(
     wire_send, wire_recv, after = send_tensor, recv_tensor, None
     if _host_p2p(group, send_tensor):
         wire_send, wire_recv = send_tensor.cpu(), torch.empty_like(recv_tensor, device="cpu")
-        after = lambda: recv_tensor.copy_(wire_recv)  # noqa: E731
+
+        def after() -> None:
+            # no_grad: the buffer may already be an autograd output (context
+            # parallel's ring), and a recorded copy_ would cut its history
+            with torch.no_grad():
+                recv_tensor.copy_(wire_recv)
+
     # batched: blocking send-then-recv on every rank would deadlock
     reqs = dist.batch_isend_irecv(
         [
@@ -376,7 +382,8 @@ def send_recv(
     for req in dist.batch_isend_irecv(ops):
         req.wait()
     if wire_recv is not recv:
-        recv.copy_(wire_recv)
+        with torch.no_grad():
+            recv.copy_(wire_recv)
 
 
 def barrier(mesh: MeshLike | None = None, dim: str | None = None) -> None:

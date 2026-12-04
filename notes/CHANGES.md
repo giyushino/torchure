@@ -310,6 +310,10 @@ on the h100 box with `--steps 60` (it now prints `steady tps`, the mean past
   not comparable with the causal runs; `_ddp_h100_continue` keeps plain
   causal because it resumes one.
 - `data.workers` defaults to 8 processes for image sources, 0 for text.
+- **torch 2.10+cu130 -> 2.14.1+cu132** (11/23), because b300s need cuda
+  13.1+ and torch 2.10 has no cuda 13.2 build. on the h100 box 2.14.1+cu132
+  was level with 2.10+cu130 (237.8k vs 238.9k, TORCHTITAN_COMPARE.md). the
+  cpu suite and `tests/fused_linear_ce.py` have not been run on it yet.
 
 ## Opt-in (defaults unchanged)
 

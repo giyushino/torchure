@@ -1,8 +1,10 @@
 # torchure deep dive
 
 A walk through the whole codebase: what each piece does, why it is built that
-way, and how the pieces meet. Written against `main` at `b4d2a62`, plus the
-VLM, which lives on `origin/claude/experimental-arch` (section 12).
+way, and how the pieces meet. Written against the working tree on top of
+`0fe628d` (2026-11-21), including the uncommitted "round 3" changes described
+in `notes/CHANGES.md`. Where a behaviour is new or not yet measured on GPUs,
+the text says so.
 
 Reading order follows a training step from the outside in. Each section names
 the files it covers, so you can read the code alongside.
@@ -20,10 +22,11 @@ Contents
 9. [Parallelism: DDP, FSDP2, TP, EP](#9-parallelism-ddp-fsdp2-tp-ep)
 10. [Optimizer, schedule, grad clipping](#10-optimizer-schedule-grad-clipping)
 11. [Checkpointing and resume](#11-checkpointing-and-resume)
-12. [The VLM (branch `claude/experimental-arch`)](#12-the-vlm-branch-claudeexperimental-arch)
+12. [Experimental architectures: VLM, looped, masked diffusion](#12-experimental-architectures-vlm-looped-masked-diffusion)
 13. [Inference and profiling](#13-inference-and-profiling)
 14. [Tests and CI](#14-tests-and-ci)
-15. [Loose ends found while reading](#15-loose-ends-found-while-reading)
+15. [Appendix: one microbatch, tensor by tensor](#15-appendix-one-microbatch-tensor-by-tensor)
+16. [Loose ends found while reading](#16-loose-ends-found-while-reading)
 
 ---
 
@@ -55,10 +58,15 @@ Three ideas run through everything:
 - **Hooks, not wrappers.** DDP, FSDP, TP and EP never wrap the model or change
   its `forward`. They register module hooks and grad hooks, and (for sharding)
   replace a parameter's storage. The model files stay plain PyTorch.
-- **The model declares, the engine acts.** A model exposes a small contract
+- **The model declares, the engine acts.** A model subclasses
+  `LanguageModel` (`models/layers.py`) and exposes a small contract
   (`blocks`, `norm`, `lm_head.weight`, `init_weights()`, `tp_plan()`,
   optionally `ep_plan()` and `balance_step()`). The parallelism code reads no
   other attribute names.
+- **Determinism by arithmetic.** Wherever ranks must agree without talking
+  (which data each reads, the order collectives are issued, how a checkpoint
+  is cut), the answer is a pure function of `(seed, step, rank coordinates)`
+  rather than a message.
 
 Runtime dependencies are `torch==2.10`, `numpy`, `tokenizers`, `pyarrow`
 (`pillow` and `wandb` are optional extras). There is no `datasets`, no torch
@@ -80,8 +88,10 @@ Runtime dependencies are `torch==2.10`, `numpy`, `tokenizers`, `pyarrow`
   `dist.init_process_group`, otherwise every rank's NCCL context lands on
   GPU 0.
 - Builds a `Trainer`, then runs `trainer.train()` or, with `--steps N`,
-  `trainer.train_n_step_test(N)` (benchmark mode: no checkpointing, no
-  wandb, prints throughput and peak memory).
+  `trainer.train_n_step_test(N, warmup_steps)` (benchmark mode: no
+  checkpointing, no wandb; prints throughput, peak memory and a
+  steady-state tok/s past `--warmup-steps`; section 3.6).
+- The whole run is inside `try / finally: dist.destroy_process_group()`.
 
 ### `torchure/config.py`
 
@@ -127,12 +137,65 @@ Config keys worth knowing:
 | `parallelism` | `"ddp"` or `"fsdp"`: how the dp axes hold the model |
 | `ddp.bucket_mb`, `ddp.reduce_dtype` | bucket cap; dtype grads are all-reduced in |
 | `fsdp.param_dtype`, `fsdp.reduce_dtype`, `fsdp.prefetch` | gathered-weight dtype, grad wire dtype, units gathered ahead |
+| `fsdp.reshard_after_forward` | `true` (default) frees gathered weights after each unit's forward; `false` keeps them until backward (section 9.2) |
 | `tp.vocab_parallel`, `tp.sequence_parallel`, `tp.sp_dim`, `tp.overlap` | see section 9.3 |
 | `compile`, `compile_mode` | per-block `torch.compile` |
 | `activation_checkpointing` | recompute block activations in backward |
 | `doc_mask` | attend within documents only |
-| `data.*` | section 5 |
+| `data.*` | section 5.2 |
 | `checkpointing.*` | section 11 |
+| `log_every` | steps per log window (10) |
+| `seed` | model init and per-rank RNG streams (67) |
+| `wandb.enabled`, `.project`, `.entity` | optional logging, rank 0 only |
+
+### A resolved example
+
+`configs/qwen3_dense_climbmix_fsdp_h100.json` is 30 lines:
+
+```json
+{ "base": "qwen3_dense_climbmix.json", "doc_mask": true,
+  "mesh": {"dp_shard": 4}, "parallelism": "fsdp",
+  "optimizer": {"scheduler": {"warmup_ratio": 0.01, "total_steps": 42000}},
+  "data": {"global_batch_size": 32, "micro_batch_size": 8},
+  "fsdp": {"param_dtype": "bfloat16", "reduce_dtype": "float32", "prefetch": 1},
+  "checkpointing": {"save_steps": 6000}, "run_name": "climbmix_fsdp_h100" }
+```
+
+After `load_config` it is the base's model, optimizer (`adamw`, lr 3e-4,
+betas 0.9/0.95, weight decay 0.1, `max_norm` 1.0), objective and data
+source, with: `mesh` replaced whole by `{"dp_shard": 4}` (the base's
+`{"dp": 1}` is gone, not merged); `optimizer.scheduler` merged key by key
+(`type: "wsd"` and `decay_ratio: 0.1` survive from the base, `warmup_ratio`
+and `total_steps` are overridden); `data` merged the same way; and every
+key the file never mentions filled from `SCHEMA` (`compile: true`,
+`tp.*`, `ddp.*`, `fsdp.reshard_after_forward: true`, `data.workers: null`,
+`checkpointing.async_save: true`, ...).
+
+### Configs in the repo
+
+All but four inherit from `qwen3_dense_climbmix.json` (Qwen3 0.6B, one GPU,
+ClimbMix from the hub, `seq_len` 4096, 100 steps).
+
+| config | model | mesh / parallelism | notes |
+|---|---|---|---|
+| `qwen3_dense_climbmix` | Qwen3 0.6B | `dp: 1` | the root config |
+| `qwen3_dense` | same | same | dolma3 instead of ClimbMix |
+| `qwen3_100m_laptop` | Qwen3 12 layers x 512 | `dp: 1` | `seq_len` 2048, lr 1e-3, 5000 steps, `keep_last_n: 2` |
+| `qwen3_dense_climbmix_ddp` | 0.6B | `dp: 8`, ddp | global batch 16 |
+| `qwen3_dense_climbmix_ddp_a6000` | 0.6B | `dp: 8`, ddp | 16k steps, wandb |
+| `qwen3_dense_climbmix_ddp_h100` | 0.6B | `dp: 4`, ddp | micro 4, global 32, 42k steps, `doc_mask` |
+| `..._ddp_h100_continue` | 0.6B | `dp: 4`, ddp | `resume: "auto"` with `resume_scheduler` and `resume_dataloader` false, 84k steps: extends the run above under a new schedule; plain causal because it resumes a causal run |
+| `qwen3_dense_climbmix_fsdp_h100` | 0.6B | `dp_shard: 4`, fsdp | micro 8, `doc_mask` |
+| `qwen3_dense_climbmix_hsdp_h100` | 0.6B | `dp_replicate: 2, dp_shard: 2`, fsdp | micro 4, `doc_mask` |
+| `qwen3_dense_climbmix_tp_h100` | 0.6B | `dp_shard: 2, tp: 2`, fsdp | vocab + sequence parallel, `doc_mask` |
+| `qwen3_4b_dense_climbmix_ddp` | Qwen3 36 layers x 2560 | `dp: 4`, ddp | micro 1, global 16 |
+| `qwen3_dense_mix_smoke` | 0.6B | `dp: 1` | `data.mix: mixes/example_mix.py` |
+| `olmo3_7b_dolma` | OLMo 3 7B | `dp: 1` | own root config |
+| `kimi_k31_4b_climbmix` | Kimi 4B | `dp: 4`, ddp | `compile: false`, activation checkpointing; own root |
+| `kimi_k31_4b_climbmix_fsdp_ep` | Kimi 4B | `dp_shard: 2, ep: 2`, fsdp | |
+| `qwen3_vl_coco`, `_ddp_h100` | Qwen3 + SigLIP | `dp: 1` / `dp: 4` | COCO captions, `seq_len` 128; own root |
+| `looped_qwen3_climbmix`, `_ddp_h100` | looped 2 + 4x6 + 2 | `dp: 1` / `dp: 4` | own root |
+| `qwen3_diffusion_climbmix`, `_ddp_h100` | 0.6B, `causal: false` | `dp: 1` / `dp: 4` | `masked_diffusion` objective |
 
 ---
 
@@ -152,7 +215,10 @@ before.
    `ep_size` default to 1 because the mesh drops size-1 axes.
 3. Tokenizer (`Tokenizer.from_pretrained`).
 4. `_build_model()` (below).
-5. `model.activation_checkpointing`, `model.doc_mask_eos` set from config.
+5. `model.activation_checkpointing` set from config. With `doc_mask`, the
+   trainer asserts `model.supports_doc_mask` and that the model is causal
+   (`doc_mask` cannot be combined with `causal: false`), then sets
+   `model.doc_mask_eos` to the eos id.
 6. Reseed: `torch.manual_seed(seed + 1 + dp_coordinate)`. Every data rank
    gets its own random stream after init; TP peers share a dp coordinate and
    so share a stream.
@@ -194,7 +260,9 @@ else:     materialize(model) # core/meta.py: real storage at the (tp/ep-cut) sha
 ```
 
 TP and EP cut first; FSDP then shards whatever is left on the rank along
-`dp_shard`.
+`dp_shard`. With `mesh.ep > 1` on a dense model, `ep_plan()` returns the
+base class's empty list and the trainer asserts with "expert parallel needs
+a moe model".
 
 `_init_shards` seeds each rank by its **shard cell**,
 
@@ -246,9 +314,17 @@ Ordering constraints:
 - Clipping comes after all three syncs, because only then is every `.grad`
   the final (sharded or replicated) gradient.
 
-`_balance_experts` calls `model.balance_step(reduce)` if the model has one
-(MoE router-bias balancing, section 7.4). `reduce` all-reduces expert loads
-over `dp` so every rank applies the same bias update.
+`_balance_experts` calls `model.balance_step(reduce)` (MoE router-bias
+balancing, section 7.4). The `LanguageModel` base returns `{}`, so a dense
+model needs no special case. `reduce` all-reduces expert loads over `dp` so
+every rank applies the same bias update.
+
+**Gradient accumulation arithmetic.** Each microbatch's loss is divided by
+`microbatches_per_step` before `backward()`, and DDP / FSDP average
+gradients over the data ranks. So the gradient the optimizer sees is the
+mean over all `global_batch_size` rows, regardless of how the batch is cut
+into microbatches and ranks. (Exactly so when every microbatch has the same
+number of scored tokens, which holds for packed text.)
 
 ### 3.4 The step loop
 
@@ -274,6 +350,54 @@ arrives twice (directly, and forwarded by torchrun).
 
 `train()`'s `finally` waits for the last async checkpoint write and finishes
 the wandb run, so a crash shows as crashed rather than "running".
+
+### 3.6 Benchmark mode
+
+`_run_steps` returns its log windows as `(last step, steps, seconds)`.
+`train_n_step_test(n_steps, warmup_steps)` runs `n_steps` without
+checkpointing and then reports the mean tok/s over the windows that
+**start** at or after `warmup_steps` (default `min(20, n_steps // 2)`),
+leaving out compile, allocator and clock warmup:
+
+```
+uv run -m torchure.train.train --config <cfg> --steps 60
+...
+steady tps (steps 21-60): <tok/s>
+```
+
+With `log_every: 10` and `--steps 60` the windows end at 10, 20, ..., 60;
+the ones starting at step 20 or later are the last four, so the number
+covers steps 21-60. `AGENTS.md` and `notes/CHANGES.md` set the rule for
+performance claims: compare this number between runs with the same warmup
+and step count, **interleaved** A/B/A/B on real GPUs.
+
+### 3.7 Timing and logging helpers
+
+`@debug_time` (`utils.py`) prints how long a call took, on rank 0 only. It
+wraps `_build_mesh`, `_build_model`, `_compile`, `_build_dataloader`,
+`checkpoint` and `train_n_step_test`, so a launch prints where startup time
+went.
+
+`_log_metrics` sends to wandb: `train/loss`, `train/grad_norm`, `train/lr`,
+`train/tokens`, `perf/tps`, `perf/step_time`, `perf/peak_mem_gib`, the mix
+weights as `mix/<name>` (if there is more than one source) and any extra
+metrics from `train_step` (the MoE balance stats). The wandb step is the
+count of **completed** steps, the same convention as checkpoints; wandb
+silently drops logs at a step at or below the last one, so the two must
+agree after a resume.
+
+### 3.8 Precision: what runs in which dtype
+
+| thing | dtype | why |
+|---|---|---|
+| master weights, Adam moments | fp32 | optimizer precision |
+| forward / backward compute | bf16 | `torch.autocast(bfloat16)` around `compute_loss` |
+| residual stream | bf16 | `to_compute_dtype(token_emb(x))` (section 6.2) |
+| RoPE tables, q/k L2 norms, KDA state, softmax in the loss | fp32 | numerically sensitive |
+| FSDP gathered weights | `fsdp.param_dtype` (bf16) | half the bytes on the wire and in memory |
+| gradients on the wire | `ddp.reduce_dtype` / `fsdp.reduce_dtype` (fp32 by default) | optional bf16 halves comm |
+| `.grad` at `optimizer.step()` | fp32 | |
+| fp32 matmuls that autocast leaves alone | TF32 | `allow_tf32`, `set_float32_matmul_precision("high")` |
 
 ---
 
@@ -314,6 +438,30 @@ its tp group is ranks [4,5,6,7]; its dp group is ranks [1,5]
 | `dp` | `dp_replicate x dp_shard` (`x ep` under EP) | every rank that reads its own data: dataloader split, loss averaging, dense grad sync |
 | `dp_expert` | `dp_replicate x dp_shard` (only with EP) | ranks holding a replica of the same experts |
 | `dp_replicate_ep` | `dp_replicate x ep` (only with EP) | ranks holding a whole replica of a dense FSDP shard |
+
+**Worked example: `{"dp_replicate": 2, "dp_shard": 2, "tp": 2}`, 8 ranks.**
+Strides are `tp: 1`, `dp_shard: 2`, `dp_replicate: 4`, so rank `r` sits at
+`(r // 4, (r // 2) % 2, r % 2)`.
+
+| axis | groups (member ranks) |
+|---|---|
+| `tp` | [0,1] [2,3] [4,5] [6,7] |
+| `dp_shard` | [0,2] [1,3] [4,6] [5,7] |
+| `dp_replicate` | [0,4] [1,5] [2,6] [3,7] |
+| `dp` (flattened) | [0,2,4,6] [1,3,5,7] |
+
+Rank 6 is at `(1, 1, 0)`: its `tp` peer is rank 7 (same data, other half of
+each TP-split weight), its `dp_shard` peer is rank 4 (holds the other FSDP
+shard of the same replica), its `dp_replicate` peer is rank 2 (holds the
+same shard in the other replica), and its `dp` coordinate is 3, so it reads
+data stream 3 of 4. Ranks 6 and 7 share that coordinate and get identical
+batches.
+
+**With expert parallel: `{"dp_shard": 2, "ep": 2}`, 4 ranks.** `ep` groups
+are [0,1] [2,3]; `dp_shard` groups are [0,2] [1,3]; `dp` is all four ranks
+(each reads its own data); `dp_expert` is [0,2] [1,3] (the copies of one
+expert slice); `dp_replicate_ep` is [0,1] [2,3] (the ranks holding a whole
+copy of one dense shard).
 
 ### 4.2 `core/collective.py`
 
@@ -387,13 +535,60 @@ reference, and the optimizer never sees one.
 ## 5. The dataloader
 
 Files: `dataloader/{builder,mixture,sources,shards,prefetcher,tokenize_shards}.py`.
+Notes: `notes/DATA_LOADING.md`, `notes/DATA_MIXING.md`.
 
 There is one loader, `MixtureLoader`. A single dataset (`data.source`) is a
-mix of one source at weight 1. The design goal was **random access**: once a
-block of data is addressable by a byte range, resume, rank splitting,
-shuffling and mixing all reduce to arithmetic.
+mix of one source at weight 1. There is no torch `DataLoader`, no Hugging
+Face `datasets`, and nothing is downloaded ahead of time or written to disk.
 
-### 5.1 Layers
+### 5.1 Why it is built this way
+
+The loader it replaced was `datasets.load_dataset(streaming=True)` → shuffle
+buffer → `split_dataset_by_node` → `.map` packing → a `StatefulDataLoader`
+with spawn workers. Its problems, each of which a design decision below
+answers:
+
+| old problem | cause | answer here |
+|---|---|---|
+| resume took minutes | a streamed shard has no seek; HF re-downloads and re-parses every record already consumed in the shard | blocks are byte ranges; state is three integers per source; resume refetches one window |
+| `resume_dataloader: false` replayed the run's own data | same seed, epoch 0 | `reseed(seed + step)` |
+| every rank read the whole stream | ranks get whole shards only when dp divides the shard count (COCO: 182 shards over 4 ranks) | blocks are dealt round-robin to ranks, disjoint |
+| weak shuffle | a 1000-doc buffer over a stream that may be sorted by topic | a full per-epoch block permutation plus a row shuffle within windows of several blocks |
+| slow start | 30 s (ClimbMix) to 110-180 s (COCO) to the first batch | 4-14 s |
+| static mixing | `interleave_datasets(probabilities=...)` has no schedule | a Python `weights(step, total_steps)` function |
+
+The single idea: **random access**. Once a block of data is addressable by a
+byte range, resume, rank splitting, shuffling and mixing are all arithmetic
+on block indices, and every rank can do that arithmetic independently.
+
+### 5.2 Config keys (`data.*`)
+
+| key | default | meaning |
+|---|---|---|
+| `source` | `null` | one dataset: a location string, or `{"path", "files", "text_field", "image_field", "window_blocks"}` |
+| `mix` | `null` | path to a mix script (several sources, scheduled). Exactly one of `source` / `mix` |
+| `tokenizer` | required | a `tokenizers` name on the hub, e.g. `Qwen/Qwen3-0.6B` |
+| `eos_token`, `pad_token` | required | token strings; eos ends every document, pad fills caption rows |
+| `seed` | 42 | seeds block order, window shuffles and step plans |
+| `global_batch_size` | required | rows per optimizer step, over all ranks |
+| `micro_batch_size` | required | rows per backward, per rank |
+| `seq_len` | required | tokens per row |
+| `block_mb` | 16 | bytes per range request (token shards, JSONL) |
+| `window_blocks` | 4 | blocks per shuffle window (a source can override) |
+| `prefetch_windows` | 2 | windows downloading ahead of the current one |
+| `fetch_threads` | 8 | threads that download / tokenize / decode |
+| `workers` | `null` | processes that fetch instead of the threads. `null` picks **8 for image sources, 0 for text**; a number overrides |
+
+Locations, anywhere a path is accepted:
+
+```
+/abs/or/relative/dir                      local disk (pread)
+https://host/prefix                       any server that honours Range (r2, s3, a cdn)
+hf://datasets/<org>/<name>[/<subdir>]     the hub; HF_TOKEN is sent if set
+<any of the above>/file.jsonl             a single file
+```
+
+### 5.3 Layers and startup
 
 ```
 MixtureLoader            per-step plan: which source each row comes from
@@ -403,219 +598,620 @@ MixtureLoader            per-step plan: which source each row comes from
 CUDAPrefetcher           host → device copy on a side stream, one batch ahead
 ```
 
-### 5.2 `Reader` (`shards.py`)
+What `MixtureLoader.__init__` does, in order:
 
-Byte-range reads from a local path, any HTTP server that honours `Range`, or
-`hf://datasets/<org>/<name>[/<subdir>]` (rewritten to the hub's
-`resolve/main` URL by `resolve`).
+1. Load the mix: `load_mix(path)` imports the script as a module and checks
+   it has a non-empty `SOURCES` dict and a callable `weights`. For
+   `data.source` it synthesizes `SOURCES = {"data": spec}` and a constant
+   weight function. The script's text (or the source spec as JSON) is kept
+   as `mix_text` for the checkpoint.
+2. Compute `micro_per_step = global_batch / (micro x dp_size)`.
+3. Resolve eos / pad ids through the tokenizer, build one `RowConfig`.
+4. Create the fetch `ThreadPoolExecutor(fetch_threads)`.
+5. **Open every source in parallel** on that pool (`open_source`). Listing a
+   hub dataset and reading parquet footers is a few seconds of round trips
+   per source.
+6. Check the sources agree on `eos_id` and on their row keys (text and image
+   sources cannot be mixed).
+7. Decide on worker processes (section 5.9) and build a `submit(block) →
+   Future` function per source.
+8. Create one `SourceStream` per source.
+9. Zero the plan state: `micro_index`, `_credit`, `_next_step`.
 
-Over HTTP:
+Nothing is fetched until the first `next()`.
 
-- One kept-alive connection per (host, thread), stored in a
-  `threading.local`.
-- **Redirect cache.** The hub answers every resolve URL with a redirect to a
-  presigned CDN URL. A fresh connection plus that redirect was most of a
-  3.5 MB read (0.38 s vs 0.08 s). The target is cached per file; if the
-  cached target returns 401/403/404 (signature expired) it is dropped and
-  resolved again.
-- `HF_TOKEN` is sent only to `huggingface.co`, never to the redirect target.
-- Retries on 408/425/429/5xx and connection errors, with exponential backoff
-  and jitter capped at a minute. A server that ignores `Range` (answers 200)
-  is an error; a short body is retried.
-- `__getstate__` drops the thread-local so a `Reader` can be pickled to
-  worker processes.
+### 5.4 `Reader` (`shards.py`)
 
-### 5.3 Source kinds (`sources.py`, `shards.py`)
+Byte-range reads of one source's files, shared by every fetch thread.
 
-`open_source(spec, ...)` picks the kind from the files at the location. Every
-source exposes the same surface:
+- **Local**: `os.pread`; a short read is an `OSError`.
+- **`hf://`**: `resolve()` rewrites it to
+  `https://huggingface.co/datasets/<org>/<name>/resolve/main[/<subdir>]`.
+- **HTTP** (`_http_read`), a hand-written loop over `http.client`:
+  - One **kept-alive connection per (scheme, host, thread)** in a
+    `threading.local`. A failed request drops the connection.
+  - **Redirect cache.** The hub answers every resolve URL with a redirect to
+    a presigned CDN URL. The target is cached per file in `_redirects`; up to
+    5 hops are followed. If a cached target answers 401/403/404 (the
+    signature expired) the entry is dropped and the original URL is resolved
+    again.
+  - **Auth stays home.** `HF_TOKEN` is attached only when the request's host
+    equals the original URL's host, so it never reaches the CDN. The
+    separate `get()` path (used for listings and size probes) does the same
+    through `_StripAuthOnRedirect`.
+  - **Validation.** With a `Range` header the status must be 206: a server
+    that ignores `Range` and answers 200 with the whole file is an error, not
+    a silent full download. A body shorter than requested is retried.
+  - **Retries**: 408/425/429/500/502/503/504 and connection errors, up to 8
+    times, exponential backoff `0.5 * 2^(attempt-1)` s with jitter in
+    `[0.5, 1.5)`, capped at 60 s. Any other 4xx raises immediately; 404 is
+    `FileNotFoundError`.
+- `size(path)` uses `os.path.getsize` locally and a one-byte range read's
+  `Content-Range` over HTTP.
+- `__getstate__` / `__setstate__` drop and recreate the thread-local, so a
+  `Reader` (and the source holding it) can be pickled to worker processes.
+
+Measured, a 3.5 MB range read from the hub: 0.38 s with a new connection
+through the resolve URL, 0.29 s to the CDN URL with a new connection,
+**0.08 s** to the CDN URL over a kept-alive connection.
+
+### 5.5 Opening a source (`sources.open_source`)
+
+`parse_spec` turns a string or dict into a `SourceSpec(path, files,
+text_field="text", image_field=None, window_blocks=None)`; unknown keys are
+an error. Then:
+
+1. **Single file?** If the path ends in a known extension, the location is
+   split into directory + file name (handling `hf://`, URLs and local paths
+   separately) and the file's size is probed.
+2. **Otherwise, token shards?** Probe for `index.json` (a read over HTTP, an
+   `isfile` locally). If present: build a `TokenSource`, assert no
+   `image_field`, and assert the recorded tokenizer equals the config's.
+3. **Otherwise, raw files.** `list_files` walks the directory locally, or
+   pages through the hub's tree API
+   (`/api/datasets/<org>/<name>/tree/<rev>/<subdir>?recursive=true`,
+   following `Link: rel="next"`). Plain HTTP directories cannot be listed:
+   point at one file, a token-shard directory, or an `hf://` location. Files
+   are filtered to known extensions and then by the optional `files` glob
+   (`fnmatch`).
+4. All remaining files must be **one kind**; otherwise the error says to use
+   `files` to pick.
+5. An `image_field` requires parquet and a model with a vision tower.
+6. Dispatch: `.jsonl` → `JsonlSource`, `.parquet` → `ParquetSource`,
+   `.jsonl.zst` / `.jsonl.gz` → `CompressedJsonlSource`.
+
+Every source exposes the same surface to `mixture.py`:
 
 ```
 source.blocks         descriptors; a pure function of the files, identical on every rank
 source.fetch(block)   {key: array}, one row per leading index; deterministic
 source.keys           ("input_ids",) or ("input_ids", "labels", "pixel_values")
 source.eos_id
-source.window_blocks  default blocks per shuffle window, or None
+source.window_blocks  default blocks per shuffle window, or None for the loader's
 ```
 
-| kind | block | how it is read |
-|---|---|---|
-| `*.jsonl` (`JsonlSource`) | a ~`block_mb` byte range | see below |
-| `*.jsonl.zst` / `.gz` (`CompressedJsonlSource`) | a whole file | compressed streams do not seek; `window_blocks = 1` |
-| `*.parquet` (`ParquetSource`) | one row group | footers read once at startup (last 64 KB of each file, 32 threads); a row group is one range read covering just the needed columns |
-| `index.json` + `*.bin` (`TokenSource`) | `block_mb` of pre-tokenized `seq_len` rows | written by `tokenize_shards.py` |
+Two properties carry the whole design: `blocks` must be **identical on
+every rank** (so ranks can split them without talking), and `fetch` must be
+**deterministic** (so resume can refetch a block and get the same rows).
 
-**JSONL without an index.** A block `[start, end)` owns the lines that
-*start* in it. It reads from `start - 1` and skips to just after the first
-newline it finds. If the block begins on a line boundary that newline is
-byte `start - 1` itself and nothing is lost; otherwise the skipped partial
-line belongs to the previous block. Then it reads past `end`, in growing
-chunks, until its last line's newline. Every line therefore has exactly one owner
-whatever the block size; a line longer than a block leaves the blocks inside
-it empty.
+### 5.6 The source kinds
 
-**Parquet.** `_SpanFile` is a fake seekable file handed to pyarrow: reads
-inside a preloaded byte span come from memory, anything else is a range
-read. `_span(block)` computes the byte range covering the row group's column
-chunks for just the fields being read.
+| kind | block descriptor | block size | a resume refetches |
+|---|---|---|---|
+| `*.jsonl` | `ByteRange(file, start, end)` | ~`block_mb` of text | one 16 MB range |
+| `*.jsonl.zst` / `.gz` | `WholeFile(file)` | a whole file | one file (dolma: ~85 MB) |
+| `*.parquet` | `RowGroup(file, group)` | one row group | one row group |
+| `index.json` + `*.bin` | `Block(file, row, num_rows)` | ~`block_mb` of tokens | one range |
 
-**Text rows** (`RawSource.tokenize` / `pack`): the block's docs go through
-`tokenizer.encode_batch`, each doc is followed by eos, everything is
-concatenated and cut into `seq_len` rows. The block's tail (< `seq_len`
-tokens) is dropped, about 0.1% of a 16 MB block. Token dtype is `uint16` if
-the vocab fits, else `uint32`. Rows are **packed**: a row can hold several
-documents and a document can span rows. No padding, no attention mask.
-
-**Caption rows** (`image_field` set, parquet only), for a VLM. One image and
-one caption per row, not packed:
+**JSONL without an index** (`JsonlSource`). Blocks are fixed byte ranges
+(`_make_blocks`: at least 4096 bytes, halved until there are at least
+`dp_size` blocks). A block `[start, end)` owns the lines that *start* in it
+(`lines`):
 
 ```
-<|vision_start|> <|image_pad|> x num_image_tokens <|vision_end|> caption eos pad...
+read [start-1, end)
+if start > 0:  cut everything up to and including the first newline
+               (if byte start-1 IS a newline, nothing real is lost: the block
+                begins on a line boundary; otherwise the partial line belongs
+                to the previous block)
+               no newline at all → return b"": the block sits inside one long
+               line that an earlier block owns
+while the data does not end in a newline and the file has more:
+               read on in chunks of 64 KB, doubling up to 16 MB, stopping at
+               the first newline
 ```
 
-`labels` are `ignore_index` over the image span and the padding. Images are
-decoded with PIL on the fetch threads (PIL releases the GIL while decoding);
-JPEGs use `draft()` to downscale by 2/4/8 inside the decoder before the
-bicubic resize. `pixel_values` stay **uint8** `(3, S, S)`; normalizing is the
-vision tower's job, on the GPU, after a 4x smaller host-to-device copy.
+So every line has exactly one owner whatever the block size, with no index
+file and no coordination. This is tested for block sizes from 4 KB up, a
+file without a trailing newline, and lines spanning several blocks.
+`records` then `json.loads` each non-blank line and takes `text_field`.
 
-`RowConfig` carries what a raw source needs (`seq_len`, tokenizer, eos/pad
-ids, `ignore_index`, and `Vision(image_size, num_image_tokens)`). The trainer
-passes `vision` only if the model has a `num_image_tokens` attribute.
+**Compressed JSONL** (`CompressedJsonlSource`). Compressed streams do not
+seek, so a block is a whole file, decompressed with the stdlib
+(`compression.zstd` in Python 3.14, or `gzip`). Its class-level
+`window_blocks = 1`, since one file is already tens of MB.
 
-**Token shards** (`TokenSource`): `index.json` records dtype, tokenizer,
-eos id and the files with their token counts. Rows are cut per file. The
-loader refuses a source whose recorded tokenizer differs from the config's.
-`tokenize_shards.py` produces these from any raw source: blocks are
-tokenized on a thread pool, written in block order, docs never straddle
-`.bin` files, and `index.json` is written last (via `os.replace`) so a source
-is readable only once complete.
+**Parquet** (`ParquetSource`).
 
-Both source families shrink their block size until there are at least
-`dp_size` blocks, because every dp rank must own at least one.
+- At startup `_make_blocks` reads each file's **footer** once: the last
+  64 KB, on 32 threads, parsed by pyarrow through a `_SpanFile`. It checks
+  the needed columns exist and emits one `RowGroup` per non-empty row group.
+- `_SpanFile` is a fake seekable file of known size: a read inside a
+  preloaded span is served from memory; anything else becomes a range read
+  (counted in `misses`).
+- `_span(block)` computes the byte range covering the row group's column
+  chunks for **only the fields being read** (from each column's
+  dictionary/data page offset and compressed size), so a row group is one
+  range request.
+- `records` reads the row group with the cached footer metadata. HF's
+  `Image` feature is a struct `{bytes, path}`; a plain binary column also
+  works.
 
-### 5.4 `SourceStream`: one rank's stream over one source
+**Token shards** (`TokenSource`, `shards.py`). A directory or URL prefix:
+
+```
+index.json   {"format": "torchure-tokens", "version": 1, "dtype": "uint32",
+              "tokenizer": "Qwen/Qwen3-0.6B", "eos_id": 151643,
+              "files": [{"path": "000000.bin", "num_tokens": ...}, ...]}
+000000.bin   raw little-endian tokens, each doc followed by eos
+```
+
+Each file is cut into `seq_len` rows (its tail is dropped: at most one row
+per file) and rows into blocks of `block_mb`. At `seq_len` 4096 and uint32,
+a row is 16 KB, so a 16 MB block is 1024 rows. `fetch` is one range read and
+an `np.frombuffer(...).reshape`: no parsing, no tokenizing.
+
+### 5.7 Turning records into rows (`RawSource`)
+
+**Text rows** (`tokenize`, `pack`):
+
+```python
+encodings = tokenizer.encode_batch(texts)           # one Rust call for the block
+flat = [doc0 ..., eos, doc1 ..., eos, ...]          # uint16 if vocab <= 65536 else uint32
+rows = flat[: n * seq_len].reshape(n, seq_len)      # the tail (< seq_len) is dropped
+```
+
+Rows are **packed**: a row can hold several documents and a document can
+span rows. There is no padding and no attention mask. A row starts on a
+document boundary only at the start of a block. The dropped tail is at most
+one row per block: about 0.1% at 16 MB JSONL blocks, about 0.2% at
+fineweb-edu's ~1M-token row groups. Cross-document attention within a row is
+what `doc_mask` removes (section 6.2).
+
+**Caption rows** (`_caption_rows`; `image_field` set, parquet only). One
+image and one caption per row, **not** packed:
+
+```
+ids:     <|vision_start|> <|image_pad|> x num_image_tokens <|vision_end|> caption eos pad...
+labels:  ignore_index over the prefix ........................  caption eos  ignore_index...
+```
+
+- The prefix is built once in `__init__` from the tokenizer's own special
+  tokens (each must exist in the vocab). `seq_len` must exceed its length.
+- Captions are encoded with `add_special_tokens=False` and truncated to
+  `seq_len`.
+- Images: `Image.open` → `draft("RGB", (S, S))` (JPEG only: a DCT-domain
+  2/4/8x downscale inside the decoder, about 25% faster, pixels differ
+  slightly from a full decode) → `convert("RGB")` → bicubic resize to
+  `S x S` → `(3, S, S)` **uint8**.
+- Normalizing is left to the vision tower, on the GPU. SigLIP and CLIP use
+  different constants, and uint8 makes the host-to-device copy 4x smaller.
+
+PIL releases the GIL while decoding: 1 → 16 threads scaled 221 → 2,390
+images/s.
+
+### 5.8 `SourceStream`: one rank's stream over one source
 
 Position is three integers: `(epoch, window, pos)`.
 
-- **Blocks per epoch.** `perm = rng(seed, source_key, epoch).permutation(n_blocks)`;
-  this rank takes `perm[dp_rank::dp_size]`. Ranks get disjoint blocks, so
-  each downloads 1/dp of the data. `source_key` is `crc32(name)`, so adding a
-  source to a mix does not reshuffle the others.
-- **Windows.** The rank's blocks are grouped into windows of `window_blocks`.
-  A window's rows are permuted with
-  `rng(seed, source_key, epoch, dp_rank, window)`.
-- **Prefetch.** `_load` makes the current window resident and submits the
-  next `prefetch_windows` windows to the pool, crossing an epoch boundary if
-  needed.
-- **No concatenation.** A window can be hundreds of MB. Its blocks are kept
-  as separate parts; `_where[row] = (part, row_in_part)` maps a window row to
-  its block, and rows are gathered by index straight into the batch tensor.
-- An empty window (raw blocks shorter than `seq_len`) is skipped; a whole
-  epoch of empties is an assertion.
+Every random decision is a pure function of a key tuple
+(`_rng(*keys) = np.random.default_rng([...])`):
 
-`take()` returns one row and advances. Because `fetch(block)` is
-deterministic, `state_dict()` is just `{epoch, window, pos}` and resume
-refetches one window: **O(1) resume**.
+| decision | key | same on every rank? |
+|---|---|---|
+| block order within an epoch | `(seed, crc32(name), epoch)` | yes: that is what makes the split disjoint |
+| row order within a window | `(seed, crc32(name), epoch, dp_rank, window)` | no: per rank |
+| source label order within a step | `(seed, step)` | yes: that is what makes the plan shared |
 
-### 5.5 `MixtureLoader`: the per-step plan
+`crc32(name)` gives each source a stable key, so adding a source to a mix
+does not reshuffle the others.
 
-A mix script is plain Python:
+Mechanics:
+
+- **`_my_blocks(epoch)`**: `perm[dp_rank::dp_size]`. Cached per epoch; only
+  the current and previous epoch are kept, since prefetch crosses at most one
+  boundary.
+- **Windows**: the rank's blocks in groups of `window_blocks`;
+  `_num_windows = ceil(n / window_blocks)`. `_next(epoch, window)` rolls into
+  the next epoch after the last window, so the stream never ends.
+- **`_submit(epoch, window)`**: submit `fetch` for each block of that window
+  and remember the futures in `_pending`. Idempotent.
+- **`_load()`**: submit and collect the current window, then submit the next
+  `prefetch_windows` windows. If the window came out empty (raw blocks
+  shorter than `seq_len`) it is skipped as if consumed; a whole epoch of
+  empties is an assertion.
+- **No concatenation.** A window can be hundreds of MB (COCO: 16 blocks,
+  240 MB of pixels). Its blocks are kept as separate `parts`;
+  `_where[row] = (part, row_in_part)` maps a window row to its block, and
+  `_order` is the row permutation.
+- **`take()`**: `part, i = _where[_order[pos]]`, return
+  `{key: parts[part][key][i]}`, advance; at the end of the window move on
+  and drop the parts.
+
+Worked example: a source with 10 blocks, `dp_size = 2`, `window_blocks = 2`.
+
+```
+epoch 0 permutation (say): [7, 2, 9, 0, 4, 5, 1, 8, 3, 6]
+rank 0 takes perm[0::2]:    [7, 9, 4, 1, 3]   → windows [7,9] [4,1] [3]
+rank 1 takes perm[1::2]:    [2, 0, 5, 8, 6]   → windows [2,0] [5,8] [6]
+rank 0 at (epoch 0, window 0): rows of blocks 7 and 9, in a permuted order;
+                               windows 1 and 2 are already downloading
+```
+
+After window 2, rank 0 moves to epoch 1 with a fresh permutation. Across
+ranks, one epoch covers every row exactly once (tested).
+
+`state_dict()` is `{epoch, window, pos}`. `load_state_dict` cancels pending
+futures and drops the resident window; the next `take()` refetches that one
+window and re-derives the same permutation, so `pos` lands on the same row.
+
+Shuffle quality at the text defaults: rows are mixed within 4 random blocks
+(4096 rows, ~16M tokens at `seq_len` 4096) drawn from anywhere in the
+source, and block order is a full permutation per epoch. Documents inside a
+row stay in file order.
+
+### 5.9 Threads or processes
+
+`fetch(block)` does everything expensive: the range read, JSON or parquet
+parsing, tokenizing, image decoding. Where it runs:
+
+- **Threads** (`workers: 0`): `fetch` runs on the `fetch_threads` pool inside
+  the trainer process. Socket reads, `tokenizers`' Rust code and PIL's
+  decoder release the GIL, so this scales well for text.
+- **Processes** (`workers: N`): a `ProcessPoolExecutor` with the **spawn**
+  context (not fork: the parent already has threads). `_worker_init` receives
+  the opened `sources` dict once via `initargs`, stores it in a module
+  global, sets `TOKENIZERS_PARALLELISM=false` (parallelism comes from the
+  processes; a rayon pool per worker would be hundreds of threads), and
+  **ignores SIGTERM**. Each job is `_worker_fetch(name, block)`: a tiny
+  pickle in, the block's rows back by pickle.
+
+Why SIGTERM is ignored: a job-wide SIGTERM reaches the workers too, but the
+trainer answers it by checkpointing at its next log point and needs batches
+until then. `MixtureLoader.close()` (registered with `atexit`) shuts the pool
+down and `kill()`s the workers outright.
+
+**The default (new).** `data.workers` now defaults to `null`, resolved in
+`MixtureLoader.__init__`:
 
 ```python
-SOURCES = {"climbmix": "hf://datasets/OptimalScale/ClimbMix",
-           "fineweb_edu": "hf://datasets/HuggingFaceFW/fineweb-edu/sample/10BT"}
+workers = data_cfg.get("workers", 0)
+if workers is None:
+    workers = IMAGE_WORKERS if "pixel_values" in self.keys else 0     # IMAGE_WORKERS = 8
+```
 
-def weights(step, total_steps):
+So text sources use threads and image sources use 8 processes without any
+config. The reason is measured, and it is not loader throughput: on threads
+the VLM trained **15-30% slower** end to end even though the loader alone
+had 1.75x headroom. Decoding ~500 images/s per rank in the trainer process
+holds the GIL enough (PIL's Python-side work, pyarrow conversion) to slow
+the training thread that launches the GPU kernels. With processes the VLM
+matched the old loader; for text there was no difference either way. The
+cost of processes is the pickle round trip: about 7 ms to unpickle a
+100-image block, off the training thread.
+
+Either way a block is fetched once, by one rank, and `test_workers` checks
+that processes yield exactly the thread path's batches, through a resume
+too.
+
+### 5.10 `MixtureLoader`: the per-step plan
+
+A mix script is plain Python (`mixes/example_mix.py`):
+
+```python
+SOURCES = {
+    "climbmix": "hf://datasets/OptimalScale/ClimbMix",                     # raw jsonl
+    "fineweb_edu": "hf://datasets/HuggingFaceFW/fineweb-edu/sample/10BT",  # raw parquet
+}
+
+def weights(step: int, total_steps: int) -> dict[str, float]:
     edu = 0.1 if step < 0.9 * total_steps else 0.5
     return {"climbmix": 1 - edu, "fineweb_edu": edu}
 ```
 
-`weights` must be a pure function of its arguments: every rank calls it
-independently and a resume calls it again.
+Weights are relative (`normalize` divides by the sum); a source left out
+gets 0; unknown names, negatives, non-finite values and all-zero are errors.
+**`weights` must be a pure function of its arguments.** Every rank calls it
+independently and a resume calls it again, so randomness, wall clock or file
+reads would desync ranks.
 
-Per optimizer step (`_plan(step)`):
+`_plan(step)` produces the source index of each of the step's
+`global_batch_size` rows:
 
-1. **Counts.** `allocate(credit, weights, global_batch_size)`:
-   `owed = credit + weights * total`; counts are `floor(owed)`, then the
-   shortfall goes to the largest remainders so the counts sum to exactly
-   `global_batch_size`. The rounding error is carried as `credit`, so a
-   source at weight 0.001 still gets its share over time instead of rounding
-   to zero every step.
-2. **Order.** The step's source labels (`np.repeat(arange, counts)`) are
-   shuffled with `rng(seed, step)`.
+1. **Counts** (`allocate`). `owed = credit + weights * G`; counts start at
+   `floor(owed)` clamped at 0; the shortfall goes to the largest remainders
+   (ties to the earlier source); the new credit is `owed - counts`. Counts
+   always sum to exactly `G`, and the credit stays within about one row per
+   source.
+2. **Order.** `labels = repeat(arange(n_sources), counts)`, shuffled with
+   `rng(seed, step)`.
 3. **Rank split.** Rank `r`'s micro batch `m` reads label positions
    `[(m * dp_size + r) * micro, + micro)`.
 
-Every rank computes the whole (cheap) plan, so ranks need no communication
-to agree on who reads what.
+Worked example of the credit, `G = 8`, weights 0.9 / 0.1:
 
-`__next__` takes `micro` rows from the named streams and gathers them into
-**pinned** tensors with one copy (`np.stack(..., out=tensor.numpy())`):
-`input_ids` int64, `labels` (a copy of `input_ids` for text; the source's
-own for captions), and uint8 `pixel_values` for caption sources. Labels are
-**unshifted**; the next-token shift is the objective's job.
+| step | owed (a, b) | counts | credit after |
+|---|---|---|---|
+| 0 | 7.2, 0.8 | 7, 1 | +0.2, −0.2 |
+| 1 | 7.4, 0.6 | 7, 1 | +0.4, −0.4 |
+| 2 | 7.6, 0.4 | 8, 0 | −0.4, +0.4 |
+| 3 | 6.8, 1.2 | 7, 1 | −0.2, +0.2 |
+| 4 | 7.0, 1.0 | 7, 1 | 0, 0 |
 
-**Threads vs processes.** By default (`workers: 0`) blocks are fetched,
-tokenized and decoded on `fetch_threads` threads inside the trainer process;
-`tokenizers` and PIL release the GIL for the heavy parts. With `workers: N`,
-N spawned processes each fetch whole blocks and send rows back. That is
-worth it for images (decoding held the GIL enough to slow the training loop
-15-30%) and not for text. Workers ignore SIGTERM, since the trainer still
-needs batches until its checkpoint; `close()` kills them.
+Over 5 steps: 36 and 4 rows, exactly 90% and 10% of 40. Without the carried
+credit, plain rounding would give source `b` either 1 row every step
+(12.5%) or none. At batch 64 a source at 0.1% still gets about one row
+every 16 steps.
 
-**State.** `state_dict()` is `micro_index`, the credit carried into the
-current step, each stream's `(epoch, window, pos)`, the mix script's text,
-and the batch shape. `load_state_dict` asserts the shape matches, notes if
-the mix changed (the new schedule applies from there), and tolerates sources
-being added or removed. `reseed(seed)` gives a different shuffle; the trainer
-uses `seed + step` when resuming without loader state.
+Worked example of the split, `dp_size = 2`, `micro = 2`, `G = 8` (so 2 micro
+batches per step):
 
-### 5.6 `CUDAPrefetcher`
+```
+shuffled labels:   a a b a | a a a a          positions 0..7
+rank 0, micro 0:   positions [0, 2)
+rank 1, micro 0:   positions [2, 4)
+rank 0, micro 1:   positions [4, 6)
+rank 1, micro 1:   positions [6, 8)
+```
 
-Holds one batch ahead. `_preload` copies batch N+1 to the GPU with
-`non_blocking=True` on a side `torch.cuda.Stream` while batch N computes.
-`__next__` waits on that stream, calls `record_stream` on each tensor (so the
-allocator does not recycle them while compute still uses them), and preloads
-the next.
+Every rank computes the whole plan (`G` small integers), so there is no
+communication, yet the step's global batch has exactly the planned mix.
+Which *rows* a rank gets for label `a` comes from its own `SourceStream`.
+
+`weights(step)` (the public method) returns the normalized mix for logging;
+the trainer sends it to wandb as `mix/<name>` when there is more than one
+source.
+
+### 5.11 Building a batch
+
+`__next__`:
+
+```python
+step, m = divmod(self.micro_index, self.micro_per_step)
+labels  = self._plan(step)
+rows    = [self.streams[names[s]].take() for s in labels[start : start + micro]]
+```
+
+then `stacked(key, dtype)` allocates one **pinned** tensor and stacks the
+rows straight into it (`np.stack(..., out=tensor.numpy(), casting="unsafe")`):
+one copy, from the window's block arrays to page-locked memory.
+
+| key | dtype | shape | source |
+|---|---|---|---|
+| `input_ids` | int64 | `(micro, seq_len)` | always |
+| `labels` | int64 | `(micro, seq_len)` | a copy of `input_ids` for text; the source's own for captions |
+| `pixel_values` | uint8 | `(micro, 3, S, S)` | caption sources only |
+
+Labels are **unshifted**. The next-token shift is the objective's job, so
+other objectives (masked diffusion) can use the same batch.
+
+What the training thread pays per `next()`: about 0.5 ms for text, 4-5 ms
+for the VLM (it copies ~19 MB of uint8 pixels).
+
+### 5.12 State and resume
+
+```
+micro_index                          micro batches this rank has yielded
+credit {name: float}                 carried INTO the current step
+streams {name: {epoch, window, pos}}
+mix_text                             the mix script's source (or the source spec)
+dp_size, global_batch_size, micro_batch_size, seq_len
+```
+
+A subtlety: `_plan` updates `_credit` when it plans a step, but a checkpoint
+can land mid-step (after some of the step's micro batches). `state_dict`
+therefore saves `_labels_credit`, the credit as it was *before* the current
+step was planned, when the current step is already planned. On load,
+`_next_step` is set to the current step and the plan cache is cleared, so
+the first `next()` re-plans that step from the saved credit and gets the same
+labels.
+
+`load_state_dict`:
+
+- asserts `dp_size`, batch sizes and `seq_len` match (per-rank streams do not
+  remap; use `resume_dataloader: false` after a mesh change);
+- prints a note if `mix_text` changed: editing the schedule mid-run is
+  allowed, and the new one applies from the resumed step;
+- a source added since the checkpoint starts fresh with zero credit; one
+  removed is dropped.
+
+Cost of a resume: one window refetch per source, independent of how far into
+the data the run was. Tested: resuming mid-step, on a step boundary and
+after an epoch wrap gives batches identical to an uninterrupted run. On GPUs
+a resume from step 30 matched the uninterrupted run's losses to 4 decimals
+through a schedule switch.
+
+`reseed(seed)` (only before the first batch) changes block order, window
+shuffles and step plans. The trainer calls it with `seed + step` when
+resuming without loader state.
+
+### 5.13 `CUDAPrefetcher`
+
+Holds one batch ahead. `_preload` pulls the next batch and issues
+`.to(device, non_blocking=True)` inside `torch.cuda.stream(self.stream)`, a
+side stream, so the copy overlaps the current step's compute. `__next__`:
+
+1. `current_stream().wait_stream(self.stream)`: make sure the copy is done;
+2. `record_stream` on each tensor, so the allocator does not recycle the
+   memory while the compute stream still uses it;
+3. preload the following batch;
+4. return.
+
+The non-blocking copy only works from pinned memory, which is why the loader
+allocates batches pinned.
 
 Because it is one batch ahead, the loader's saved state is one batch ahead
-of training. `state_dict()` returns the held batch; a checkpoint saves it and
-resume hands it back as `first_batch`, so the resumed run sees every batch
-exactly once.
+of training. `state_dict()` returns the held batch (moved to CPU); the
+checkpoint saves it as `prefetcher_dp{c}.pt` and resume hands it back as
+`first_batch`, before anything is pulled from the already-advanced loader.
+The resumed run therefore sees every batch exactly once.
 
-### 5.7 Leftovers
+### 5.14 Memory and throughput
 
-`dataloader/packers.py` (`ListPacker`, `NumpyPacker`, `TensorPacker`,
-`ListPackerBestFit`) was from the older HF `.map` pipeline. The loader did
-not use it, so it and `tests/dataloader_packing.py` have been removed. The
-best-fit packer saved only ~0.04% of tokens on ClimbMix.
+Host memory per rank, per source: `(1 + prefetch_windows) x window_blocks`
+blocks are resident or in flight. At the defaults that is 12 blocks. For
+token shards a block is 16 MB, so about 190 MB; for raw text the bytes held
+are tokens, which are smaller than the 16 MB of JSON they came from.
+(`notes/DATA_MIXING.md` quotes 128 MB, computed when one window was
+prefetched.)
+
+Loader-only throughput, 4 loader processes on the 4x H100 box, data cold
+from the hub (`tests/bench_dataloader.py`):
+
+| | old HF stream | new |
+|---|---|---|
+| text tok/s, all 4 ranks | 1.62M | **9.58M** |
+| text, time to first batch | 31.5 s | 6.4 s |
+| COCO images/s, all 4 ranks | 670 | ~3,000 |
+| COCO, time to first batch | 111-183 s | 4-14 s |
+
+Training needs about 240k tok/s at that text shape, so the loader has ~40x
+headroom. End to end (2-GPU DDP, interleaved runs) text is identical to the
+old loader within ±0.3%, and the VLM matches once it uses worker processes.
+
+The lesson recorded in the notes: the loader-only benchmark did **not**
+predict the threads regression. It measures the loader's own thread, not
+what the loader does to a busy training thread. Judge loader changes with an
+end-to-end run.
+
+### 5.15 `tokenize_shards.py`
+
+Optional. Converts any raw text source into token shards, for data reused
+across many runs or epochs:
+
+```bash
+uv run -m torchure.dataloader.tokenize_shards \
+    --source hf://datasets/OptimalScale/ClimbMix --tokenizer Qwen/Qwen3-0.6B \
+    --eos-token "<|endoftext|>" --max-tokens 2e9 --out data/climbmix_qwen3
+```
+
+- Opens the source with `seq_len = 1` and uses `source.records` +
+  `source.tokenize`, the same calls training uses.
+- `in_order` keeps at most `2 x threads` blocks in flight and yields results
+  **in block order**, so the output is deterministic.
+- A new `.bin` starts when the current one would exceed `--shard-tokens`
+  (2.5e8, i.e. 1 GB at uint32); a block's docs never straddle files.
+- `index.json` is written last through `os.replace`, so a half-written
+  source is unreadable rather than silently short. It also records
+  `num_docs` and `made_from`.
+- Re-run after a tokenizer change: the loader refuses a mismatch.
+
+Docs are written in the source's block order and the loader shuffles at
+block granularity, so do not rely on doc order within a 16 MB block being
+random.
+
+### 5.16 Adding a source kind
+
+The interface is small enough that a new format is one class:
+
+1. Subclass `RawSource`.
+2. `_make_blocks(block_mb, min_blocks)`: return descriptors that are a pure
+   function of the file list and sizes, at least `min_blocks` of them.
+3. `records(block)`: return `{field: list}` in file order, deterministically.
+4. Register the extension in `TEXT_EXTS` and the dispatch dict in
+   `open_source`.
+
+Text packing, caption rows, threads vs processes, shuffling, mixing and
+resume then work unchanged.
+
+### 5.17 Known limits
+
+- **Resume across a mesh change** has no loader state to restore, so it
+  reseeds: a new order, which can repeat data the run already saw. A
+  mesh-independent position (a global row counter over a rank-independent
+  block order) would fix it.
+- **Hub listing.** A whole-repo `hf://` location lists the repo recursively
+  at startup, on every rank; parquet footers are also read per file per
+  rank (COCO's 182 files take ~6 s). Point at a subdirectory or use `files`
+  for big repos.
+- **Compressed JSONL** is a whole file per block.
+- **No eval split.** `eval_ppl.py` reshuffles the training data.
+- **No per-source loss**: the batch does not carry each row's source.
+- **Schedules see only `(step, total_steps)`.** A metric-driven schedule
+  would no longer be pure and would need its realized weights logged and
+  replayed.
+- Text and image sources cannot be mixed in one loader.
+
+`packers.py` and `tests/dataloader_packing.py` (stream and best-fit packers
+from the old `.map` pipeline) were removed: nothing on the training path
+used them. Best-fit packing had saved only ~0.04% of tokens on ClimbMix.
+
+### 5.18 Tests
+
+- `tests/mixture_loader.py`: `allocate` (cumulative counts within one row of
+  target), streams disjoint and covering across ranks, plan and rank split,
+  resume (mid-step, boundary, epoch wrap), HTTP range reads against a local
+  server, config validation, tokenizer mismatch.
+- `tests/data_sources.py`: JSONL block ownership at many block sizes,
+  zst/gz, parquet, packing, caption rows, mix resume, **workers match
+  threads**, ranks disjoint, empty windows, HTTP including expiring
+  signatures.
+- `tests/bench_dataloader.py`: loader-only throughput for one rank, `max`
+  (tight loop) and `paced` (one `next()` per simulated step). Not in CI: it
+  reads real data.
 
 ---
 
 ## 6. Models: shared layers, Qwen3, OLMo 3
 
-### 6.1 The trainer contract
+### 6.1 The trainer contract: `LanguageModel`
 
-Every model provides:
+Every model subclasses `LanguageModel` (`models/layers.py`), which states in
+one place what the trainer, the parallelism engines and the objectives need.
+
+A model must provide:
 
 | member | used by |
 |---|---|
 | `blocks` (`nn.ModuleList`) | per-block compile, FSDP units |
 | `norm` | compiled separately |
-| `lm_head.weight` | the fused loss reads it directly |
-| `init_weights()` | elementwise; also fills buffers after a meta build |
-| `tp_plan(tp_size, vocab_parallel)` | tensor parallel |
-| `activation_checkpointing` | set by the trainer |
+| `lm_head` (`nn.Linear`) | the fused loss reads `lm_head.weight` directly |
+| `init_weights()` | sets ALL state, buffers included, elementwise; also fills a model built on `meta` or sharded |
+| `tp_plan(tp_size, vocab_parallel)` | tensor parallel; the base raises `NotImplementedError` |
 | `forward(ids, attention_mask=None, return_hidden_states=False, return_final_hidden=False)` | `return_final_hidden=True` returns `norm(x)` and skips the head |
-| `doc_mask_eos` (optional) | document masking |
-| `ep_plan()`, `balance_step()` (optional) | MoE |
-| `num_image_tokens`, `image_size` (optional) | VLM caption rows |
 
-`models/builder.py` maps `model.name` to a class through `MODEL_REGISTRY`
-(`qwen3_dense`, `olmo3`, `kimi_k31` on main).
+The base class supplies optional features, **off unless a model turns them
+on**, as class attributes and default methods:
+
+| member | default | meaning |
+|---|---|---|
+| `activation_checkpointing` | `False` | set by the trainer from config |
+| `supports_doc_mask` | `False` | Qwen3 and OLMo 3 set it `True` |
+| `doc_mask_eos` | `None` | set by the trainer when `doc_mask` is on |
+| `image_size`, `num_image_tokens` | `None` | a VLM's image spec, read by the dataloader |
+| `ep_plan()` | `[]` | expert banks for expert parallel |
+| `balance_step(reduce)` | `{}` | MoE load balancing, once per optimizer step |
+
+This replaced a set of `hasattr` checks in the trainer: it now reads
+`model.supports_doc_mask`, `model.num_image_tokens is not None`, and calls
+`ep_plan()` / `balance_step()` unconditionally.
+
+`models/builder.py` maps `model.name` to a class through `MODEL_REGISTRY`:
+`qwen3_dense`, `olmo3`, `kimi_k31`, `looped_qwen3`, `qwen3_vl`. To add a
+model: subclass `LanguageModel`, implement the required members, register
+it.
 
 ### 6.2 `models/layers.py`
+
+**`to_compute_dtype(x)`** returns `x` in the autocast dtype when autocast is
+on, else unchanged. Every model applies it to the embedding output.
+`nn.Embedding` is not autocast, so with fp32 weights (DDP, single GPU) the
+embedding output, the whole residual stream, the norms on it and everything
+saved for backward used to run in fp32, while under FSDP (bf16 gathered
+weights) it was bf16. Casting here makes both train the same numerics and
+cuts elementwise time and activation memory under DDP. This is new in round
+3: DDP loss curves will differ slightly from older DDP runs, and the speedup
+is not yet measured.
 
 **RoPE.** `RotaryEmbedding` holds `inv_freq` as a *non-persistent* buffer
 filled by `init_buffers()`, so a model built on `meta` gets it when
@@ -691,8 +1287,29 @@ logits = lm_head(norm(x))          # lm_head.weight is tied to token_emb.weight
   final norm are `seq_local`; the tied embedding / head is `vocab` when
   `vocab_parallel`.
 
+- **Extension points** used by the experimental architectures (section 12):
+  - `causal: bool = True`. `False` gives bidirectional attention on both the
+    flash path (`is_causal=False`) and the padding-mask path (no `tril`).
+  - `inputs_embeds`: if given, replaces `token_emb(x)`; `x` still sets the
+    positions. The VLM splices image features in this way.
+  - `transformer_blocks()`: every distinct transformer block, which is what
+    `init_weights` and `tp_plan` iterate. For plain Qwen3 it is
+    `list(self.blocks)`.
+  - `run_block(block, x, *args)`: applies one entry of `blocks`, with
+    activation checkpointing if enabled.
+  - `depth`: blocks applied per forward, which sets the residual init scale
+    `1 / sqrt(2 * depth)`. More than `len(blocks)` when blocks are reused.
+
 The base config is the 0.6B shape: 28 layers, 16 heads, 8 KV heads, width
 1024, head dim 128, vocab 151,936.
+
+Parameter count for that shape: the tied embedding is 151,936 x 1024 =
+155.6M. Each block has `q_proj` 2048 x 1024, `k_proj` and `v_proj`
+1024 x 1024, `o_proj` 1024 x 2048 (6.3M), and a SwiGLU with
+`ffn_dim = swiglu_ffn_dim(1024) = 2816`, three 2816 x 1024 matrices
+(8.7M): about 14.9M per block, 418M over 28 blocks, 574M in total. The
+embedding is 27% of the model, which is why it gets its own DDP bucket, why
+vocab-parallel TP exists, and why the logits dominate activation memory.
 
 ### 6.4 OLMo 3 (`models/olmo3/olmo3.py`)
 
@@ -843,6 +1460,16 @@ The code splits each chunk into sub-blocks of `KDA_SUB = 16`:
 Padding: the last chunk is zero-padded; a padded step has `k = β = 0` and
 `log α = 0`, so it writes nothing and does not decay.
 
+**Checkpointing only the scan** (`checkpoint_kda`, new, opt-in, not yet
+measured). The scan's intermediates are most of a KDA layer's activation
+memory. With `model.config.checkpoint_kda: true`, each KDA layer calls
+`_kda_scan_checkpointed`, a plain `torch.utils.checkpoint` around the scan
+(it has no parameters), so only the scans are recomputed in backward, not
+the MLA and MoE sublayers as with whole-block activation checkpointing. It
+must be used with `activation_checkpointing: false` (the forward asserts
+this: together they would run every scan twice in backward).
+`tests/models.py` checks it gives the same loss and grads.
+
 `_kda_intra` is `torch.compile`d on its own on GPU (the pairwise decay's
 elementwise ops dominate eagerly: 213 ms → 128 ms fwd+bwd at B=8, S=4096,
 H=16, D=128 on an H100), while `_kda_scan` around it is
@@ -967,49 +1594,83 @@ The configs set `compile: false` and `activation_checkpointing: true`.
 Files: `objectives/autoregressive.py`, `loss/fused_linear_ce.py`,
 `loss/cross_entropy.py`.
 
-### 8.1 The objective
+### 8.1 The objectives
+
+`objectives/builder.py` registers `AR` (`ARObjective`) and
+`masked_diffusion` (`MaskedDiffusionObjective`, section 12.3). An objective
+owns the loss, so models stay decoupled from loss functions. The trainer
+sets `objective.tp` to the run's tensor parallel, if any.
+
+`model_inputs(batch)` returns every batch entry except `input_ids` and
+`labels`. Both objectives pass it to the model as keyword arguments, which
+is how a VLM's `pixel_values` reaches `forward` without the objective
+knowing about images.
 
 `ARObjective.compute_loss(model, batch)`:
 
-- **Fused path** (default): `hidden = model(ids, return_final_hidden=True)`
-  (the head is skipped), shift the labels by one (`labels[:, :-1] =
-  batch["labels"][:, 1:]`, last position `ignore_index`), then
-  `fused_linear_cross_entropy(hidden, model.lm_head.weight, labels, ...)`.
-  If TP is on, `tp.head_input(hidden)` first gathers the sequence (what the
-  head's hooks would have done), and `vocab_axis=tp.vocab_axis` selects the
-  vocab-parallel variant.
-- **Unfused path**: `logits = model(ids)`, then `cross_entropy_loss`, which
-  does the same shift and calls `F.cross_entropy`. The inference scripts use
-  this.
+- **Fused path** (default): `hidden = model(ids, return_final_hidden=True,
+  **model_inputs(batch))` (the head is skipped), shift the labels by one
+  (`labels[:, :-1] = batch["labels"][:, 1:]`, last position `ignore_index`),
+  then `fused_linear_cross_entropy(hidden, model.lm_head.weight, labels,
+  ...)`. If TP is on, `tp.head_input(hidden)` first gathers the sequence
+  (what the head's hooks would have done), and `vocab_axis=tp.vocab_axis`
+  selects the vocab-parallel variant.
+- **Unfused path**: `logits = model(ids, ...)`, then `cross_entropy_loss`,
+  which does the same shift and calls `F.cross_entropy`. The inference
+  scripts use this.
 
 ### 8.2 Why fuse
 
-With a ~152k vocab, the full logits are the largest activation in the step:
-`B * S * V` is 2.5 GB in bf16 at `B=2, S=4096`, plus the fp32 upcast inside
-`F.cross_entropy`, plus the same again for the logits' gradient.
+With a ~152k vocab, the full logits are the largest activation in the step.
+At `B=2, S=4096` (8192 rows):
 
-The trick: for cross-entropy, `d(loss) / d(logits) = softmax − onehot`. The
-gradient is known in closed form **during the forward pass**. So the forward
-can compute the loss *and* the gradients with respect to `hidden` and `W`
-chunk by chunk, and nothing logits-sized has to survive a chunk.
+| tensor | size |
+|---|---|
+| logits, bf16, `(8192, 151936)` | 2.5 GB |
+| the fp32 upcast inside `F.cross_entropy` | 5.0 GB |
+| the logits' gradient | the same again |
+
+All of it would be alive across the forward/backward boundary. The trick:
+for cross-entropy, `d(loss) / d(logits) = softmax − onehot`. The gradient is
+known in closed form **during the forward pass**. So the forward can compute
+the loss *and* the gradients with respect to `hidden` and `W` chunk by
+chunk, and nothing logits-sized has to survive a chunk.
 
 ### 8.3 `_FusedLinearCE` (single device / replicated head)
 
-`forward(hidden (N, D), weight (V, D), labels (N,), ignore_index, chunk_size)`:
+`forward(hidden (N, D), weight (V, D), labels (N,), ignore_index,
+chunk_size, weights)`.
+
+First `_row_weights` builds one fp32 weight per row: 1 for a scored token
+(or the caller's per-token `weights`), 0 where the label is `ignore_index`.
+Ignored rows therefore need no branch: they contribute zero loss and zero
+gradient.
 
 For each chunk of `chunk_size` rows, the compiled kernel `_chunk_fwd` does:
 
 ```python
 logits = (hidden @ weight.T).float()                 # (C, V) fp32
-valid  = labels != ignore_index
-lse    = logsumexp(logits, -1)
-target = logits.gather(1, safe_labels)
-loss_sum = ((lse - target) * valid).sum()
-probs  = exp(logits - lse) * valid                   # softmax on valid rows, 0 elsewhere
-probs.scatter_add_(1, safe_labels, -valid)           # minus the one-hot
-grad_logits = probs.to(hidden.dtype)                 # (C, V) bf16
+safe   = labels.clamp_min(0).unsqueeze(1)            # ignore_index (-100) → 0, gather-safe
+lse    = logsumexp(logits, -1)                       # (C,)
+target = logits.gather(1, safe).squeeze(1)           # (C,)
+loss_sum = ((lse - target) * row_weight).sum()
+
+# gradient wrt logits = (softmax − onehot) * row_weight
+grad_logits = (exp(logits - lse[:, None]) * row_weight[:, None]).to(hidden.dtype)   # (C, V) bf16
+target_grad = (exp(target - lse) - 1) * row_weight                                  # (C,) fp32
+grad_logits.scatter_(1, safe, target_grad.to(hidden.dtype)[:, None])
 grad_hidden = grad_logits @ weight                   # (C, D)
 ```
+
+**The target entry.** The softmax is written straight in the activation
+dtype, so there is no fp32 `(C, V)` probability buffer (new in round 3: one
+`(C, V)` write and one cast pass fewer per chunk, about 2.3 GiB less peak at
+chunk 4096; not yet measured). The one entry that needs care is the target
+column, where the one-hot's `−1` lands: for a confident prediction
+`p ≈ 1`, and `p − 1` computed in bf16 would round to 0. So that single
+entry is computed in fp32 as `exp(target − lse) − 1`, rounded once, and
+written over the bf16 value with `scatter_`. A confident target keeps its
+small gradient.
 
 The caller writes `grad_hidden` into a preallocated `(N, D)` buffer and
 accumulates the weight gradient with one
@@ -1022,10 +1683,11 @@ That is a bf16 GEMM accumulating straight into an fp32 `(V, D)` buffer: no
 per-chunk bf16 partial and no lossy rounding. `grad_logits` is deleted
 before the next chunk so it does not sit at peak memory.
 
-The forward returns `loss_sum / n_valid` and stashes `grad_hidden`,
-`grad_weight` and `n_valid` as plain `ctx` attributes (not
-`save_for_backward`), so backward can modify them in place and drop them
-early.
+The forward returns `loss_sum / n_valid`, where `n_valid` is the number of
+non-ignored labels (the mean divides by that even when `weights` are given),
+and stashes `grad_hidden`, `grad_weight` and `n_valid` as plain `ctx`
+attributes (not `save_for_backward`), so backward can modify them in place
+and drop them early.
 
 `backward(grad_out)` is `_scaled_grads`: scale both stashed gradients **in
 place** by `grad_out / n_valid` and return them. `grad_weight` is a full
@@ -1037,12 +1699,13 @@ work through this op).
 GEMM count is the same as the unfused path (one for logits, one for
 `grad_hidden`, one for `grad_W`); only where they happen moves.
 
-Two details in the wrapper `fused_linear_cross_entropy`:
+In the wrapper `fused_linear_cross_entropy`:
 
-- 3-d `hidden` / 2-d `labels` are flattened.
-- The final norm returns fp32 even under autocast, and autocast does not
-  reach inside an `autograd.Function`, so `hidden` is cast to the autocast
-  dtype here; otherwise everything would run in fp32.
+- 3-d `hidden` and 2-d `labels` / `weights` are flattened.
+- Autocast does not reach inside an `autograd.Function`, so a hidden state
+  that arrives in fp32 is cast to the autocast dtype here; otherwise
+  everything would run in fp32. With the bf16 residual stream it is usually
+  already cast and this is a no-op.
 
 Because the returned `grad_weight` flows to `lm_head.weight` as an ordinary
 autograd input, the grad-accumulate hooks DDP and FSDP hang off that
@@ -1054,7 +1717,9 @@ outside `model.forward` is still reading it.
 
 Under tensor parallel with `vocab_parallel`, `weight` is this rank's slice
 of the vocab rows, so the logits are a slice and the softmax needs every
-rank's. Per chunk:
+rank's. Setup, once: `local = labels − coordinate * rows` is the label's
+index into this rank's slice; `owned` marks rows whose label falls inside
+it; `safe` is `local` where owned and 0 elsewhere. Per chunk:
 
 ```
 local logits → row max                     ── all_reduce(max) ──▶ global max
@@ -1062,16 +1727,36 @@ local logits → row max                     ── all_reduce(max) ──▶ gl
   where this rank owns the label (else 0)  ── all_reduce(sum) ──▶ logsumexp, target
 ```
 
-Two all-reduces of a few floats per row. After that the gradient with
-respect to the local logits is local (`softmax − onehot` restricted to this
-rank's rows; the one-hot is subtracted only on the rank that owns the
-label). `grad_hidden` on each rank is the part that flows through its rows,
-a partial sum, all-reduced **once** at the end. `hidden` and `labels` are
+`lse = max + log(Σ exp)`. Two all-reduces of a few floats per row. After
+that the gradient with respect to the local logits is local:
+`(softmax − onehot) * row_weight` restricted to this rank's rows, with the
+same "finish one entry in fp32" trick: the entry at `safe` gets
+`(exp(logit − lse) − owned) * row_weight`. On the rank that owns the label
+that subtracts the one-hot; on the others it rewrites column 0 with the
+value it already had.
+
+`grad_hidden` on each rank is the part that flows through its rows, a
+partial sum, all-reduced **once** at the end. `hidden` and `labels` are
 still full and replicated, and every rank returns the same loss.
 
 The three pieces between the collectives (`_vp_logits`, `_vp_stats`,
-`_vp_grads`) are compiled on CUDA and run eagerly on CPU, where the
-`out_dtype` overload of `addmm` is also unavailable.
+`_vp_grads`) are compiled on CUDA (cached in `_VP_COMPILED`) and run eagerly
+on CPU, where the `out_dtype` overload of `addmm` is also unavailable.
+
+### 8.5 Memory at the default chunk size
+
+`ce_chunk_size: 4096`, `V = 151,936`, `D = 1024`:
+
+| buffer | size | lifetime |
+|---|---|---|
+| logits, fp32 `(4096, V)` | 2.3 GiB | one chunk |
+| `grad_logits`, bf16 `(4096, V)` | 1.2 GiB | one chunk |
+| `grad_hidden`, bf16 `(N, D)` | 64 MB at N = 32768 | until backward |
+| `grad_weight`, fp32 `(V, D)` | 0.6 GiB | until backward, then it *is* the head's grad |
+
+So the loss costs about 3.5 GiB transient regardless of batch size, instead
+of growing with `B x S`. A smaller chunk lowers the transient further at the
+cost of more kernel launches.
 
 ---
 
@@ -1154,6 +1839,15 @@ model attribute names. Units must not nest or share a param.
 The root unit is gathered at forward and stays gathered until its own
 backward, because code outside `model.forward` (the fused loss) still reads
 the head weight.
+
+**`reshard_after_forward: false`** (new, opt-in, not yet measured). The
+forward-post hook then does nothing, so every unit stays gathered from its
+forward to its backward, and the backward-pre hook finds it already
+gathered. That is **one all-gather per parameter per microbatch instead of
+two**, at the price of holding one full `param_dtype` copy of the model in
+memory between forward and backward (about 1.1 GiB in bf16 at 0.6B, 7.5 GiB
+at 4B). `tests/fsdp2.py::test_no_reshard_after_forward` counts the gathers,
+checks the grads match and that nothing is left gathered after `sync()`.
 
 **Freeing memory** (`_free_storage`). Dropping the Python reference would
 not free a gathered weight: activations saved for backward keep the tensor
@@ -1249,6 +1943,26 @@ backward (the grad of its input).
 For Qwen3's attention: q/k/v are column (each rank gets whole heads), the
 attention itself is per head, and `o_proj` is row. For the MLP: gate/up are
 column, the SiLU and product are elementwise, `down_proj` is row.
+
+Concretely, Qwen3 0.6B at `tp = 2` (per-rank shapes):
+
+| weight | full | per rank | role |
+|---|---|---|---|
+| `q_proj` | (2048, 1024) | (1024, 1024) | column: 8 of 16 Q heads |
+| `k_proj`, `v_proj` | (1024, 1024) | (512, 1024) | column: 4 of 8 KV heads |
+| `o_proj` | (1024, 2048) | (1024, 1024) | row |
+| `gate_proj`, `up_proj` | (2816, 1024) | (1408, 1024) | column |
+| `down_proj` | (1024, 2816) | (1024, 1408) | row |
+| `token_emb` / `lm_head` (tied) | (151936, 1024) | (75968, 1024) | vocab |
+| `q_norm`, `k_norm` | (128,) | (128,) | shared: replicated, sees this rank's heads |
+| `norm1`, `norm2`, final `norm` | (1024,) | (1024,) | replicated; `seq_local` under SP |
+
+With sequence parallel on `seq`, the residual stream between regions is
+`(B, 2048, 1024)` on each rank and `(B, 4096, ·)` inside a region. This is
+why the model code reads head counts off tensor widths: inside the
+attention region a rank sees 8 Q heads and 4 KV heads, and the 2:1 GQA
+grouping still lines up because shards hold whole KV heads with their Q
+heads.
 
 **The plan.** The model hands over lists of modules:
 
@@ -1578,6 +2292,23 @@ shape.
 
 `_legacy_meta` upgrades the older single-axis metadata format.
 
+**Worked example.** A parameter with 10 rows, saved under FSDP on 4 shards,
+resumed on 2. `padded_chunk(10, 4)` gives every saved shard 3 stored rows:
+
+```
+saved cell 0: rows [0, 3)     saved cell 2: rows [6, 9)
+saved cell 1: rows [3, 6)     saved cell 3: row  [9, 10) + 2 rows of zero padding
+```
+
+The new layout wants 5 rows per rank. Rank 0's box is `[0, 5)`: it copies
+rows 0-2 from cell 0 and rows 3-4 from cell 1. Rank 1's box is `[5, 10)`:
+row 5 from cell 1, rows 6-8 from cell 2, row 9 from cell 3 (the recorded
+unsharded shape says where cell 3's real rows end, so its padding is never
+read). Each rank touches only those byte ranges of the mmapped files. The
+same intersection logic handles a second axis: under FSDP + TP a
+column-parallel weight is cut on dim 1 by `tp` first and on dim 0 by
+`dp_shard` second, and its box is a rectangle.
+
 ### 11.5 Completion without a barrier
 
 `commit(step)` writes this rank's `.done{rank}of{world}` marker after its
@@ -1625,34 +2356,33 @@ losses to 4 decimals through a mix-schedule switch.
 
 ---
 
-## 12. The VLM (branch `claude/experimental-arch`)
+## 12. Experimental architectures: VLM, looped, masked diffusion
 
-**The VLM model is not on `main`.** `main` has only the data side: caption
-rows in `dataloader/sources.py`, the `vision` extra (`pillow`) in
-`pyproject.toml`, and the trainer hook that passes
-`(model.image_size, model.num_image_tokens)` to the loader when the model
-has those attributes. The model itself is on
-`origin/claude/experimental-arch` (7 commits ahead of main, alongside a
-masked-diffusion objective and a looped transformer). To read it without
-switching branches:
+Three model families built on Qwen3. They were developed on
+`claude/experimental-arch` and are now merged into `main` (`e3f7994`).
+Write-up with numbers: `notes/EXPERIMENTAL_ARCHS.md`. Tests:
+`tests/experimental_archs.py`.
 
-```bash
-git show origin/claude/experimental-arch:torchure/models/vlm/vlm.py
-git show origin/claude/experimental-arch:torchure/models/vlm/siglip.py
-git show origin/claude/experimental-arch:notes/EXPERIMENTAL_ARCHS.md
-```
+| arch | registry name | config | new code | what it touches elsewhere |
+|---|---|---|---|---|
+| Qwen3 + SigLIP VLM | `qwen3_vl` | `qwen3_vl_coco.json` | `models/vlm/{siglip,vlm}.py` | Qwen3 `inputs_embeds`; caption rows in the loader; objectives pass extra batch keys; the trainer hands the image spec to the loader |
+| looped transformer | `looped_qwen3` | `looped_qwen3_climbmix.json` | `models/looped/looped.py` | Qwen3 `transformer_blocks()` / `run_block()` / `depth` |
+| masked diffusion LM | `qwen3_dense` + `causal: false` | `qwen3_diffusion_climbmix.json` | `objectives/masked_diffusion.py`, `inference/diffusion_generate.py` | Qwen3 `causal` flag; per-token `weights` in the fused loss |
 
-### 12.1 Architecture
+The hooks these needed in `Qwen3` (section 6.3) are small: a `causal` flag,
+`inputs_embeds`, `transformer_blocks()`, `run_block()` and `depth`.
+
+### 12.1 The VLM
 
 LLaVA-style: vision tower → MLP projector → image features replace
 placeholder tokens in the text embeddings → the Qwen3 decoder runs as usual.
 
 ```
 pixel_values (N, 3, 224, 224) uint8
-   │  SiglipVisionTower
+   │  SiglipVisionTower: cast + x/127.5 − 1, patchify, 12 ViT blocks
    ▼
 (N, 196, 768) patch features
-   │  Projector (2x2 pixel shuffle → fc1 → GELU → fc2)
+   │  Projector: 2x2 pixel shuffle → fc1 → GELU → fc2
    ▼
 (N, 49, 1024) image tokens
    │  masked_scatter into the <|image_pad|> positions of token_emb(ids)
@@ -1662,110 +2392,210 @@ Qwen3 decoder (1-d RoPE over the whole sequence) → hidden → fused CE on capt
 
 **`SiglipVisionTower`** (`models/vlm/siglip.py`). A plain pre-norm ViT with
 no CLS token; defaults are siglip-base-patch16-224 (12 layers, width 768, 12
-heads, MLP 3072).
+heads, MLP 3072, about 86M params).
 
-- `patch_embedding`: `Conv2d(3, 768, 16, stride=16)`, giving a 14 x 14 grid
-  of 196 patches.
-- Learned `position_embedding` (`nn.Embedding(196, 768)`), added to every
-  patch.
-- Blocks: `LayerNorm → SiglipAttention → residual`, `LayerNorm → MLP
-  (GELU tanh) → residual`. Attention is plain bidirectional SDPA with
-  biases.
+- `patch_embedding`: `Conv2d(3, 768, kernel 16, stride 16)`. A 224 x 224
+  image becomes a 14 x 14 grid; `.flatten(2).transpose(1, 2)` gives
+  `(N, 196, 768)`.
+- `position_embedding`: `nn.Embedding(196, 768)`; its whole weight is added
+  to the patches (learned absolute positions, no interpolation).
+- `SiglipBlock`: `x + self_attn(layer_norm1(x))`, then
+  `x + mlp(layer_norm2(x))`. Attention is plain bidirectional SDPA with
+  `num_heads = 12`, head dim 64, **with biases** on q/k/v/out. The MLP is
+  `fc2(gelu_tanh(fc1(x)))`.
 - `post_layernorm` at the end.
 - **uint8 handling**: if `pixel_values` is uint8 (what the loader sends) it
-  is cast and normalized as `x / 127.5 − 1`, i.e. SigLIP's mean = std = 0.5.
+  is cast to the conv weight's dtype and normalized as `x / 127.5 − 1`,
+  which is SigLIP's mean = std = 0.5. Float inputs are assumed to be in
+  `[-1, 1]` already.
 - Module names follow HF's `SiglipVisionModel` (`patch_embedding`,
   `layer_norm1`, `self_attn.q_proj`, `mlp.fc1`, `post_layernorm`), so loading
   pretrained weights would be a key rename rather than a re-layout. No
   pretrained loading exists yet.
+- `init_weights`: Normal(0, 0.02) for linear / conv / embedding weights,
+  zero biases, LayerNorm at (1, 0).
 
 **`Projector`** (`models/vlm/vlm.py`). With `pixel_shuffle = r > 1`, each
 `r x r` patch neighbourhood is folded into one token (idefics3 / SmolVLM
 style):
 
 ```python
-x.view(N, g, r, g, r, D).permute(0, 1, 3, 2, 4, 5).reshape(N, g*g, r*r*D)   # g = grid // r
+# (N, grid*grid, D) → (N, (grid/r)^2, r*r*D)
+g = grid // r
+x.view(N, g, r, g, r, D).permute(0, 1, 3, 2, 4, 5).reshape(N, g * g, r * r * D)
 ```
 
-With `r = 2`: 196 patches of 768 → 49 tokens of 3072, cutting the image's
-share of the sequence by 4. Then `fc1 (3072 → 1024) → GELU → fc2 (1024 →
-1024)`.
+The view splits the 14 x 14 grid into 7 x 7 windows of 2 x 2; the permute
+brings each window's two inner axes together; the reshape concatenates a
+window's 4 patch vectors. With `r = 2`: 196 patches of 768 → 49 tokens of
+3072, cutting the image's share of the sequence by 4. Then
+`fc1 (3072 → 1024) → GELU → fc2 (1024 → 1024)`.
 
 **`Qwen3VL(Qwen3)`**. A subclass adding `vision`, `projector`, and:
 
-- `num_image_tokens = (grid // pixel_shuffle)²` (49) and
-  `image_size = grid * patch stride` (224). The dataloader reads these two
-  off the model to build caption rows.
+- `num_image_tokens = (grid // pixel_shuffle)²` = 49 and
+  `image_size = grid * patch stride` = 224. These fill the two optional
+  `LanguageModel` attributes; the trainer passes them to the loader, which
+  uses them to build caption rows. That is the only coupling between the
+  model and the data path.
 - `forward(x, pixel_values=None, **kwargs)`: with no pixels it is plain
-  Qwen3. Otherwise
+  Qwen3 (text-only batches work). Otherwise
 
   ```python
-  embeds   = self.token_emb(x)
+  embeds   = self.token_emb(x)                              # (B, S, 1024)
   features = self.projector(self.vision(pixel_values))      # (N, 49, 1024)
-  slots    = (x == self.image_token_id).unsqueeze(-1)
+  slots    = (x == self.image_token_id).unsqueeze(-1)       # (B, S, 1) bool
   embeds   = embeds.masked_scatter(slots, features.to(embeds.dtype))
   return super().forward(x, inputs_embeds=embeds, **kwargs)
   ```
 
-  `masked_scatter` fills the placeholder positions in order, so image `i`'s
-  49 features land in row `i`'s 49 `<|image_pad|>` slots. `x` is still
-  passed so positions are computed from the ids.
+  `masked_scatter` fills the `True` positions in row-major order from the
+  source's elements in order, so image `i`'s 49 features land in row `i`'s
+  49 `<|image_pad|>` slots. It relies on the number of placeholder tokens
+  equalling `N x 49`, which the loader guarantees. `x` is still passed so
+  positions are computed from the ids.
 - `init_weights` also initializes the tower.
 - `tp_plan` raises `NotImplementedError`.
 
-### 12.2 What the branch changes outside the VLM files
+**Data path end to end.**
 
-- **`Qwen3.forward` gains `inputs_embeds`**: if given, it replaces
-  `token_emb(x)`.
-- **Objectives pass extra batch keys to the model**:
-  `model_inputs(batch)` returns everything except `input_ids` and `labels`,
-  so `pixel_values` reaches `forward` as a keyword argument.
-- `MODEL_REGISTRY` gains `qwen3_vl` (and `looped_qwen3`).
-- The fused loss gains optional per-token `weights` (for masked diffusion,
-  not the VLM).
-
-### 12.3 Data path end to end
-
-1. Config (`qwen3_vl_coco.json`): `data.source` is a dict with
-   `image_field: "image"`, `text_field: "caption"`, `window_blocks: 16`;
-   `seq_len: 128`; `workers: 8`; `image_token_id: 151655`
-   (Qwen's own `<|image_pad|>`).
+1. Config (`qwen3_vl_coco.json`): `data.source` is
+   `{"path": "hf://datasets/jxie/coco_captions", "files": "data/train-*",
+   "text_field": "caption", "image_field": "image", "window_blocks": 16}`;
+   `seq_len: 128`; `image_token_id: 151655` (Qwen's own `<|image_pad|>`);
+   `pixel_shuffle: 2`. It still sets `workers: 8` explicitly; with the new
+   default that line is no longer needed.
 2. Trainer: `vision=(model.image_size, model.num_image_tokens)` goes to
-   `build_dataloader`.
-3. `ParquetSource` with `images=True`: one row group per block; `fetch`
-   returns `input_ids`, `labels`, `pixel_values` (section 5.3). Row layout:
-
-   ```
-   <|vision_start|> <|image_pad|> x 49 <|vision_end|> caption <|endoftext|> <pad>...
-   labels:  -100 over the 51-token image prefix and the padding
-   ```
-
+   `build_dataloader` when `num_image_tokens is not None`.
+3. `ParquetSource` with images: one row group per block; `fetch` returns
+   `input_ids`, `labels`, `pixel_values` (section 5.7). With 49 image tokens
+   the prefix is 51 tokens, leaving 77 for caption + eos.
 4. `MixtureLoader` stacks uint8 pixels into a pinned tensor;
-   `CUDAPrefetcher` copies it to the GPU (4x smaller than float32).
-5. `ARObjective` → `Qwen3VL.forward(ids, pixel_values=...,
-   return_final_hidden=True)` → fused CE. Only caption + eos positions are
-   scored.
+   `CUDAPrefetcher` copies it to the GPU.
+5. `ARObjective`: `model_inputs(batch)` returns every batch key except
+   `input_ids` and `labels`, so `pixel_values` reaches `forward` as a keyword
+   argument. Fused CE scores only caption + eos positions.
 
-### 12.4 Parallelism and limits
+**Parallelism and limits.**
 
 - **DDP** works and is what was run on GPUs.
 - **FSDP**: only the decoder blocks are units, so the vision tower and
   projector sit in the **root unit**: gathered for the whole step and not
-  compiled. Fine at siglip-base (86M); a larger tower would want its blocks
-  as units. Tested only on gloo/CPU.
+  compiled. Fine at siglip-base; a larger tower would want its blocks as
+  units. Tested only on gloo/CPU.
 - **TP: not supported.** TP's embedding hooks shard the sequence before the
   image features are spliced in.
 - One image per row, padded, no packing: about 45% of each 128-token row is
   padding at COCO caption lengths.
 - No pretrained weights, so nothing yet shows the model uses the image
-  beyond the CPU test (changing one image moves only its own row, and only
-  from the image span on; grads reach every vision / projector param).
+  beyond the CPU tests (changing one image moves only its own row, and only
+  from the image span on; grads reach every vision / projector param; uint8
+  and float pixels agree).
 
-Measured on 4x H100 NVL, DDP (EXPERIMENTAL_ARCHS.md): 664M params; micro 64
-gives 172k tok/s (~1,350 images/s); micro 128 gives 216k tok/s (~1,690
-images/s). Token counts include padding and image tokens. With the loader on
-threads instead of `workers: 8`, training was 15-30% slower from GIL
-contention.
+Measured on 4x H100 NVL, DDP: 664M params; micro 64 gives 172k tok/s
+(~1,350 images/s); micro 128 gives 216k tok/s (~1,690 images/s), kept in
+`qwen3_vl_coco_ddp_h100.json`. Token counts include padding and image
+tokens. The short 32k-token step was dominated by per-step costs (a full
+664M-parameter grad all-reduce, AdamW), which doubling the batch amortizes.
+
+### 12.2 The looped transformer
+
+`models/looped/looped.py`. A depth-recurrent Qwen3:
+
+```
+tokens → prelude → [core] x num_loops → coda → lm_head
+```
+
+Effective depth is `prelude + core * num_loops + coda` at the parameter
+count of `prelude + core + coda`. The shipped config is 2 + 4x6 + 2: depth
+28 (the same as the 0.6B baseline) with 8 distinct blocks, 275M params.
+
+How it is built:
+
+- `LoopedQwen3.__init__` calls `Qwen3.__init__` with
+  `prelude + core + coda` layers, then **regroups** the block list:
+  `self.blocks = [*prelude, LoopedCore(core, num_loops), *coda]`.
+- `LoopedCore.forward` applies its `layers` in order, `num_loops` times.
+- The core is registered **only** through `self.blocks`; `self.core` is a
+  property that indexes it (`core_index`). A second submodule attribute
+  would put every core weight in the `state_dict` twice.
+- `self.depth` is the unrolled depth, which sets the residual init scale
+  `1 / sqrt(2 * depth)`.
+- `transformer_blocks()` returns every distinct `Qwen3TransformerBlock`
+  (flattening the core), which is what `init_weights` and `tp_plan` iterate.
+
+Why "one module in `blocks`" matters:
+
+- **FSDP**: the core is one unit, so its weights are gathered once and
+  reused for every iteration, not gathered `num_loops` times.
+- **Compile**: one graph, with the loop unrolled.
+- **Activation checkpointing**: `run_block` sets
+  `core.activation_checkpointing` and the core checkpoints **per block
+  application**. Checkpointing the whole core as one unit would recompute,
+  and hold, every iteration at once.
+
+`model.core.num_loops` can be changed after training to spend more or less
+compute per token. The model does not implement random-depth training or
+state injection (Geiping et al.), so extrapolating to more loops is not
+expected to help.
+
+Measured (4x H100, DDP): 248.9k tok/s vs the AR baseline's 238.2k, +4.5% at
+the same depth, because it all-reduces 48% of the gradients. Peak memory
+31.4 vs 36.9 GiB.
+
+### 12.3 Masked diffusion
+
+`objectives/masked_diffusion.py` (MDLM / LLaDA). The model is ordinary Qwen3
+with `causal: false`; everything else is in the objective.
+
+**Forward process** (`noise`). Per row draw a noise level
+`t ~ U(eps, 1)` (`eps = 1e-3` keeps `1/t` bounded). Each token is replaced
+by `[MASK]` independently with probability `t`, never at an `ignore_index`
+position. Targets are the original token at masked positions and
+`ignore_index` elsewhere. `[MASK]` is id 151669, the first unused slot of
+Qwen's padded 151,936 vocab, so no embedding resize is needed.
+
+**Loss.** An upper bound on the sequence NLL:
+
+```
+E_t [ (1/t) * Σ over masked i of −log p(x_i | x_t) ] / num_tokens
+```
+
+There is no next-token shift: position `i` predicts its own token. The fused
+loss divides by the number of non-ignored targets, which here is
+`num_masked`, so the objective passes `weights = (1/t) * (num_masked /
+num_tokens)` to get a mean over **all** tokens instead. The unfused path
+computes the same thing directly with `reduction="none"`.
+
+**`causal: false`** switches both attention paths: SDPA gets
+`is_causal=False`, and the padding-mask path drops the `tril` term.
+`doc_mask` is causal-only (and finds documents by eos in the input ids,
+which the objective may have masked), so the trainer rejects the
+combination.
+
+**Sampling** (`inference/diffusion_generate.py`), LLaDA's low-confidence
+remasking:
+
+```
+x = [prompt, MASK x gen_len]
+for step in range(steps):
+    k = ceil(masks_left / steps_left)
+    logits = model(x);  logits[..., mask_id] = −inf
+    pred = argmax(logits)            (or gumbel-max sampling at temperature > 0)
+    confidence = softmax(logits)[pred], set to −1 at already-revealed positions
+    reveal the k most confident masked positions with their predictions
+```
+
+Every step predicts all masked positions but commits only the most
+confident ones, so `gen_len / steps` tokens are revealed per step.
+
+Measured (4x H100, DDP): 199.4k tok/s, −16.3% vs AR, because bidirectional
+attention cannot skip the upper triangle. `eval_ppl.py` is AR-only and
+reports a meaningless number on a diffusion checkpoint.
+
+All three: loss going down in these short runs is a wiring check, not a
+quality claim. Only DDP was run on GPUs; FSDP and TP for these models were
+tested on gloo/CPU only.
 
 ---
 
@@ -1785,6 +2615,8 @@ weights by the same resharding load. Single process, no mesh.
 - `inference/chat.py`: a text-continuation REPL with temperature and top-k.
   A base LM with no chat template. **No KV cache**: every new token
   recomputes the full prefix.
+- `inference/diffusion_generate.py`: sampling from a masked-diffusion
+  checkpoint with low-confidence remasking (section 12.3).
 
 `profiling/overlap.py` measures how much of the grad all-reduce hides behind
 backward. It runs warmup steps, profiles a few `train_step`s with
@@ -1814,7 +2646,7 @@ with the gloo backend and several ranks spawned locally.
 | `collective.py` | every collective, incl. `all_gather(reduce_scatter(x)) == all_reduce(x)` |
 | `placement.py`, `dtensor.py` | placement math, the redistribute table |
 | `data_parallel.py` | DDP grad parity and accumulation parity vs single process |
-| `fsdp2.py` | FSDP parity and memory invariants |
+| `fsdp2.py` | FSDP parity and memory invariants; `reshard_after_forward=False` gather count |
 | `tensor_parallel.py` | TP equivalence across ddp/fsdp x vocab/sp/overlap, meta init, checkpoint |
 | `expert_parallel.py` | dispatch, grads, meta build, checkpoint |
 | `missing_grads.py` | grad sync when some params get no grad, DDP + FSDP |
@@ -1823,38 +2655,135 @@ with the gloo backend and several ranks spawned locally.
 | `mixture_loader.py` | schedule, rank split, resume, HTTP range reads |
 | `data_sources.py` | JSONL byte ranges, zst/gz, parquet, captions, resume, HTTP |
 | `doc_mask.py` | a packed row equals each doc alone (Qwen3 + OLMo 3 windows) |
-| `models.py` | model contracts (OLMo 3, Kimi), incl. `_kda_scan` vs `_kda_reference` |
+| `models.py` | model contracts (OLMo 3, Kimi), `_kda_scan` vs `_kda_reference`, `checkpoint_kda` parity, MoE dispatch |
+| `experimental_archs.py` | bidirectional attention, diffusion noise / loss / sampler, looped == unrolled flat model, VLM image-token wiring and uint8 pixels, 2-rank FSDP for looped and VLM, weighted vocab-parallel loss |
 | `fused_linear_ce.py` | fused loss vs `F.cross_entropy`; **needs CUDA**, not in CI |
 | `bench_dataloader.py` | loader throughput benchmark |
 
 `.github/workflows/ci.yml` runs `ruff check` and the CPU suites, installing
 CPU torch from `pyproject.toml` (not `uv.lock`) to avoid multi-GB CUDA
-wheels.
+wheels. `AGENTS.md` at the repo root has the short version of how to run
+things: `uv run` (`--no-sync` to leave the env alone),
+`uvx ruff@0.14.0 check .`, and the benchmark rule.
 
 ---
 
-## 15. Loose ends found while reading
+## 15. Appendix: one microbatch, tensor by tensor
+
+A concrete trace of `qwen3_dense_climbmix_fsdp_h100.json`: Qwen3 0.6B,
+`mesh: {dp_shard: 4}`, FSDP, `micro_batch_size` 8, `global_batch_size` 32,
+`seq_len` 4096, `doc_mask` on. So 4 ranks, one microbatch per step
+(`32 / (8 x 4)`). Shapes are for one rank.
+
+**Data.**
+
+| step | tensor | shape | dtype |
+|---|---|---|---|
+| `MixtureLoader.__next__` | `input_ids`, `labels` | (8, 4096) | int64, pinned host |
+| `CUDAPrefetcher` | same | (8, 4096) | int64, cuda (copied on the side stream during the previous step) |
+
+**Forward** (`Qwen3.forward`, under `autocast(bfloat16)`).
+
+1. `doc_mask(ids, eos_id)` → `position_ids` (8, 4096) and one `BlockMask`.
+   Built once, outside the compiled blocks.
+2. FSDP root forward-pre hook: gather the root unit. The tied embedding is
+   stored as an fp32 shard of `151936 / 4 = 37984` rows, (37984, 1024), and
+   gathered into a bf16 (151936, 1024) buffer, 311 MB. The final norm's
+   weight comes with it. Block 0's gather is started (prefetch 1).
+3. `token_emb(ids)` → (8, 4096, 1024) bf16. `to_compute_dtype` is a no-op
+   here (the gathered weight is already bf16); under DDP it is the cast that
+   makes the stream bf16.
+4. `rope(position_ids)` → `cos`, `sin` (8, 1, 4096, 128) fp32, not cached
+   (positions restart per document).
+5. Each of 28 blocks, compiled:
+   - forward-pre hook: wait for this block's gather, start the next block's.
+   - `norm1` → `q_proj` (2048 x 1024), `k_proj`, `v_proj` (1024 x 1024).
+   - split heads: Q (8, 16, 4096, 128); K, V (8, 8, 4096, 128).
+   - `q_norm`, `k_norm` per head, RoPE on Q and K.
+   - flex attention under the `BlockMask` with GQA → (8, 16, 4096, 128).
+   - `o_proj` (1024 x 2048) → residual add.
+   - `norm2` → SwiGLU with `ffn_dim = 2816` (`swiglu_ffn_dim(1024)`):
+     `gate_proj`, `up_proj` (2816 x 1024), `down_proj` (1024 x 2816) →
+     residual add.
+   - forward-post hook: reshard (the gathered buffers shrink to 0 bytes).
+6. `norm(x)` → hidden (8, 4096, 1024). The head is skipped
+   (`return_final_hidden=True`).
+
+**Loss** (`fused_linear_cross_entropy`).
+
+- Labels shifted by one; the last position of each row is `ignore_index`.
+- Hidden flattened to (32768, 1024); 8 chunks of 4096 rows.
+- Per chunk: logits (4096, 151936) fp32, 2.3 GiB, transient; `grad_logits`
+  in bf16, 1.2 GiB, transient; `grad_hidden` written into a (32768, 1024)
+  buffer; `grad_weight` accumulated into one fp32 (151936, 1024) buffer,
+  0.6 GiB.
+- Returns the mean loss; divided by `microbatches_per_step` (1 here).
+
+**Backward.**
+
+1. The fused op's backward scales `grad_hidden` and `grad_weight` in place.
+   `grad_weight` is the head's contribution to the tied weight. Autograd
+   sums every contribution to a leaf before its grad hook fires, and the
+   embedding's contribution comes at the very end of backward, so the tied
+   weight's hook fires last.
+2. The final norm's grad lands (a root-unit param; the root stays open).
+3. Blocks 27 → 0. For each: backward-pre hook closes the previous block,
+   re-gathers this block's weights and starts the gather for the one before
+   it; the block's backward runs; when its last grad lands, `_post_backward`
+   casts grads to fp32 (`reduce_dtype`), launches async
+   `reduce_scatter(avg)` over `dp_shard`, and reshards.
+4. The embedding's contribution arrives and the tied weight's hook fires.
+   The root unit is now complete: close open blocks, reduce-scatter the
+   root's grads, reshard the root.
+
+**Step.**
+
+- `parallel.sync()`: wait for the remaining reduce-scatters; every `.grad`
+  is now a fp32 shard shaped like `param.data`.
+- `clip_grad_norm` with `shard_dims = ("dp_shard",)`: local squared norm,
+  one scalar `all_reduce(sum)`, sqrt, scale.
+- Fused AdamW on the shards; each rank holds 1/4 of the params and 1/4 of
+  the Adam moments.
+- `scheduler.step()`.
+
+Collectives in this step, per rank: 2 all-gathers per parameter (forward and
+backward) for the blocks and 1 for the root's, 1 reduce-scatter per
+parameter, 1 scalar all-reduce for the norm. With
+`fsdp.reshard_after_forward: false` the blocks' backward gather disappears.
+
+Under DDP the same step has no gathers at all: several dozen bucketed
+all-reduces (about 1.6 GiB of block grads in buckets of at most 25 MB, plus
+the 0.6 GiB tied embedding on its own) launched from grad hooks during
+backward.
+
+---
+
+## 16. Loose ends found while reading
 
 Small things that do not match, in case they are worth cleaning up. None
 affect correctness as far as I can tell.
 
-- `torchure/dataloader/mixing.py` is an empty, untracked file. `scripts/gmn.py`
-  (a node-provisioning client) is also untracked.
-- README's layout says `train/` holds the overlap profiler; it moved to
-  `profiling/` in `b4d2a62`.
+- README's repository layout still lists "packing" under `dataloader/`;
+  `packers.py` is gone.
+- `notes/DATA_MIXING.md`, "design choices", still says "no worker
+  processes"; the loader now has them and defaults to 8 for image sources.
+  Its memory figure (128 MB per source) also predates
+  `prefetch_windows: 2`.
+- `configs/qwen3_vl_coco.json` still sets `"workers": 8`, now redundant with
+  the default.
 - `notes/KIMI_MOE_H100.md` says `_kda_chunk` is compiled and
   `KDA_CHUNK = 128`. The code compiles `_kda_intra` and has
   `KDA_CHUNK = 64` with `KDA_SUB = 16`.
-- `KimiK31.tp_plan`'s docstring says the config must turn sequence parallel
-  off explicitly; the trainer already does it automatically when a plan has
-  no regions.
 - Stale comments from the old HF loader: `Checkpointer.load_dataloader`
   ("weights_only rejects the hf dataset state"), `CUDAPrefetcher` ("needs
-  pin_memory=True on the dataloader"; the loader now pins by itself), and
+  pin_memory=True on the dataloader"; the loader pins by itself), and
   `profiling/overlap.py`'s last line ("dataloader workers re-import
   `__main__`").
+- `trainer.py` has three lines of trailing whitespace before the new
+  `@debug_time` decorators (`_build_model`, `_compile`, `_build_mesh`).
 - `AXIS_ORDER` includes `pp` and `cp`, which `validate` rejects above
   size 1.
-- The VLM depends on branch-only changes (section 12), so `main`'s
-  `image_field` path cannot be exercised end to end with a model on `main`;
-  `open_source` asserts "the model has no vision tower".
+- Round 3 in `notes/CHANGES.md` (bf16 residual stream under DDP, the fused
+  CE change, `reshard_after_forward`, `checkpoint_kda`) is explicitly **not
+  yet measured** on GPUs, and `tests/fused_linear_ce.py` needs CUDA and was
+  not run.

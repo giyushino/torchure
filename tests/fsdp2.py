@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torchure.core import collective as C
 from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh
-from torchure.core.placement import Replicate, Shard
+from torchure.core.placement import Replicate, Shard, padded_chunk
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.parallelism.data_parallel import DDP
 from torchure.parallelism.fsdp2 import FSDP
@@ -172,9 +172,14 @@ def test_shard_and_replicate(mesh, dim, device):
     assert fsdp.placements_of("norm.weight") == (Shard(0),)
 
 
-def test_grad_parity(mesh, dim, device, loss=loss_fn):
-    """N ranks x bs=1 under fsdp == 1 process x bs=N, sharded."""
+def test_grad_parity(mesh, dim, device, loss=loss_fn, act_ckpt: bool = False):
+    """
+    N ranks x bs=1 under fsdp == 1 process x bs=N, sharded. with act_ckpt
+    each block's forward runs again inside backward, where fsdp's forward
+    hooks must stand down (the backward hooks already gathered the unit).
+    """
     model = build_model(seed=dist.get_rank(), device=device)
+    model.activation_checkpointing = act_ckpt
     fsdp = FSDP(model, mesh, model.blocks, shard_dim=dim, replicate_dim=None)
 
     reference = build_model(seed=0, device=device)
@@ -615,10 +620,65 @@ def test_tied_embedding(mesh, dim, device):
     assert model.lm_head.weight.data_ptr() == model.token_emb.weight.data_ptr()
 
 
+def test_meta_init(mesh, dim, device):
+    """
+    the trainer's order for a model too big to build whole: meta -> fsdp
+    allocates this rank's shards -> the model's init fills them -> finish_init.
+    no rank holds full weights, and what the ranks hold between them is one
+    model: gathered, it gives the single-process grads.
+    """
+    size, coord = mesh.size(dim), mesh.coordinate(dim)
+    with torch.device("meta"):
+        model = Qwen3(**CFG)
+    fsdp = FSDP(model, mesh, model.blocks, shard_dim=dim, replicate_dim=None, device=device)
+    # a different stream per shard, as Trainer._init_shards seeds them
+    torch.manual_seed(100 + coord)
+    model.init_weights()
+    fsdp.finish_init()
+
+    assert not any(p.is_meta for p in model.parameters()), "a param is still on meta"
+    assert not any(b.is_meta for b in model.buffers()), "a buffer is still on meta"
+    assert model.lm_head.weight is model.token_emb.weight, "materializing untied the embedding"
+
+    reference = Qwen3(**CFG).to(device)
+    errors = []
+    for (name, p), (_, p_ref) in zip(
+        model.named_parameters(), reference.named_parameters(), strict=True
+    ):
+        full_shape = tuple(fsdp.full_shape_of(p))
+        length, _, valid = padded_chunk(full_shape[0], size, coord)
+        if tuple(p.shape) != (length, *full_shape[1:]):
+            errors.append(f"{name}: holds {tuple(p.shape)}, not a shard of {full_shape}")
+            continue
+        if valid < length and p.data[valid:].abs().sum() != 0:
+            errors.append(f"{name}: the init left values in the shard's padding")
+        full = C.all_gather(p.data.contiguous(), mesh, dim, gather_dim=0)
+        if p.dim() == 2 and size > 1 and torch.equal(full[:length], full[length:2 * length]):
+            errors.append(f"{name}: shards are copies of each other (same seed everywhere?)")
+        with torch.no_grad():
+            p_ref.copy_(full[: full_shape[0]])
+
+    batch = global_batch(size, device)
+    loss_fn(reference, batch).backward()
+    loss_fn(model, batch[coord].unsqueeze(0)).backward()
+    fsdp.sync()
+    for (name, p), (_, p_ref) in zip(
+        model.named_parameters(), reference.named_parameters(), strict=True
+    ):
+        want = p_ref.grad
+        length, start, valid = padded_chunk(want.shape[0], size, coord)
+        expected = want.new_zeros((length, *want.shape[1:]))
+        expected[:valid] = want[start:start + valid]
+        collect(errors, f"meta grad {name}", p.grad, expected)
+    finish(errors)
+
+
 TESTS = [
     ("test_shard_and_replicate", test_shard_and_replicate),
     ("test_grad_parity", test_grad_parity),
     ("test_grad_parity_fused_ce", test_grad_parity_fused_ce),
+    ("test_grad_parity_act_ckpt", partial(test_grad_parity, act_ckpt=True)),
+    ("test_meta_init", test_meta_init),
     ("test_matches_ddp", test_matches_ddp),
     ("test_accum_2", partial(test_grad_accumulation, microbatches=2)),
     ("test_accum_3", partial(test_grad_accumulation, microbatches=3)),

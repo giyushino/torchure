@@ -1,0 +1,2117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>torchure: a deep dive</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1f2328; --muted: #646c76; --line: #d9d6ce; --card: #ffffff;
+    --code: #f1efe9; --accent: #b4521a; --blue: #2a62a8; --green: #2d7a46; --red: #a8322a;
+    --side: 270px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171a; --fg: #dcdfe4; --muted: #8e96a1; --line: #30353c; --card: #1c1f23;
+      --code: #22262b; --accent: #e8915a; --blue: #7fb0ea; --green: #7cc795; --red: #ee8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 16px; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.62 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  nav#toc { position: fixed; top: 0; left: 0; bottom: 0; width: var(--side); overflow-y: auto;
+            border-right: 1px solid var(--line); padding: 20px 14px 40px; font-size: 13.5px; }
+  nav#toc .title { font-weight: 700; font-size: 15px; margin: 0 0 12px 6px; }
+  nav#toc a { display: block; color: var(--muted); text-decoration: none; padding: 3px 6px;
+              border-radius: 4px; line-height: 1.35; }
+  nav#toc a.h3 { padding-left: 20px; font-size: 12.5px; display: none; }
+  nav#toc a.open { display: block; }
+  nav#toc a:hover { color: var(--fg); background: var(--code); }
+  nav#toc a.on { color: var(--accent); font-weight: 600; }
+  main { margin-left: var(--side); padding: 44px 40px 120px; max-width: calc(var(--side) + 920px); }
+  @media (max-width: 980px) { nav#toc { display: none; } main { margin-left: 0; padding: 28px 18px 80px; } }
+  h1 { font-size: 34px; line-height: 1.15; margin: 0 0 8px; }
+  h2 { font-size: 25px; margin: 64px 0 14px; padding-top: 20px; border-top: 2px solid var(--line); }
+  h3 { font-size: 18.5px; margin: 36px 0 8px; }
+  h4 { font-size: 15.5px; margin: 24px 0 6px; }
+  p, li { max-width: 76ch; }
+  li { margin: 3px 0; }
+  .lede { color: var(--muted); font-size: 17.5px; margin: 0 0 20px; max-width: 70ch; }
+  a { color: var(--blue); }
+  code, pre { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 13.2px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--code); padding: 13px 15px; border-radius: 8px; overflow-x: auto;
+        line-height: 1.5; border: 1px solid var(--line); margin: 12px 0; }
+  pre code { background: none; padding: 0; }
+  pre.dia { background: var(--card); line-height: 1.35; }
+  .c { color: var(--muted); }
+  .math { font-family: "Cambria Math", "STIX Two Math", Georgia, serif; font-size: 17px;
+          background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 11px 16px; margin: 12px 0; overflow-x: auto; white-space: nowrap; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14.2px; display: block; overflow-x: auto; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12.8px; white-space: nowrap; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.pick td { font-weight: 600; }
+  .box { border-left: 3px solid var(--accent); background: var(--card); padding: 10px 14px;
+         margin: 16px 0; border-radius: 0 8px 8px 0; max-width: 80ch; }
+  .box > :first-child { margin-top: 0; } .box > :last-child { margin-bottom: 0; }
+  .box.bg { border-color: var(--blue); } .box.m { border-color: var(--green); } .box.w { border-color: var(--red); }
+  .box b.t { display: block; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; margin-bottom: 4px; }
+  .box.bg b.t { color: var(--blue); } .box.m b.t { color: var(--green); } .box.w b.t { color: var(--red); }
+  .box b.t { color: var(--accent); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 15px; }
+  .card h4 { margin-top: 0; } .card ul, .card ol { margin: 0; padding-left: 20px; }
+  .files { color: var(--muted); font-size: 13.5px; margin: -4px 0 10px; }
+  svg text { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; fill: currentColor; }
+  figure { margin: 16px 0; } figcaption { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+  .muted { color: var(--muted); }
+  .part { margin: 80px 0 -30px; color: var(--accent); font-size: 13px; letter-spacing: .1em;
+          text-transform: uppercase; font-weight: 700; }
+</style>
+</head>
+<body>
+<nav id="toc"><div class="title">torchure deep dive</div></nav>
+<main>
+
+<h1>torchure, top to bottom</h1>
+<p class="lede">A walk through the whole training stack: every package, why it is built the way
+it is, and the machinery underneath it (autograd hooks, NCCL, <code>torch.compile</code>, CUDA
+streams, the GIL).</p>
+
+<div class="box">
+<b class="t">How to read this</b>
+<p>Written against the working tree on 2026-12-02 (HEAD <code>c0182ea</code> plus the
+uncommitted files). Three kinds of statement appear, and they are marked where it matters:</p>
+<ul>
+  <li><b>What the code does</b>: read from the source, with the file named.</li>
+  <li><span style="color:var(--green)"><b>Measured</b></span>: numbers copied from
+      <code>notes/</code> and the READMEs, with the hardware. I did not run anything on GPUs.</li>
+  <li><span style="color:var(--blue)"><b>Background</b></span>: how PyTorch, CPython, CUDA or
+      NCCL behave in general. This is not from the repo; it is there so the code makes sense.</li>
+</ul>
+<p><code>notes/DEEP_DIVE.md</code> covers much of the same ground in prose; this page adds the
+background layers and diagrams. The fused loss has its own shorter page,
+<code>notes/fused_linear_ce.html</code>.</p>
+</div>
+
+<div class="part">Part I: orientation</div>
+
+<h2 id="picture">1. The picture</h2>
+
+<p>torchure trains transformer language models with plain PyTorch. It does not use Megatron,
+DeepSpeed, Accelerate, or PyTorch's own <code>DistributedDataParallel</code>, FSDP or
+<code>DTensor</code>. It implements those pieces itself: a device mesh, a thin layer of
+collectives, and four kinds of parallelism (data, fully sharded data, tensor, expert) that
+combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</code>,
+<code>tokenizers</code> and <code>pyarrow</code> (<code>pyproject.toml</code>).</p>
+
+<p>The package is about 9,100 lines of Python, with about 5,300 more in standalone tests.</p>
+
+<h3 id="lifecycle">1.1 One run, start to finish</h3>
+<pre class="dia">
+ torchrun  ──▶  N processes ("ranks"), one per GPU, each running train.py
+                    │
+ train.py           │  set_device(local_rank) → init_process_group() → Trainer(config)
+                    ▼
+ Trainer.__init__   load_config + validate            config.py
+                    build_mesh                        core/mesh.py
+                    build model (maybe on "meta")     models/
+                    TP / EP rewrite param shapes      parallelism/tensor_parallel.py, expert_parallel.py
+                    DDP or FSDP attach hooks          parallelism/data_parallel.py, fsdp2.py
+                    init weights (per-shard seeds)
+                    torch.compile each block
+                    objective, optimizer, scheduler   objectives/, loss/, optimizer/
+                    MixtureLoader                     dataloader/
+                    Checkpointer, resume              checkpoint/
+                    CUDAPrefetcher                    dataloader/prefetcher.py
+                    ▼
+ train_step         for each microbatch:
+                        batch → autocast(bf16) → model → fused linear+CE → backward
+                        (grad hooks launch all-reduces / reduce-scatters during backward)
+                    parallel.sync() → tp.sync() → ep.sync()
+                    clip_grad_norm → optimizer.step → zero_grad → scheduler.step
+                    ▼
+ _run_steps         every log_every steps: one host sync, print, wandb
+                    every save_steps: checkpoint (async, sharded)
+                    SIGTERM: all ranks vote, checkpoint, exit
+</pre>
+
+<h3 id="ideas">1.2 Five ideas that explain most of the code</h3>
+<ol>
+  <li><b>One code path.</b> A single GPU is <code>world_size == 1</code>, not a special case.
+      A process group and a mesh always exist; collectives over a size-1 axis are skipped.
+      <code>train.py</code> fills in the environment variables <code>torchrun</code> would set.</li>
+  <li><b>Hooks, not wrappers.</b> DDP, FSDP, TP and EP never wrap the model or rewrite its
+      <code>forward</code>. They register module hooks and gradient hooks and, for sharding, swap
+      what a parameter's storage points at. Model files stay ordinary <code>nn.Module</code>
+      code.</li>
+  <li><b>The model declares, the engine acts.</b> Parallelism engines read no attribute names
+      off a model. The model hands over a plan: <code>model.blocks</code> (the units FSDP gathers
+      and <code>torch.compile</code> traces), <code>tp_plan()</code> (which linears split which
+      way), <code>ep_plan()</code> (which expert banks to shard).</li>
+  <li><b>All communication goes through one file.</b> <code>core/collective.py</code> is the
+      only module that calls <code>torch.distributed</code> communication ops. Callers pass
+      <code>(tensor, mesh, axis_name)</code>, never a process group.</li>
+  <li><b>The block is the unit of everything.</b> One transformer block is one compile graph,
+      one FSDP unit, and one activation-checkpoint segment. That shared granularity is why the
+      three features compose.</li>
+</ol>
+
+<h3 id="map">1.3 Repository map</h3>
+<table>
+  <tr><th>path</th><th>what is in it</th><th class="n">lines</th></tr>
+  <tr><td><code>torchure/train/</code></td><td><code>train.py</code> entry point, <code>trainer.py</code> orchestrator</td><td class="n">852</td></tr>
+  <tr><td><code>torchure/config.py</code></td><td>config loading, inheritance, schema, validation</td><td class="n">302</td></tr>
+  <tr><td><code>torchure/core/</code></td><td>mesh, collectives, placements, a bookkeeping DTensor, grad clipping, meta materialize</td><td class="n">949</td></tr>
+  <tr><td><code>torchure/parallelism/</code></td><td>DDP, FSDP2, tensor parallel (+ overlap ops), expert parallel</td><td class="n">1,835</td></tr>
+  <tr><td><code>torchure/models/</code></td><td>shared layers, Qwen3, OLMo 3, Kimi K3.1, MoE blocks, looped, VLM</td><td class="n">2,111</td></tr>
+  <tr><td><code>torchure/dataloader/</code></td><td>sources, token shards, the mixture loader, the CUDA prefetcher</td><td class="n">1,463</td></tr>
+  <tr><td><code>torchure/loss/</code>, <code>objectives/</code></td><td>cross entropy, fused linear + CE, AR and masked-diffusion objectives</td><td class="n">427</td></tr>
+  <tr><td><code>torchure/optimizer/</code></td><td>optimizer and scheduler builders</td><td class="n">126</td></tr>
+  <tr><td><code>torchure/checkpoint/</code></td><td>sharded, async, reshardable checkpoints</td><td class="n">547</td></tr>
+  <tr><td><code>torchure/inference/</code>, <code>profiling/</code></td><td>export, perplexity, chat REPL, diffusion sampling, overlap profiler</td><td class="n">505</td></tr>
+  <tr><td><code>configs/</code>, <code>mixes/</code></td><td>run configs (JSON, with inheritance) and data-mix scripts</td><td></td></tr>
+  <tr><td><code>tests/</code></td><td>standalone scripts, CPU + gloo; one needs CUDA</td><td></td></tr>
+  <tr><td><code>scripts/</code></td><td>Modal launcher and sweeps, a torchtitan comparison recipe, a node-rental client</td><td></td></tr>
+  <tr><td><code>notes/</code></td><td>design notes, benchmark write-ups, roadmap, change log</td><td></td></tr>
+</table>
+
+<div class="part">Part II: the ground it stands on</div>
+
+<h2 id="primer">2. Primer: five things underneath everything</h2>
+<p>If you know these already, skip to <a href="#entry">section 3</a>. Each one is used
+constantly later.</p>
+
+<h3 id="p-ranks">2.1 Ranks, process groups, backends</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>Distributed PyTorch training is <b>one OS process per GPU</b>. <code>torchrun</code> starts
+N copies of the same script and gives each a <code>RANK</code> (global index),
+<code>LOCAL_RANK</code> (index on this machine) and <code>WORLD_SIZE</code>. The processes share
+nothing: no memory, no Python objects. They cooperate only by calling <b>collectives</b>, which
+are functions every participating rank must call, in the same order, with compatible
+arguments. A rank that skips one, or calls them in a different order, causes a hang, not an
+error.</p>
+<p>A <b>process group</b> is a subset of ranks that communicate together. The <b>backend</b>
+does the transport: <b>NCCL</b> moves GPU tensors (over NVLink, PCIe or InfiniBand) and runs as
+GPU kernels on its own CUDA stream; <b>gloo</b> moves CPU tensors over TCP and is what the
+tests use.</p>
+</div>
+<p>In torchure, <code>train.py</code> calls <code>torch.cuda.set_device(local_rank)</code>
+<em>before</em> <code>init_process_group</code>; otherwise every rank's NCCL context would land
+on GPU 0. It also sets <code>NCCL_P2P_LEVEL=SYS</code> by default, which matters on machines
+without NVLink (<a href="#perf-nccl">section 16.2</a>).</p>
+
+<h3 id="p-coll">2.2 The collectives</h3>
+<p>Six operations cover everything in the repo. "g" is the group size.</p>
+<table>
+  <tr><th>collective</th><th>what each rank ends with</th><th>per-rank size</th><th>used for</th></tr>
+  <tr><td><code>all_reduce</code></td><td>the sum / mean / max of everyone's tensor</td><td>same (in place)</td><td>DDP gradients, logged loss, grad norm, SIGTERM vote</td></tr>
+  <tr><td><code>broadcast</code></td><td>the source rank's tensor</td><td>same (in place)</td><td>making replicas identical after init</td></tr>
+  <tr><td><code>all_gather</code></td><td>everyone's tensors, concatenated in coordinate order</td><td>× g</td><td>FSDP un-sharding weights, sequence parallel</td></tr>
+  <tr><td><code>reduce_scatter</code></td><td>its 1/g slice of the reduced tensor</td><td>÷ g</td><td>FSDP gradients, sequence parallel</td></tr>
+  <tr><td><code>all_to_all</code></td><td>chunk j from every rank j</td><td>same</td><td>expert parallel token dispatch</td></tr>
+  <tr><td><code>ring_send_recv</code></td><td>its left neighbour's tensor</td><td>same</td><td>the "collective matmul" overlap mode</td></tr>
+</table>
+<p>The identity that makes FSDP work, and which <code>tests/collective.py</code> checks:</p>
+<div class="math">all_gather( reduce_scatter(<i>x</i>) ) = all_reduce(<i>x</i>)</div>
+<p>A reduce-scatter is "half an all-reduce": it puts <code>(g−1)/g · S</code> bytes on the wire
+where an all-reduce puts about twice that.</p>
+
+<h3 id="p-autograd">2.3 Autograd, and the four hooks the repo lives on</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>The forward pass records a graph of operations. <code>loss.backward()</code> walks it in
+reverse. A parameter is a <b>leaf</b>; the graph node that writes a leaf's <code>.grad</code>
+is called <code>AccumulateGrad</code>. If a parameter is used twice (a tied embedding and
+head), autograd sums both contributions <em>before</em> <code>AccumulateGrad</code> runs, so
+it runs once.</p>
+<p>Hooks are callbacks at fixed points:</p>
+<table>
+  <tr><th>hook</th><th>fires</th><th>can change</th></tr>
+  <tr><td><code>module.register_forward_pre_hook</code></td><td>before <code>module.forward</code></td><td>the inputs</td></tr>
+  <tr><td><code>module.register_forward_hook</code></td><td>after <code>module.forward</code></td><td>the output</td></tr>
+  <tr><td><code>module.register_full_backward_pre_hook</code></td><td>when backward reaches the module's output</td><td>the incoming grad</td></tr>
+  <tr><td><code>param.register_post_accumulate_grad_hook</code></td><td>right after <code>param.grad</code> is final for this backward</td><td>nothing (it observes)</td></tr>
+</table>
+<p>A custom <code>torch.autograd.Function</code> lets you write both directions by hand: a
+<code>forward</code> that runs with grad recording off, and a <code>backward</code> that
+receives the output's gradient and returns the inputs' gradients.</p>
+</div>
+<p>How torchure uses them:</p>
+<ul>
+  <li><b>Post-accumulate grad hooks</b> are how DDP and FSDP learn that a gradient is ready
+      <em>while backward is still running</em>, so they can start communicating early.</li>
+  <li><b>Forward pre / post hooks</b> are how FSDP gathers a block's weights just before it
+      runs and frees them just after, and how tensor parallel inserts its collectives around
+      a region.</li>
+  <li><b>Backward pre hooks</b> are how FSDP re-gathers a block's weights before its backward.</li>
+  <li><b>Custom Functions</b> carry the collectives through autograd (tensor parallel, expert
+      parallel) and implement the fused loss.</li>
+</ul>
+
+<h3 id="p-cuda">2.4 CUDA is asynchronous</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>When Python calls a GPU operation, PyTorch <b>enqueues</b> a kernel on a CUDA stream and
+returns immediately. The Python thread runs ahead of the GPU. Anything that needs a value on
+the host (<code>.item()</code>, <code>.tolist()</code>, <code>print(tensor)</code>,
+<code>.cpu()</code>) blocks until the GPU has caught up: a <b>host sync</b>.</p>
+<p>A <b>stream</b> is an ordered queue of kernels. Kernels on different streams may run
+concurrently. NCCL uses its own stream, which is why communication can overlap with compute at
+all.</p>
+<p>Two consequences. First, a training loop is fast only while the host thread stays ahead:
+the GPU must never wait for Python. Second, wall-clock timing of a single op is meaningless
+without a sync.</p>
+</div>
+<p>This is why <code>Trainer._run_steps</code> keeps the loss and grad norm as GPU tensors,
+adds them up on the GPU, and calls <code>.item()</code> only at a log point (every
+<code>log_every</code> steps, default 10). It is also why expert parallel's one unavoidable
+<code>.tolist()</code> per MoE layer is called out in its docstring as a cost.</p>
+
+<h3 id="p-prec">2.5 Mixed precision</h3>
+<div class="box bg"><b class="t">Background</b>
+<p><code>torch.autocast(dtype=bfloat16)</code> makes selected operations (matmuls,
+convolutions, attention) run in bf16 even if their inputs are fp32, while leaving others
+(softmax-like reductions, norms in some cases) in fp32. It casts at the op; it does not change
+any stored tensor.</p>
+<p><b>bf16</b> has fp32's exponent range but only 7 fraction bits, about 2 to 3 decimal
+digits. It is a fine <em>compute</em> format and a poor <em>storage</em> format for anything
+the optimizer updates: near 1.0 the gap between adjacent bf16 values is about 0.008, so an
+update of size 3e-4 rounds back to where it started.</p>
+</div>
+<p>That last sentence is a bug this repo actually had: RMSNorm gains were cast to bf16
+parameters, AdamW's updates rounded away, and the gains sat at exactly 1.0 for whole runs
+(<code>notes/DEV_LOG.md</code>, 7/27). The rule the repo now follows: <b>master weights and
+optimizer state are fp32; bf16 is for compute and, optionally, for the wire.</b></p>
+<table>
+  <tr><th>thing</th><th>dtype</th><th>where it is decided</th></tr>
+  <tr><td>master weights, Adam moments, <code>.grad</code> at <code>optimizer.step()</code></td><td>fp32</td><td>never cast</td></tr>
+  <tr><td>forward / backward matmuls and attention</td><td>bf16</td><td><code>torch.autocast</code> around <code>compute_loss</code> in <code>micro_train_step</code></td></tr>
+  <tr><td>the residual stream</td><td>bf16</td><td><code>layers.to_compute_dtype(token_emb(x))</code></td></tr>
+  <tr><td>RoPE tables, softmax in the loss, KDA state, q/k L2 norms</td><td>fp32</td><td>explicit <code>.float()</code></td></tr>
+  <tr><td>FSDP gathered weights</td><td><code>fsdp.param_dtype</code> (bf16)</td><td>cast before the all-gather: half the bytes moved and held</td></tr>
+  <tr><td>gradients on the wire</td><td><code>ddp.reduce_dtype</code> / <code>fsdp.reduce_dtype</code> (fp32 default)</td><td>optional bf16 halves communication</td></tr>
+  <tr><td>fp32 matmuls autocast leaves alone</td><td>TF32</td><td>module-level flags at the top of <code>trainer.py</code></td></tr>
+</table>
+<p><code>to_compute_dtype</code> exists because <code>nn.Embedding</code> is not an autocast
+op. With fp32 weights (DDP) the embedding output, and so the whole residual stream and
+everything saved for backward, would be fp32, while under FSDP (bf16 gathered weights) it would
+be bf16. Casting the embedding output makes both modes train the same numerics. This is a
+"round 3" change that <code>notes/CHANGES.md</code> records as not yet measured on GPUs.</p>
+
+<div class="part">Part III: the code, outside in</div>
+
+<h2 id="entry">3. Entry point and config</h2>
+<p class="files">torchure/train/train.py, torchure/config.py, configs/*.json</p>
+
+<h3 id="entry-train">3.1 <code>train.py</code></h3>
+<p>Three flags: <code>--config</code>, <code>--steps N</code> (benchmark mode), and
+<code>--warmup-steps</code>. <code>main()</code> does, in order:</p>
+<ol>
+  <li><code>os.environ.setdefault</code> for <code>MASTER_ADDR</code>, <code>MASTER_PORT</code>,
+      <code>RANK</code>, <code>LOCAL_RANK</code>, <code>WORLD_SIZE</code>, so a plain
+      <code>uv run -m torchure.train.train</code> behaves like a one-rank <code>torchrun</code>.</li>
+  <li><code>NCCL_P2P_LEVEL=SYS</code> unless already set.</li>
+  <li><code>torch.cuda.set_device(local_rank)</code>, then
+      <code>dist.init_process_group(timeout=10 min)</code>.</li>
+  <li>Build <code>Trainer</code>, run <code>train()</code> or <code>train_n_step_test()</code>,
+      and <code>destroy_process_group()</code> in a <code>finally</code>.</li>
+</ol>
+
+<h3 id="entry-config">3.2 The config system</h3>
+<p>A run is one JSON file. <code>load_config(path)</code> returns a plain dict (it is saved
+into checkpoints and sent to wandb), after four passes:</p>
+<ol>
+  <li><b>Inheritance.</b> <code>"base": "other.json"</code> (relative to the file) is resolved
+      recursively and merged dict by dict. One exception: <code>mesh</code> is replaced whole,
+      because merging two meshes key by key would keep axes the variant meant to drop. Cycles
+      raise.</li>
+  <li><b>Schema check.</b> Every key is compared against <code>SCHEMA</code>. An unknown key is
+      an error naming the closest known key (<code>difflib.get_close_matches</code>), so a typo
+      is never silently ignored. Leaves are either <code>REQUIRED</code>, a default value, or
+      <code>FREE</code> (a dict passed through as keyword arguments to something else).</li>
+  <li><b>Keyword checks on the free blocks.</b> <code>model.config</code>,
+      <code>objective.config</code> and the scheduler block are checked with
+      <code>inspect.signature</code> against the constructor they will be passed to, so
+      <code>"num_layer": 28</code> fails at load with "did you mean 'num_layers'?".</li>
+  <li><b>Value checks</b> that need no rank count: <code>parallelism</code> is
+      <code>ddp</code> or <code>fsdp</code>, exactly one of <code>data.source</code> /
+      <code>data.mix</code>, <code>global_batch_size % micro_batch_size == 0</code>, and so on.</li>
+</ol>
+<p><code>validate(config, world_size)</code> then holds the rules that depend on how many ranks
+were launched, each of which would otherwise show up as a hang or a shape error at step 0:
+the mesh's axis sizes multiply to <code>world_size</code>; <code>pp</code> and <code>cp</code>
+are size 1 (not implemented); FSDP needs <code>dp_shard &gt; 1</code>; TP together with EP is
+rejected; the global batch divides by <code>micro_batch_size ×</code> data ranks; sequence
+parallel needs <code>seq_len % tp == 0</code>; <code>num_experts % ep == 0</code>.</p>
+
+<h4>The top-level keys</h4>
+<table>
+  <tr><th>key</th><th>default</th><th>meaning</th></tr>
+  <tr><td><code>run_name</code></td><td>required</td><td>checkpoint directory name; wandb name gets a timestamp suffix</td></tr>
+  <tr><td><code>seed</code></td><td>67</td><td>model init and per-rank RNG streams</td></tr>
+  <tr><td><code>model</code></td><td>required</td><td><code>{name, config}</code>; name looked up in <code>MODEL_REGISTRY</code></td></tr>
+  <tr><td><code>mesh</code></td><td>free</td><td>axis sizes: <code>dp_replicate</code>, <code>dp_shard</code> (or <code>dp</code>), <code>tp</code>, <code>ep</code></td></tr>
+  <tr><td><code>parallelism</code></td><td><code>"ddp"</code></td><td>how the data-parallel axes hold the model</td></tr>
+  <tr><td><code>ddp</code></td><td><code>bucket_mb 25, reduce_dtype float32</code></td><td></td></tr>
+  <tr><td><code>fsdp</code></td><td><code>param_dtype bfloat16, reduce_dtype float32, prefetch 1, reshard_after_forward true</code></td><td></td></tr>
+  <tr><td><code>tp</code></td><td><code>vocab_parallel true, sequence_parallel true, sp_dim "seq", overlap "none"</code></td><td></td></tr>
+  <tr><td><code>compile</code>, <code>compile_mode</code></td><td><code>true</code>, <code>"default"</code></td><td>per-block <code>torch.compile</code></td></tr>
+  <tr><td><code>activation_checkpointing</code></td><td><code>false</code></td><td>recompute each block's activations in backward</td></tr>
+  <tr><td><code>doc_mask</code></td><td><code>false</code></td><td>attend within documents only (Qwen3, OLMo 3)</td></tr>
+  <tr><td><code>log_every</code></td><td>10</td><td>steps between host syncs</td></tr>
+  <tr><td><code>optimizer</code></td><td></td><td><code>{name, config, max_norm, scheduler}</code>; <code>scheduler.total_steps</code> is also the length of the run</td></tr>
+  <tr><td><code>objective</code></td><td></td><td><code>{name, config}</code>: <code>AR</code> or <code>masked_diffusion</code></td></tr>
+  <tr><td><code>data</code></td><td></td><td>source or mix, tokenizer, batch sizes, <code>seq_len</code>, block / window / thread knobs</td></tr>
+  <tr><td><code>checkpointing</code></td><td></td><td><code>save_steps</code>, <code>resume</code>, <code>async_save</code>, <code>keep_last_n</code>, <code>dir</code>, ...</td></tr>
+  <tr><td><code>wandb</code></td><td>disabled</td><td></td></tr>
+</table>
+<div class="box"><b class="t">Worth knowing</b>
+<p><code>optimizer.scheduler.total_steps</code> is not only the learning-rate schedule's
+length. The trainer reads it into <code>num_train_steps</code>, the loop's stop condition. The
+number that sizes a run lives in the scheduler block.</p></div>
+
+<h4>Configs in the repo</h4>
+<p>Most files inherit from <code>qwen3_dense_climbmix.json</code> (Qwen3 0.6B: 28 layers,
+16 heads, 8 KV heads, width 1024, head dim 128, vocab 151,936; AdamW lr 3e-4, weight decay
+0.1, betas 0.9/0.95, fused; clip 1.0; WSD schedule; ClimbMix streamed from the Hub; sequence
+length 4096) and state only what differs:</p>
+<pre><code>{
+  "base": "qwen3_dense_climbmix.json",
+  "mesh": {"dp": 8},
+  "data": {"global_batch_size": 16},
+  "ddp":  {"bucket_mb": 25},
+  "run_name": "climbmix_test_run_ddp"
+}</code></pre>
+
+<h2 id="trainer">4. The trainer</h2>
+<p class="files">torchure/train/trainer.py</p>
+
+<p>Importing the module has side effects: it sets
+<code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code> and turns on TF32. Both
+entry points that build a <code>Trainer</code> (<code>train.py</code> and
+<code>profiling/overlap.py</code>) rely on that import order.</p>
+
+<h3 id="trainer-order">4.1 Construction order, and why it is that order</h3>
+<table>
+  <tr><th>#</th><th>step</th><th>why here</th></tr>
+  <tr><td>1</td><td><code>load_config</code>, <code>validate</code>, <code>torch.manual_seed(seed)</code></td><td>fail before anything is allocated</td></tr>
+  <tr><td>2</td><td><code>build_mesh</code></td><td>creates process groups; a collective call, identical on every rank</td></tr>
+  <tr><td>3</td><td>tokenizer</td><td>needed for the EOS id and by the loader</td></tr>
+  <tr><td>4</td><td><code>_build_model</code>: build, shard, init, attach DDP / FSDP</td><td>see 4.2</td></tr>
+  <tr><td>5</td><td>doc-mask setup; reseed with <code>seed + 1 + dp coordinate</code></td><td>each data rank gets its own random stream (masking noise); TP peers share a dp coordinate and so a stream</td></tr>
+  <tr><td>6</td><td><code>_compile</code></td><td><em>after</em> the parallelism hooks exist, so they stay outside compiled code</td></tr>
+  <tr><td>7</td><td>objective (and <code>objective.tp = self.tp</code>), optimizer, scheduler</td><td>the optimizer must see the final (sharded) parameters</td></tr>
+  <tr><td>8</td><td><code>MixtureLoader</code></td><td>needs the dp coordinate and a VLM's image spec</td></tr>
+  <tr><td>9</td><td><code>Checkpointer</code>, then <code>_resume()</code></td><td>restores model, optimizer, scheduler, loader position, RNG</td></tr>
+  <tr><td>10</td><td>wandb (rank 0 only, not in benchmark mode)</td><td>after resume, so it can reattach to the saved run id</td></tr>
+  <tr><td>11</td><td><code>CUDAPrefetcher</code></td><td>after resume: it pulls a batch immediately, which must come from the restored position</td></tr>
+</table>
+
+<h3 id="trainer-build">4.2 Building the model: two paths</h3>
+<div class="cols">
+<div class="card"><h4>Plain DDP (no FSDP, TP or EP)</h4>
+<pre><code>model = build_model(...)
+model.to(device)
+model.init_weights()
+DDP(model, mesh, ...)   <span class="c"># broadcast from dp 0</span></code></pre>
+<p>Every rank holds the whole model anyway, so build it whole.</p></div>
+<div class="card"><h4>Anything sharded</h4>
+<pre><code>with torch.device("meta"):
+    model = build_model(...)   <span class="c"># shapes only</span>
+tp = TP(...)   <span class="c"># rewrites shapes</span>
+ep = EP(...)   <span class="c"># rewrites shapes</span>
+<span class="c"># fsdp:</span> FSDP(model)  → allocates this rank's shards
+        init_shards(model)
+<span class="c"># ddp: </span> materialize(model) → init_shards → DDP(model)</code></pre>
+<p>No rank ever holds the full weights.</p></div>
+</div>
+<div class="box bg"><b class="t">Background: the meta device</b>
+<p>A tensor on <code>device="meta"</code> has a shape and dtype but no storage. Building a
+model under <code>torch.device("meta")</code> costs no memory, which makes it a cheap way to
+find out every parameter's shape before deciding how to split it.</p></div>
+<p>The second path exists because of a measured wall
+(<code>notes/FSDP2_H100.md</code>): initializing the full fp32 model on every rank and then
+slicing it peaks at 5 bytes per parameter, so an 18.9B model hit 88 GiB on a 93 GiB card
+before a single activation existed. With meta init the full model never exists.</p>
+<p><code>core/meta.materialize</code> gives a meta model real, uninitialized storage. A meta
+<code>Parameter</code> cannot be repointed at device storage, so each one is <em>replaced</em>
+in its module's <code>_parameters</code> dict, once per distinct parameter, which keeps a tied
+weight tied.</p>
+<p><code>_init_shards</code> seeds each rank with <code>seed + cell</code>, where
+<code>cell</code> is the rank's flattened <code>(dp_shard, tp, ep)</code> coordinate, so
+different shards get different random values, then runs <code>model.init_weights()</code>.
+The <code>finish_init</code> calls on FSDP, TP and EP then broadcast everything that is
+supposed to be <em>replicated</em> (HSDP replicas, parameters TP did not cut, buffers) from one
+rank. This is why the model contract says <code>init_weights</code> must be
+<b>elementwise</b> (<code>normal_</code>, <code>zeros_</code>, <code>ones_</code>): it is
+handed shards, so anything derived from a weight's shape (fan-in scaling) would be wrong.</p>
+
+<h3 id="trainer-step">4.3 One optimizer step</h3>
+<pre><code>def train_step(self):
+    loss = torch.zeros((), device=self.device)
+    self.parallel.requires_sync = False
+    for _ in range(self.microbatches_per_step - 1):
+        loss += self.micro_train_step()
+
+    self.parallel.requires_sync = True       <span class="c"># only the last microbatch syncs (fsdp ignores this)</span>
+    loss += self.micro_train_step()
+    self.parallel.sync()                     <span class="c"># wait for every reduce</span>
+    if self.tp is not None: self.tp.sync()   <span class="c"># after parallel.sync(): same grad tensors</span>
+    if self.ep is not None: self.ep.sync()
+    grad_norm = clip_grad_norm(self.model.parameters(), self.mesh, self.max_norm,
+                               shard_dims_of=self._grad_shard_dims)
+    self.optimizer.step()
+    self.optimizer.zero_grad()
+    self.scheduler.step()
+    return {"loss": loss, "grad_norm": grad_norm, **self._balance_experts()}</code></pre>
+<p><code>micro_train_step</code> pulls a batch from the prefetcher, runs
+<code>objective.compute_loss(model, batch) / microbatches_per_step</code> under
+<code>autocast(bfloat16)</code>, calls <code>backward()</code>, and returns the detached loss
+(a GPU scalar; no sync).</p>
+<p><b>Gradient accumulation</b> falls out of the batch sizes:
+<code>microbatches_per_step = global_batch_size / (micro_batch_size × dp)</code>. Under DDP the
+first K−1 microbatches just accumulate into <code>.grad</code> locally; only the last one
+launches the all-reduces. Under FSDP every microbatch is reduce-scattered, because holding
+full-size gradients across an accumulation step would give back the memory FSDP exists to
+save.</p>
+<p>The order of the three <code>sync()</code> calls matters. <code>tp.sync()</code> all-reduces
+some of the same gradient tensors that DDP may still be reducing in the background, so it must
+come after <code>parallel.sync()</code> has waited.</p>
+
+<h3 id="trainer-loop">4.4 The step loop</h3>
+<p><code>_run_steps(start, end, checkpoint)</code> serves both real training and the
+benchmark. Per step it adds the loss and grad norm into GPU accumulators. At a log point, a
+save point, or a stop it:</p>
+<ol>
+  <li>all-reduces the loss sum over <code>dp</code> with <code>"avg"</code> (each rank only
+      knows its own);</li>
+  <li>calls <code>.item()</code>, which is the host sync;</li>
+  <li>on rank 0, prints <code>step || loss || gnorm || lr || tps</code> and logs to wandb;</li>
+  <li>checkpoints if this is a save point.</li>
+</ol>
+<p>Step time is averaged over the log window and excludes checkpoint time (the clock restarts
+after a save). <code>tps</code> is <em>global</em>:
+<code>seq_len × global_batch_size / step_time</code>.</p>
+
+<h3 id="trainer-sigterm">4.5 SIGTERM</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>CPython runs signal handlers on the main thread, between bytecode instructions. A handler
+therefore cannot interrupt a C call in progress, and it must not do real work: the program
+could be in the middle of anything.</p></div>
+<p>So <code>_on_sigterm</code> only sets a flag and a timestamp. The loop calls
+<code>_stop_requested()</code> every <code>stop_check_every</code> steps (default: the log
+points). That function is itself a collective: each rank puts its flag in a GPU scalar and
+all-reduces it with <code>"max"</code> over <code>dp</code> and <code>tp</code>. Ranks receive
+the signal at different times; voting makes them all stop on the same step, checkpoint it, and
+exit 0. Without the vote, one rank would leave and the rest would hang in their next
+collective.</p>
+<p>A second SIGTERM more than 5 seconds after the first restores the default handler and
+kills the process. The 5 second window exists because one kill often arrives twice (directly
+and forwarded by <code>torchrun</code>).</p>
+<div class="box m"><b class="t">Measured (notes/KIMI_MOE_H100.md)</b>
+<p>SIGTERM sent to one worker of four at step 150: all ranks agreed at the next check,
+checkpointed step 160, exited 0. Relaunch with <code>resume: "auto"</code> continued from 161
+with a continuous loss (5.70 → 5.72).</p></div>
+
+<h3 id="trainer-bench">4.6 Benchmark mode</h3>
+<p><code>--steps N</code> runs exactly N steps with no checkpointing and no wandb, then prints
+peak memory and <code>steady tps</code>: the mean over the log windows that <em>start</em>
+after <code>--warmup-steps</code> (default <code>min(20, N // 2)</code>). Warm-up covers
+compilation, allocator growth and the GPU's clock settling. The methodology section of
+<code>notes/CHANGES.md</code> explains why short and long runs are not comparable and why A/B
+runs must be interleaved (<a href="#perf-method">section 16.1</a>).</p>
+
+<h2 id="core">5. Core: mesh, collectives, placements</h2>
+<p class="files">torchure/core/{mesh,collective,placement,dtensor,grad_helper,meta}.py</p>
+
+<h3 id="core-mesh">5.1 The device mesh</h3>
+<p>A mesh arranges the world's ranks as an n-dimensional grid with <b>named axes</b>. Ranks
+are laid out row-major, so the last axis varies fastest and its peers are adjacent ranks.
+Along each axis a rank belongs to exactly one process group: the ranks that share its
+coordinates on every <em>other</em> axis.</p>
+
+<figure>
+<svg viewBox="0 0 640 210" width="640" style="max-width:100%;color:var(--fg)">
+  <g fill="none" stroke="currentColor" stroke-width="1.2">
+    <rect x="120" y="40" width="100" height="50" rx="6"/><rect x="240" y="40" width="100" height="50" rx="6"/>
+    <rect x="360" y="40" width="100" height="50" rx="6"/><rect x="480" y="40" width="100" height="50" rx="6"/>
+    <rect x="120" y="120" width="100" height="50" rx="6"/><rect x="240" y="120" width="100" height="50" rx="6" stroke="var(--accent)" stroke-width="2.5"/>
+    <rect x="360" y="120" width="100" height="50" rx="6"/><rect x="480" y="120" width="100" height="50" rx="6"/>
+  </g>
+  <rect x="112" y="112" width="476" height="66" rx="10" fill="none" stroke="var(--blue)" stroke-dasharray="5 4"/>
+  <rect x="232" y="32" width="116" height="146" rx="10" fill="none" stroke="var(--green)" stroke-dasharray="5 4"/>
+  <text x="155" y="70">rank 0</text><text x="275" y="70">rank 1</text><text x="395" y="70">rank 2</text><text x="515" y="70">rank 3</text>
+  <text x="155" y="150">rank 4</text><text x="275" y="150">rank 5</text><text x="395" y="150">rank 6</text><text x="515" y="150">rank 7</text>
+  <text x="20" y="70">dp = 0</text><text x="20" y="150">dp = 1</text>
+  <text x="150" y="22">tp = 0</text><text x="270" y="22">tp = 1</text><text x="390" y="22">tp = 2</text><text x="510" y="22">tp = 3</text>
+  <text x="400" y="200" style="fill:var(--blue)">rank 5's tp group: [4, 5, 6, 7]</text>
+  <text x="120" y="200" style="fill:var(--green)">rank 5's dp group: [1, 5]</text>
+</svg>
+<figcaption>Mesh <code>{"dp": 2, "tp": 4}</code>: strides <code>{"dp": 4, "tp": 1}</code>.
+Rank 5 has dp coordinate 1 and tp coordinate 1 (the example in <code>mesh.py</code>'s
+docstring).</figcaption>
+</figure>
+
+<p><code>coordinate(axis) = (rank // stride[axis]) % size[axis]</code>. The axis order is
+fixed: <code>("pp", "dp_replicate", "dp_shard", "cp", "tp", "ep")</code>. Order matters for a
+physical reason: the innermost axis groups adjacent ranks, which are adjacent GPUs. Tensor
+parallel is the most communication-heavy axis, so it sits inside; on a box with NVLink pairs
+0-1 and 2-3, <code>tp: 2</code> lands each TP group on one NVLink pair.</p>
+<div class="box m"><b class="t">Measured (notes/TP_H100.md, 4× H100 NVL)</b>
+<p>Qwen3 0.6B: <code>tp: 4</code>, which crosses the PCIe hop between the NVLink pairs, ran at
+83k tok/s. <code>dp 2 × tp 2</code>, with each TP pair inside an NVLink pair, ran at 162k.</p></div>
+
+<p><b>Creating groups is itself a collective.</b> <code>dist.new_group</code> must be called by
+every rank, in the same order, for every group, including groups the rank is not in. The mesh
+does this for every axis and keeps only the groups it belongs to. Size-1 axes are dropped
+(they would cost <code>world_size</code> pointless <code>new_group</code> calls), except the
+two dp axes.</p>
+
+<h4>Flattened (virtual) axes</h4>
+<p><code>mesh.flatten(axes, name)</code> registers a virtual axis that treats several real
+axes as one. <code>build_mesh</code> always adds:</p>
+<table>
+  <tr><th>virtual axis</th><th>= product of</th><th>meaning</th></tr>
+  <tr><td><code>dp</code></td><td><code>dp_replicate × dp_shard</code> (<code>× ep</code> under expert parallel)</td><td>every rank that reads its own data. The loader split, loss averaging and dense grad sync run over it.</td></tr>
+  <tr><td><code>dp_expert</code></td><td><code>dp_replicate × dp_shard</code> (only with ep)</td><td>ranks holding a replica of the same experts</td></tr>
+  <tr><td><code>dp_replicate_ep</code></td><td><code>dp_replicate × ep</code> (only with ep)</td><td>ranks holding a whole replica of a dense FSDP shard</td></tr>
+</table>
+<p>In a config, <code>"dp": N</code> is shorthand for <code>"dp_shard": N</code>. TP peers share
+a <code>dp</code> coordinate, so they read the same batch.</p>
+
+<h3 id="core-coll">5.2 <code>collective.py</code></h3>
+<p>Thin wrappers over <code>torch.distributed</code> with a fixed contract:</p>
+<ul>
+  <li>Callers pass <code>(tensor, mesh, dim_name)</code>. <code>MeshLike</code> is a
+      <code>Protocol</code> with <code>size</code>, <code>get_group</code>,
+      <code>coordinate</code>, so tests can pass a stand-in.</li>
+  <li><code>async_op=True</code> returns <code>(tensor, work)</code>; the tensor must not be
+      read until <code>work.wait()</code>.</li>
+  <li><code>all_reduce</code> and <code>broadcast</code> are in place and return their input;
+      the rest return a new tensor.</li>
+  <li><code>all_gather</code> / <code>reduce_scatter</code> take a tensor dim to gather or
+      scatter along (implemented as <code>movedim(dim, 0).contiguous()</code> around the
+      dim-0 primitive), and optionally a caller-owned <code>output_tensor</code> (FSDP's
+      per-parameter gather buffer).</li>
+  <li>No autograd here. Modules that need gradients to flow through a collective wrap it in
+      an <code>autograd.Function</code>.</li>
+</ul>
+<p><b>The "avg" trick.</b> gloo has no <code>ReduceOp.AVG</code>. Instead of summing and then
+dividing (which would need a fix-up after an async wait), the wrapper divides locally first,
+then sums: the same mean, and nothing to do afterwards. NCCL uses its native average. For
+<code>reduce_scatter</code> the pre-division is out of place, because unlike
+<code>all_reduce</code> the input must not be mutated.</p>
+<p><b>Uneven <code>all_to_all</code></b> takes <code>input_splits</code> and
+<code>output_splits</code>: how many rows this rank sends to, and receives from, each
+coordinate. Every pair of ranks must agree, so callers exchange counts first.</p>
+<p><b><code>ring_send_recv</code></b> sends to coordinate+1 and receives from coordinate−1 in
+one <code>batch_isend_irecv</code>. Batched, because a blocking send-then-receive on every
+rank would deadlock.</p>
+
+<h3 id="core-place">5.3 Placements and the bookkeeping DTensor</h3>
+<p>A <b>placement</b> says how one tensor is laid out along <em>one</em> mesh axis:</p>
+<table>
+  <tr><th>placement</th><th>meaning</th></tr>
+  <tr><td><code>Shard(d)</code></td><td>split along tensor dim <code>d</code>; the rank at coordinate c holds chunk c</td></tr>
+  <tr><td><code>Replicate()</code></td><td>every rank holds the whole tensor</td></tr>
+  <tr><td><code>Partial(op)</code></td><td>every rank holds a partial contribution; the true value is the reduction under <code>op</code>. An un-reduced gradient is this.</td></tr>
+</table>
+<p>They are frozen dataclasses, so they compare and hash by value. <code>Shard(-1)</code> is
+rejected: it and <code>Shard(ndim-1)</code> would be the same layout but compare unequal.
+<code>padded_chunk(global, group, coord)</code> is the opt-in padded layout for a dim that does
+not divide evenly: every rank stores <code>ceil(global / group)</code> rows of which the first
+<code>valid</code> are real. FSDP and the checkpointer both use it.</p>
+<p><code>DTensor</code> is <code>(local_tensor, mesh, mesh_dims, placements)</code> with an
+explicit <code>redistribute</code>. Unlike PyTorch's DTensor it is <b>not</b> a
+<code>__torch_dispatch__</code> subclass: placements do not propagate through operations.
+FSDP, TP and the checkpointer know which collective they want; the wrapper names layouts and
+converts between them. Each conversion is one collective:</p>
+<table>
+  <tr><th>from → to</th><th>collective</th></tr>
+  <tr><td><code>Shard(d) → Replicate</code></td><td><code>all_gather(gather_dim=d)</code></td></tr>
+  <tr><td><code>Replicate → Shard(d)</code></td><td>local slice, no communication</td></tr>
+  <tr><td><code>Partial(op) → Replicate</code></td><td><code>all_reduce(op)</code></td></tr>
+  <tr><td><code>Partial(op) → Shard(d)</code></td><td><code>reduce_scatter(op, scatter_dim=d)</code> (FSDP's gradient step)</td></tr>
+  <tr><td><code>Shard(i) → Shard(j)</code></td><td><code>all_to_all(split_dim=j, concat_dim=i)</code></td></tr>
+</table>
+<p>There is no transition <em>into</em> <code>Partial</code>; it only arises from local
+computation. In practice the hot paths (FSDP, TP) call <code>collective.py</code> directly and
+record placements alongside; the optimizer never sees a DTensor.</p>
+
+<h3 id="core-clip">5.4 Global gradient-norm clipping</h3>
+<p><code>clip_grad_norm(params, mesh, max_norm, shard_dims_of=...)</code> has to know how each
+gradient is laid out. A sharded gradient's norm is spread over the ranks of its axes; a
+replicated one must be counted once.</p>
+<pre><code>norms = torch._foreach_norm(grads, 2.0)                  <span class="c"># one norm per param, local</span>
+groups = {axes: [norms of params sharded over those axes]}
+for axes in sorted(groups):                              <span class="c"># sorted: same collective order on every rank</span>
+    squared = vector_norm(stack(groups[axes])) ** 2
+    for dim in axes:
+        all_reduce(squared, mesh, dim, "sum")            <span class="c"># one scalar per axis</span>
+    total += squared
+total = total ** 0.5
+torch._foreach_mul_(grads, clamp(max_norm / (total + 1e-6), max=1.0))</code></pre>
+<p>The trainer's <code>_grad_shard_dims(param)</code> concatenates the axes from the
+data-parallel engine (<code>("dp_shard",)</code> under FSDP, <code>()</code> under DDP), from
+TP (<code>("tp",)</code> if TP cut this parameter) and from EP. Under HSDP gradients are
+already averaged across <code>dp_replicate</code>, so only <code>dp_shard</code> counts.</p>
+<div class="box m"><b class="t">Measured (notes/CHANGES.md, RTX A6000, 0.6B)</b>
+<p>The clip costs about 10.3 ms of a 570 ms step (1.8%): 3.4 ms to read 2.14 GiB of fp32
+gradients for the norm and 6.9 ms to scale them. Both run at the card's memory-bandwidth
+limit and match <code>torch.nn.utils.clip_grad_norm_</code> to within 0.03 ms.</p></div>
+
+<h2 id="data">6. The dataloader</h2>
+<p class="files">torchure/dataloader/{builder,mixture,sources,shards,prefetcher,tokenize_shards}.py</p>
+
+<p>There is one loader, <code>MixtureLoader</code>. It uses neither
+<code>torch.utils.data.DataLoader</code> nor Hugging Face <code>datasets</code>, and writes
+nothing to disk. One dataset is a mix of one.</p>
+
+<h3 id="data-why">6.1 The design in one idea: random access</h3>
+<p>The previous loader streamed with <code>datasets</code>. A stream has no seek, which caused
+every problem <code>notes/DATA_LOADING.md</code> lists: resume replayed the current shard
+(minutes), ranks could not split shards unless the count divided evenly, shuffling was a
+1000-document buffer, and the first batch took 30 to 180 seconds.</p>
+<p>The fix was to make data <b>addressable by byte range</b>. Once a "block" of data can be
+fetched by offset, resume, rank splitting, shuffling and mixing are all arithmetic on
+integers.</p>
+
+<h3 id="data-sources">6.2 Sources and blocks</h3>
+<p>Every source exposes the same interface to the loader: <code>blocks</code> (a list of
+descriptors that is a pure function of the files, so identical on every rank),
+<code>fetch(block)</code> (deterministic; returns <code>{key: array}</code> with one row per
+leading index), <code>keys</code>, and <code>eos_id</code>. The kind is picked from the files
+found at the location:</p>
+<table>
+  <tr><th>files</th><th>a block is</th><th>resume refetches</th></tr>
+  <tr><td><code>*.jsonl</code></td><td>a byte range of about <code>block_mb</code> (16 MB); owns the lines that <em>start</em> in it</td><td>one 16 MB range</td></tr>
+  <tr><td><code>*.jsonl.zst</code>, <code>.gz</code></td><td>a whole file (compressed streams do not seek)</td><td>one file</td></tr>
+  <tr><td><code>*.parquet</code></td><td>one row group, fetched with one range read</td><td>one row group</td></tr>
+  <tr><td><code>index.json</code> + <code>*.bin</code></td><td>pre-tokenized rows (<code>TokenSource</code>)</td><td>one range</td></tr>
+</table>
+<p>Locations are a local path, an <code>http(s)://</code> URL, or
+<code>hf://datasets/&lt;org&gt;/&lt;name&gt;[/&lt;subdir&gt;]</code>.</p>
+
+<h4>JSONL without an index</h4>
+<p>How do you cut a text file into byte ranges without splitting lines, and without first
+scanning it for newlines? <code>JsonlSource.lines</code>:</p>
+<ol>
+  <li>Read from <code>start − 1</code>. If that byte is not a newline, the block starts
+      mid-line: skip to just after the first newline. That partial line belongs to the
+      previous block.</li>
+  <li>Read past <code>end</code>, in growing chunks, until the last line's newline.</li>
+</ol>
+<p>Every line belongs to exactly one block: the one containing its first byte. A line longer
+than a block leaves the blocks inside it empty.</p>
+
+<h4>Parquet</h4>
+<p>Each file's footer is read once at startup (the last 64 KB, on 32 threads). A row group's
+byte span is computed from column-chunk metadata for only the fields needed, fetched in one
+range read, and handed to pyarrow through <code>_SpanFile</code>, a file-like object that
+serves reads inside the preloaded span from memory.</p>
+
+<h4>Rows</h4>
+<ul>
+  <li><b>Text rows:</b> a block's documents → <code>tokenizer.encode_batch</code> → each
+      followed by EOS → concatenated → cut into <code>seq_len</code> rows. The block's tail
+      (less than one row) is dropped. Rows are <b>packed</b>: a row holds several documents,
+      and a document can straddle rows.</li>
+  <li><b>Caption rows</b> (a source with <code>image_field</code>; parquet only): one image
+      and one caption per row, not packed:
+      <code>&lt;|vision_start|&gt; &lt;|image_pad|&gt;×n &lt;|vision_end|&gt; caption eos pad…</code>,
+      with labels set to <code>ignore_index</code> over the image span and padding. Images are
+      decoded with PIL and resized bicubically; JPEGs use <code>draft()</code> to downscale
+      by 2/4/8 inside the decoder. Pixels stay <code>uint8</code> through the loader and the
+      host-to-device copy (4× smaller than float32); the vision tower normalizes on the GPU.</li>
+</ul>
+
+<h4>HTTP details (<code>shards.Reader</code>)</h4>
+<ul>
+  <li>One keep-alive connection per host <b>per thread</b> (<code>threading.local</code>), and
+      a cache of where each file redirected to. The Hub answers every <code>resolve/</code> URL
+      with a redirect to a presigned CDN URL.</li>
+  <li>A cached redirect that starts failing with 401/403/404 (expired signature) is dropped
+      and resolved again.</li>
+  <li><code>HF_TOKEN</code> is sent only to the host it was configured for; the
+      <code>Authorization</code> header is stripped when a redirect leaves that host.</li>
+  <li>Retries on 408/425/429/5xx and connection errors, exponential backoff with jitter capped
+      at a minute. A server that ignores <code>Range</code> is an error, not a silent
+      whole-file download.</li>
+  <li><code>__getstate__</code> drops the thread-local, so a <code>Reader</code> can be
+      pickled into worker processes.</li>
+</ul>
+<div class="box m"><b class="t">Measured (notes/DATA_LOADING.md): a 3.5 MB range read from the Hub</b>
+<p>resolve URL on a new connection: 0.38 s. CDN URL on a new connection: 0.29 s. CDN URL on a
+kept-alive connection: 0.08 s.</p></div>
+
+<h3 id="data-stream">6.3 <code>SourceStream</code>: one rank's endless stream over one source</h3>
+<pre class="dia">
+ epoch e:   blocks permuted with rng(seed, crc32(name), e)
+            └─ dealt round-robin: rank r takes perm[r::dp]        (disjoint: each rank downloads 1/dp)
+                 └─ grouped into windows of window_blocks blocks  (default 4)
+                      └─ rows of a window permuted with rng(seed, key, e, rank, window)
+                           └─ take(): one row at a time
+
+ position = (epoch, window, pos)        three integers
+</pre>
+<ul>
+  <li>The next <code>prefetch_windows</code> (default 2) windows download in the background
+      while the current one is consumed.</li>
+  <li>A window's blocks are <b>not concatenated</b> (a window can be hundreds of MB). A
+      <code>(part, row)</code> index table maps the permutation into the separate parts.</li>
+  <li>When a source runs out it starts its next epoch; the loader never ends.</li>
+  <li>Seeds are keyed by <code>crc32(name)</code>, so adding a source to a mix does not
+      reshuffle the others.</li>
+</ul>
+<p>Because <code>fetch(block)</code> is deterministic, the stream's whole state is those three
+integers, and <b>resume is O(1)</b>: refetch the current window and continue.</p>
+
+<h3 id="data-mix">6.4 <code>MixtureLoader</code>: the per-step plan</h3>
+<p>A mix is a Python file (<code>data.mix</code>) with two names:</p>
+<pre><code>SOURCES = {
+    "climbmix":    "hf://datasets/OptimalScale/ClimbMix",
+    "fineweb_edu": "hf://datasets/HuggingFaceFW/fineweb-edu/sample/10BT",
+}
+
+def weights(step: int, total_steps: int) -> dict[str, float]:
+    edu = 0.1 if step &lt; 0.9 * total_steps else 0.5
+    return {"climbmix": 1 - edu, "fineweb_edu": edu}</code></pre>
+<p><code>weights</code> must be a <b>pure function</b> of its arguments. Every rank calls it
+independently, and a resume calls it again; randomness, wall clock or file reads would
+desynchronize the ranks.</p>
+<p>For each optimizer step, every rank computes the same plan with no communication:</p>
+<ol>
+  <li><b>Counts.</b> <code>allocate(credit, weights, global_batch)</code>: each source is owed
+      <code>credit + weight × G</code> rows. Take the floor, then hand out the remaining rows
+      by largest remainder. What is still owed carries to the next step as credit. A source at
+      weight 0.001 therefore gets its share over time instead of rounding to zero every
+      step.</li>
+  <li><b>Placement.</b> The G source labels are shuffled with <code>rng(seed, step)</code>.
+      Rank r's microbatch m reads positions <code>[(m·dp + r)·b, +b)</code>.</li>
+  <li><b>Rows.</b> For each of its positions, the rank takes the next row from that source's
+      stream.</li>
+</ol>
+<p><code>__next__</code> gathers the rows straight into one pinned tensor per key
+(<code>np.stack(..., out=tensor.numpy())</code>: one copy). Batches are
+<code>input_ids</code> and <code>labels</code> as int64 <code>(micro_batch, seq_len)</code>,
+plus <code>pixel_values</code> uint8 for caption sources. Labels are <b>unshifted</b>; the
+objective does the next-token shift.</p>
+<p><b>State</b> is <code>micro_index</code>, the credit carried into the current step, each
+stream's three integers, the text of the mix script, and the batch shape. On load the shape
+must match (per-rank streams do not remap to a different dp size); a changed mix script
+prints a note and the new schedule applies from there.</p>
+
+<h3 id="data-threads">6.5 Threads or processes</h3>
+<p>Fetching, tokenizing and decoding run off the training thread: on
+<code>fetch_threads</code> (8) threads in the trainer's process, or in
+<code>data.workers</code> separate processes. The default, <code>workers: null</code>, picks 0
+for text and 8 for image sources. The reason is the GIL, and it has its own section:
+<a href="#gil">section 14</a>.</p>
+
+<h3 id="data-prefetch">6.6 <code>CUDAPrefetcher</code></h3>
+<div class="box bg"><b class="t">Background</b>
+<p><b>Pinned</b> (page-locked) host memory can be copied to the GPU asynchronously:
+<code>tensor.to(device, non_blocking=True)</code> returns at once and the copy proceeds on a
+CUDA stream. From ordinary pageable memory the same call blocks.</p></div>
+<p>The prefetcher always holds one batch the loop has not consumed. While batch N computes,
+batch N+1 is copied to the GPU on a <b>side CUDA stream</b>. <code>__next__</code> waits for
+that stream, hands the batch out, calls <code>record_stream</code> on each tensor (so the
+allocator does not reuse their memory while the compute stream still reads them), and starts
+the next copy. No Python thread is involved.</p>
+<p>Because the prefetcher is one batch ahead of training, a checkpoint saves the held batch
+(<code>prefetcher_dp{r}.pt</code>) and resume hands it back as <code>first_batch</code>. The
+resumed run then sees every batch exactly once.</p>
+
+<h3 id="data-shards">6.7 Token shards</h3>
+<p><code>python -m torchure.dataloader.tokenize_shards</code> turns a raw source into
+<code>index.json</code> plus <code>000000.bin …</code> (raw little-endian tokens, uint16 if the
+vocab fits, else uint32). It is optional: raw sources are tokenized during training. A shard
+copy is for data reused across many runs. The index records the tokenizer, and the loader
+refuses a source whose tokenizer differs from <code>data.tokenizer</code>. The index is
+written last, so a half-written source is unreadable.</p>
+
+<div class="box m"><b class="t">Measured (notes/DATA_LOADING.md, 4× H100 NVL box, 4 loader processes)</b>
+<table>
+  <tr><th>text, ClimbMix, micro 4 × 4096</th><th class="n">tok/s, all 4 ranks</th><th class="n">first batch</th></tr>
+  <tr><td>old: HF stream, 4 workers per rank</td><td class="n">1,620,507</td><td class="n">31.5 s</td></tr>
+  <tr><td>new: JSONL byte ranges, 8 threads per rank</td><td class="n">9,577,825</td><td class="n">6.4 s</td></tr>
+</table>
+<p>Training at that shape needs about 240k tok/s, so the loader has roughly 40× headroom.</p></div>
+
+<h2 id="models">7. Models</h2>
+<p class="files">torchure/models/{layers,builder,moe}.py, models/{qwen3,olmo3,kimi_k31,looped,vlm}/</p>
+
+<h3 id="models-contract">7.1 The contract</h3>
+<p>Models subclass <code>layers.LanguageModel</code> and are registered in
+<code>models/builder.py</code> (<code>qwen3_dense</code>, <code>olmo3</code>,
+<code>kimi_k31</code>, <code>looped_qwen3</code>, <code>qwen3_vl</code>). What the trainer, the
+parallelism engines and the objectives need:</p>
+<table>
+  <tr><th>member</th><th>who uses it</th></tr>
+  <tr><td><code>blocks</code> (<code>nn.ModuleList</code>)</td><td>FSDP units; the trainer compiles each one's <code>forward</code></td></tr>
+  <tr><td><code>norm</code></td><td>the final norm; compiled separately</td></tr>
+  <tr><td><code>lm_head</code> (<code>nn.Linear</code>)</td><td>the fused loss reads <code>lm_head.weight</code> directly</td></tr>
+  <tr><td><code>init_weights()</code></td><td>sets <em>all</em> state, buffers included, elementwise; works on meta-built or sharded models</td></tr>
+  <tr><td><code>tp_plan(tp_size, vocab_parallel)</code></td><td>which modules tensor parallel splits and how</td></tr>
+  <tr><td><code>ep_plan()</code></td><td>expert banks for expert parallel (empty for dense models)</td></tr>
+  <tr><td><code>balance_step(reduce)</code></td><td>MoE load balancing once per optimizer step (no-op for dense)</td></tr>
+  <tr><td><code>forward(ids, ..., return_final_hidden=True)</code></td><td>returns the final norm's output, skipping the head</td></tr>
+  <tr><td><code>activation_checkpointing</code>, <code>supports_doc_mask</code>, <code>doc_mask_eos</code>, <code>image_size</code>, <code>num_image_tokens</code></td><td>optional features, off by default</td></tr>
+</table>
+<p>A warning in <code>layers.py</code>: attribute names inside these modules are part of every
+model's <code>state_dict</code> keys, so renaming one breaks existing checkpoints.</p>
+
+<h3 id="models-layers">7.2 Shared layers</h3>
+<h4>RoPE</h4>
+<p><code>RotaryEmbedding</code> holds <code>inv_freq</code> as a non-persistent buffer that
+<code>init_buffers()</code> fills, so a meta-built model gets it from
+<code>init_weights</code>. <code>forward(position_ids, cacheable)</code> returns fp32
+<code>cos</code>, <code>sin</code> of shape <code>(B, 1, S, head_dim)</code>;
+<code>apply_rotary</code> casts them to the Q/K dtype. When positions are a plain
+<code>arange</code> (packed training, no mask), one row is cached per
+<code>(seq_len, device)</code>. A subclass overrides <code>frequencies()</code> for another
+schedule (OLMo's YaRN).</p>
+<div class="box m"><b class="t">Measured (notes/CHANGES.md, A40)</b>
+<p>The cos/sin cache is worth +0.26% (1.7 ms per step): real but negligible, kept for
+tidiness. A TODO in <code>qwen3.py</code> suggests removing it.</p></div>
+
+<h4><code>positions(ids, attention_mask)</code></h4>
+<p>With no mask: an <code>arange</code>, flagged cacheable. With a padding mask: only
+non-pad tokens are numbered (<code>cumsum − 1</code>), so left padding works with RoPE.</p>
+
+<h4>Document masking</h4>
+<p>Packed rows contain several documents. By default a token attends to everything before it
+in the row, including earlier, unrelated documents. With <code>"doc_mask": true</code>, each
+token attends only to earlier tokens of <em>its own</em> document, and positions restart at 0
+per document.</p>
+<pre><code>starts = ones_like(ids, bool);  starts[:, 1:] = ids[:, :-1] == eos_id   <span class="c"># a doc starts after each eos</span>
+doc = starts.cumsum(1)                                                  <span class="c"># doc id per token</span>
+position_ids = idx - where(starts, idx, 0).cummax(1).values             <span class="c"># distance from the doc's start</span>
+
+def mask_mod(b, h, q, kv):
+    keep = (doc[b, q] == doc[b, kv]) &amp; (q &gt;= kv)
+    return keep if window is None else keep &amp; (q - kv &lt; window)
+create_block_mask(mask_mod, B, None, S, S, device=..., _compile=True)</code></pre>
+<div class="box bg"><b class="t">Background: flex attention</b>
+<p><code>torch.nn.attention.flex_attention</code> takes a mask given as a <em>function</em> of
+(batch, head, query index, key index). <code>create_block_mask</code> evaluates it at block
+granularity to find which blocks of the score matrix are entirely masked, and the compiled
+kernel skips those blocks. So a mask that removes most of the matrix removes most of the
+work. Run eagerly, flex attention materializes the full score matrix, which is why the repo
+compiles it once at import: <code>_flex_attention = torch.compile(flex_attention, dynamic=False)</code>.</p></div>
+<p>The mask is built once per forward, outside the compiled blocks, and shared by every
+layer. <code>masked_attention</code> falls back, on CPU, to a dense mask through
+<code>scaled_dot_product_attention</code>, because the compiled flex backward fails there
+(a comment dates this to torch 2.10).</p>
+<div class="box m"><b class="t">Measured (notes/TORCHTITAN_COMPARE.md, 4× H100 NVL, 0.6B)</b>
+<p>ClimbMix, DDP micro 4: 238.6k tok/s causal → 264.8k with doc mask (+11%). FSDP micro 8 with
+bf16 reduce: 245.9k → 276.0k (+12%). Peak memory unchanged. This is less attention work, not
+a faster kernel, and it changes what the model learns: loss curves are not comparable with
+causal runs.</p></div>
+
+<h4>SwiGLU</h4>
+<p><code>down_proj(silu(gate_proj(x)) * up_proj(x))</code>, no biases.
+<code>swiglu_ffn_dim(d)</code> is <code>8d/3</code> rounded up to a multiple of 256 (2816 for
+d = 1024).</p>
+
+<h3 id="models-qwen">7.3 Qwen3</h3>
+<pre class="dia">
+ ids ─ token_emb ─ to_compute_dtype ─┬─▶ block × L ─▶ norm ─▶ (lm_head)      lm_head.weight IS token_emb.weight
+                                     │
+ block:   x = x + gqa(norm1(x), cos, sin, mask)        pre-norm
+          x = x + ffn(norm2(x))
+
+ gqa:     Q = q_norm(split_heads(q_proj(x)))           per-head RMSNorm on Q and K
+          K = k_norm(split_heads(k_proj(x)))
+          V =        split_heads(v_proj(x))
+          Q, K = rope(Q), rope(K)
+          o_proj(combine_heads(attention(Q, K, V)))
+</pre>
+<ul>
+  <li><b>Grouped-query attention:</b> 16 query heads share 8 key/value heads.
+      <code>q_proj</code> is 1024 → 2048, <code>k_proj</code> and <code>v_proj</code> 1024 →
+      1024. Head dim (128) is decoupled from <code>emb_dim / num_heads</code>.</li>
+  <li><b>Head counts are read off the tensor</b>, not <code>self.num_heads</code>
+      (<code>width // head_dim</code>): under tensor parallel each rank holds only a slice of
+      the heads, and this code keeps working unchanged.</li>
+  <li><b>Three attention paths</b>, chosen by the mask's type: a <code>BlockMask</code> →
+      flex attention; no mask → <code>scaled_dot_product_attention(is_causal=True, enable_gqa=True)</code>,
+      which lets PyTorch use its fused causal kernel; a padding mask → one explicit boolean
+      mask (<code>is_causal</code> cannot be combined with a mask).</li>
+  <li><b><code>causal=False</code></b> makes attention bidirectional, for the diffusion
+      objective.</li>
+  <li><b>Init:</b> normal(0, 0.02) for linears and embeddings, ones for norm gains, then
+      <code>o_proj</code> and <code>down_proj</code> (the projections that write into the
+      residual stream) are scaled by <code>1/sqrt(2 · depth)</code> so variance does not
+      compound with depth.</li>
+  <li><b><code>run_block</code></b> wraps a block in
+      <code>torch.utils.checkpoint.checkpoint(..., use_reentrant=False)</code> when
+      activation checkpointing is on and grad is enabled.</li>
+  <li><b><code>inputs_embeds</code></b> replaces the embedding lookup (the VLM splices image
+      features in); the ids still set positions.</li>
+</ul>
+<p><b><code>tp_plan</code>:</b> two regions per block. Attention: <code>q/k/v_proj</code> are
+column linears, <code>o_proj</code> the row linear. MLP: <code>gate/up_proj</code> column,
+<code>down_proj</code> row. Q/K/V split by whole heads, and a KV head must stay with the
+query heads that share it, so <code>tp</code> must divide <code>num_kv_heads</code>.
+<code>q_norm</code> / <code>k_norm</code> are "shared" (one weight, each rank sees only its
+heads); the block norms and final norm are "seq_local".</p>
+
+<h3 id="models-olmo">7.4 OLMo 3</h3>
+<p>Follows <code>allenai/olmo-3-7b</code>; defaults are the real 7B shape (32 layers, 32
+heads, width 4096, FFN 11,008, vocab 100,278). Differences from Qwen3:</p>
+<ul>
+  <li><b>Post-norm:</b> <code>x = x + norm(sublayer(x))</code>.</li>
+  <li><b>3:1 sliding-window : full attention</b>, repeating (window 4096). When the sequence
+      is no longer than the window, the sliding layers use the plain causal path.</li>
+  <li><b>YaRN RoPE</b> (base 500k, factor 8, 8192 → 65536), with an attention factor
+      multiplying cos and sin.</li>
+  <li><b>Untied head.</b></li>
+</ul>
+<p>Two deliberate deviations from the Hugging Face implementation, both documented in the
+file. QK-norm is per head (HF norms the flattened heads jointly); per-head is the only form
+that stays correct when heads are sharded over TP. And the sliding window is an explicit
+boolean mask over SDPA rather than a flash-attention window argument: same math, more memory
+at long sequence lengths. Under doc masking, one <code>BlockMask</code> is built per window
+size and each block picks its own.</p>
+
+<h3 id="models-kimi">7.5 Kimi K3.1 (scaled to about 4B)</h3>
+<p>A scaled-down reimplementation of a much larger architecture; the file's docstring lists
+what was kept. Defaults: 28 layers at width 2048, of which 21 use KDA and 7 use MLA (1-based
+layers 4, 8, …, 28); the first layer has a dense MLP, the other 27 a latent MoE with 56
+experts, top-4.</p>
+
+<h4>SiTU-GLU</h4>
+<div class="math">act(<i>g</i>, <i>u</i>) = [β₁ tanh(<i>g</i>/β₁) · σ(<i>g</i>)] · [β₂ tanh(<i>u</i>/β₂)], &emsp; β₁ = 4, β₂ = 25</div>
+<p>A gated linear unit with both branches smoothly bounded, so outputs are bounded by 100.</p>
+
+<h4>KDA: Kimi Delta Attention</h4>
+<p>Linear attention with a recurrent state instead of a softmax over the past. Each head
+keeps a <code>D × D</code> matrix <code>S</code>, an associative memory from keys to values,
+updated at every timestep by the <b>gated delta rule</b>:</p>
+<div class="math"><i>S</i> ← (I − β<sub>t</sub> <i>k</i><sub>t</sub><i>k</i><sub>t</sub><sup>T</sup>) diag(α<sub>t</sub>) <i>S</i> + β<sub>t</sub> <i>k</i><sub>t</sub><i>v</i><sub>t</sub><sup>T</sup>, &emsp; <i>o</i><sub>t</sub> = <i>S</i><sup>T</sup><i>q</i><sub>t</sub></div>
+<ol>
+  <li><b>Forget:</b> decay each key channel by α ∈ (0, 1).</li>
+  <li><b>Predict and correct:</b> <code>pred = Sᵀk</code> is what the memory returns for this
+      key now. Only the error is written: <code>u = β(v − pred)</code>.</li>
+  <li><b>Write, then read:</b> <code>S += k uᵀ</code>, <code>o = Sᵀq</code>. A token sees its
+      own write.</li>
+</ol>
+<p>Inputs: q, k, v come from a linear projection, a depthwise <em>causal</em> convolution
+(kernel 4) and, for q and k, SiLU then L2 normalization in fp32. The forget gate is
+<code>log α = −exp(A_log) · softplus(gate_proj(x) + dt_bias)</code>, clamped at −5; the write
+gate is <code>β = sigmoid(beta_proj(x))</code>, one per head. KDA uses no positional encoding
+(order comes from the recurrence and the convolutions) and cannot apply a padding mask.</p>
+<p><code>_kda_reference</code> is the rule one timestep at a time. It is the oracle the fast
+path is tested against. <b><code>_kda_scan</code></b> is what runs, and its trick is worth
+understanding:</p>
+<ul>
+  <li>Cut the sequence into chunks of <code>KDA_CHUNK = 64</code> steps. Inside a chunk, the
+      writes <code>U</code> depend on each other through earlier writes, which gives a
+      <b>unit lower-triangular linear system</b>
+      <code>(I + diag(β)A) U = diag(β)(V − (K ⊙ e^G) S₀)</code>, where
+      <code>A[t, i] = Σ_d k_t[d] e^{g_t[d] − g_i[d]} k_i[d]</code> and <code>g</code> is the
+      log decay accumulated from the chunk's start. It is solved with
+      <code>torch.linalg.solve_triangular</code>.</li>
+  <li>The right-hand side is linear in the incoming state <code>S₀</code>, so
+      <code>_kda_intra</code> solves once for the part without <code>S₀</code> and the part
+      multiplying it. Everything not involving the state is computed <b>for all chunks at
+      once</b>.</li>
+  <li>Only the state is carried sequentially: a Python loop of two small matmuls per chunk.
+      The outputs are then one batched matmul against every chunk's incoming state.</li>
+  <li><b>Overflow.</b> <code>e^{g_t − g_i}</code> cannot be factored as
+      <code>e^{g_t} · e^{−g_i}</code>: with the −5 floor, <code>g</code> can reach −320 over
+      64 steps and <code>e^{320}</code> overflows. Each chunk is split into sub-blocks of
+      <code>KDA_SUB = 16</code>. Across sub-blocks the decay factors through the later
+      sub-block's first step, with both exponents ≤ 0 (a plain matmul). Within a sub-block it
+      is formed pairwise on a 16 × 16 × D tensor.</li>
+</ul>
+<p><code>_kda_intra</code> is compiled on its own on GPU; <code>_kda_scan</code> around it is
+<code>@torch.compiler.disable</code>d. <code>checkpoint_kda</code> (opt-in, recorded as not
+yet measured) checkpoints only the scans rather than whole blocks.</p>
+<div class="box m"><b class="t">Measured (notes/KIMI_MOE_H100.md, H100)</b>
+<p>Scan alone, B=8, S=4096, H=16, D=128, forward + backward: per-chunk loop compiled 333 ms;
+parallel-over-chunks eager 213 ms; with <code>_kda_intra</code> compiled 128 ms. Full model,
+FSDP on 4 GPUs, micro 8: 13.3k → 19.3k tok/s. Before any of this the model ran at 4.6k tok/s
+and was launch-bound: 42k kernel launches per step, with the CPU busier than the GPU.</p></div>
+
+<h4>MLA: multi-head latent attention</h4>
+<p>Softmax attention with low-rank projections: <code>q_down → norm → q_up</code> and
+<code>kv_down → norm → kv_up</code>. Each head's Q/K has a part with no positional encoding
+(128 dims) and a RoPE part (64 dims); the RoPE key is one shared head, broadcast. A per-head
+sigmoid gate multiplies the output. An optional learned indexer (<code>dsa_topk</code>, off by
+default) restricts each query to its top-k keys.</p>
+
+<h4>Latent MoE</h4>
+<pre class="dia">
+ x ─ down_proj ─ latent_norm ─▶ z (N tokens, latent 1024)
+                                │
+        router: probs = sigmoid(router(z))
+        pick:   top-k of (probs + router_bias)          bias steers the choice only
+        mix:    weights = picked probs, renormalized    from the unbiased scores
+                                │
+        sort_by_expert ─▶ (token, expert) pairs grouped by expert + counts per expert
+        experts(z[token], counts)                       ONE grouped matmul per projection
+        × weights, index_add back onto the N tokens
+                                │
+ result = up_proj(out) + Σ shared_experts(x)            shared experts run on the hidden stream
+</pre>
+<p><code>models/moe.py</code> stores a layer's experts as a <b>bank</b>: three weights stacked
+on a leading expert dim, <code>(num_experts, out, in)</code>, rather than 56 separate modules.
+That buys three things: dispatch is one stable sort plus one grouped matmul per projection
+(<code>F.grouped_mm</code> on CUDA in bf16; a Python loop elsewhere); every backward gives the
+bank's parameters a gradient even when some expert got no tokens; and the expert dim is dim 0,
+which is the dim both FSDP and expert parallel shard.</p>
+<p><b>Load balancing has no auxiliary loss.</b> <code>router_bias</code> is a buffer, not a
+parameter. Once per optimizer step <code>balance_step</code> sums each expert's token count
+over all data ranks (so every rank applies the same update) and moves the bias by
+<code>router_bias_rate · sign(mean_load − load)</code>: up for under-used experts, down for
+over-used ones. Loads are counted only when grad is enabled, which excludes eval and the
+no-grad first pass of a checkpointed block.</p>
+<div class="box m"><b class="t">Measured (notes/KIMI_MOE_H100.md)</b>
+<p>Routers collapse in the first ~30 steps at lr 3e-4 with a 3-step warm-up: hundreds of dead
+experts. A 30-step warm-up prevents the collapse; raising the rate from 1e-3 to 1e-2 evens
+the load (worst-layer max load about 10× → 2.5× uniform). The Kimi config now uses
+<code>warmup_ratio 0.3</code> and <code>router_bias_rate 0.01</code>.</p></div>
+
+<h4>Block attention residuals</h4>
+<p>Instead of one running residual sum, sublayer outputs accumulate into a per-group
+"partial" (groups of <code>attn_res_block_size = 6</code> layers). Before each sublayer, its
+input is a <b>softmax mix over depth</b> of the embedding, the completed group sums and the
+current partial, weighted by a learned per-sublayer query against the RMS-normed sources.
+Queries start at zero, so the mix starts uniform.</p>
+<p><b>Parallelism for Kimi:</b> <code>tp_plan</code> is vocab-only (neither the KDA scan, MLA's
+bottleneck nor expert dispatch fits the column/row region shape), so scaling is FSDP over
+<code>blocks</code> plus expert parallel. The config turns block compile off and activation
+checkpointing on; without checkpointing even micro batch 4 ran out of memory in the notes'
+sweep.</p>
+
+<h3 id="models-exp">7.6 Experimental: looped, VLM, masked diffusion</h3>
+<h4>Looped transformer (<code>models/looped/looped.py</code>)</h4>
+<p><code>tokens → prelude → [core] × num_loops → coda → head</code>. The core is <b>one module
+in <code>blocks</code></b>, so FSDP gathers its weights once and keeps them for every
+iteration, and compile traces the unrolled loop as one graph. It is reachable only through
+<code>blocks[core_index]</code>: a second attribute would put every core weight in the
+<code>state_dict</code> twice. Activation checkpointing is applied per block application
+inside the core. The init scale uses the unrolled depth.</p>
+
+<h4>Qwen3 + SigLIP VLM (<code>models/vlm/</code>)</h4>
+<p>LLaVA-style: a SigLIP vision tower (module names match Hugging Face's, so pretrained
+weights would be a key rename), a two-layer MLP projector with optional pixel shuffle
+(fold each r × r patch neighbourhood into one token), and <code>masked_scatter</code> of the
+image features into the <code>&lt;|image_pad|&gt;</code> placeholder positions. The tower and
+projector sit in FSDP's root unit and are not compiled. Tensor parallel is not supported
+(<code>tp_plan</code> raises): TP's embedding hooks shard the sequence before the image
+features land.</p>
+
+<h4>Masked diffusion (<code>objectives/masked_diffusion.py</code>)</h4>
+<p>MDLM / LLaDA. Each sequence draws a noise level <code>t ~ U(eps, 1)</code>; each token is
+replaced by <code>[MASK]</code> with probability <code>t</code>; the model, with
+<code>causal: false</code>, predicts the original at every masked position. The loss is
+<code>Σ over masked (1/t) · nll / num_tokens</code>, an upper bound on the sequence NLL, with
+no next-token shift. It reuses the fused loss through per-token <code>weights</code>. The
+trainer rejects <code>doc_mask</code> with <code>causal: false</code>: the doc mask is causal
+and finds documents by EOS in ids the objective may have masked.
+<code>inference/diffusion_generate.py</code> samples with low-confidence remasking.</p>
+<div class="box m"><b class="t">Measured (notes/EXPERIMENTAL_ARCHS.md, 4× H100 NVL, DDP)</b>
+<p>AR baseline 238k tok/s; diffusion 199k (−16%: bidirectional attention cannot skip the
+upper triangle); looped at the same depth 249k (+4.5%: it all-reduces 48% of the gradients);
+VLM 216k at micro 128. The notes are explicit that falling loss in these runs is a wiring
+check, not a quality claim.</p></div>
+
+<h2 id="loss">8. Objectives and the fused loss</h2>
+<p class="files">torchure/objectives/, torchure/loss/</p>
+
+<p>An <b>objective</b> owns the loss, so models stay decoupled from loss functions. The trainer
+calls <code>objective.compute_loss(model, batch)</code> and nothing else. Two are registered:
+<code>AR</code> (next-token) and <code>masked_diffusion</code>. Extra batch keys
+(<code>pixel_values</code>) are forwarded to the model.</p>
+
+<h3 id="loss-why">8.1 Why the head and the loss are fused</h3>
+<p>With a 151,936-token vocabulary, <code>logits = lm_head(hidden)</code> is the largest
+activation in the step. At 8192 rows it is 2.3 GiB in bf16, 4.6 GiB once
+<code>F.cross_entropy</code> upcasts it to fp32, plus logits-sized state kept for backward.
+All of that exists to produce one scalar and two gradients that are far smaller.</p>
+<p>Cross-entropy's gradient with respect to the logits has a closed form, so it does not need
+autograd:</p>
+<div class="math">loss = logsumexp(<i>z</i>) − <i>z</i><sub>y</sub> &emsp;⇒&emsp; ∂loss/∂<i>z</i> = softmax(<i>z</i>) − onehot(<i>y</i>)</div>
+<p>and through the linear layer, with <i>G</i> the stacked logit gradients:
+<code>∂/∂H = G W</code> and <code>∂/∂W = Gᵀ H</code>. Both are sums over rows, so rows can be
+processed in <b>chunks</b>: compute a chunk's logits, take its loss and its contribution to
+both gradients, discard the logits. Nothing logits-sized outlives a chunk.</p>
+
+<h3 id="loss-how">8.2 <code>_FusedLinearCE</code></h3>
+<pre><code><span class="c"># forward, per chunk of ce_chunk_size rows (the compiled kernel _chunk_fwd):</span>
+logits = (hidden @ weight.t()).float()                     <span class="c"># bf16 GEMM, fp32 result</span>
+lse    = torch.logsumexp(logits, dim=-1)
+target = logits.gather(1, safe).squeeze(1)
+loss_sum = ((lse - target) * row_weight).sum()
+grad_logits = (exp(logits - lse[:, None]) * row_weight[:, None]).to(hidden.dtype)   <span class="c"># softmax, written in bf16</span>
+grad_logits.scatter_(1, safe, ((exp(target - lse) - 1) * row_weight).to(hidden.dtype)[:, None])
+grad_hidden = grad_logits @ weight
+<span class="c"># caller:</span>
+torch.addmm(grad_weight, grad_logits.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
+
+<span class="c"># backward: nothing left to compute</span>
+grad_hidden.mul_(grad_out / n_valid);  grad_weight.mul_(grad_out / n_valid)</code></pre>
+<ul>
+  <li><b><code>row_weight</code></b> is 1 for a scored token (or the caller's per-token
+      weight) and 0 where the label is <code>ignore_index</code>, so ignored rows need no
+      branch.</li>
+  <li><b>The target column</b> is where the one-hot's −1 lands. For a confident prediction
+      <code>p ≈ 1</code>, and <code>p − 1</code> in bf16 rounds to zero, so that one entry per
+      row is computed in fp32 and scattered over the bf16 value.</li>
+  <li><b>The <code>addmm</code></b> is a bf16 GEMM accumulating straight into an fp32
+      <code>(V, D)</code> buffer: no per-chunk temporary. This overload has only a CUDA
+      kernel, which is why <code>tests/fused_linear_ce.py</code> needs a GPU.</li>
+  <li><b>Backward scales in place</b> and drops its references. The gradients are plain
+      <code>ctx</code> attributes, not <code>save_for_backward</code>, which is what makes the
+      in-place multiply legal. Consequence: backward runs once; a second call raises a clear
+      error.</li>
+  <li>Three GEMMs, the same as the unfused path. The work moves into the forward; it is not
+      reduced.</li>
+</ul>
+<p>The wrapper also casts <code>hidden</code> to the autocast dtype, because autocast does not
+reach inside a custom <code>autograd.Function</code>.</p>
+
+<h3 id="loss-vp">8.3 The vocab-parallel variant</h3>
+<p>Under tensor parallel with a sharded vocabulary, each rank holds a slice of the head's
+rows, so it can compute only a slice of each row's logits, yet the softmax needs all of them.
+Per chunk: local logits and row max → <code>all_reduce(max)</code> → local
+<code>Σ exp(z − max)</code> and the target logit where this rank owns the label →
+<code>all_reduce(sum)</code> → <code>lse = max + log Σ</code>. Two collectives of a few floats
+per row. The gradient of the local logits is then local; <code>grad_hidden</code> is a partial
+sum, all-reduced once after the loop.</p>
+
+<h3 id="loss-interplay">8.4 How it touches everything else</h3>
+<ul>
+  <li><b>It bypasses the <code>lm_head</code> module</b>, so hooks on that module do not run.
+      The trainer therefore sets <code>objective.tp</code>, and the objective calls
+      <code>tp.head_input(hidden)</code> itself (the sequence-parallel gather the head's hook
+      would have done) and passes <code>tp.vocab_axis</code>.</li>
+  <li><b>FSDP keeps the root unit gathered</b> from forward until its backward, because this
+      code, outside <code>model.forward</code>, is still reading the head weight.</li>
+  <li><code>grad_weight</code> reaches <code>lm_head.weight</code> as an ordinary autograd
+      gradient, so the tied embedding and the DDP / FSDP grad hooks behave as usual.</li>
+</ul>
+<div class="box m"><b class="t">Measured (notes/CHANGES.md round 2, A40, 0.6B, batch 2)</b>
+<p>Unfused: ~12,730 tok/s, 29.7 GiB peak. Fused at chunk 4096 (adopted): ~13,180 tok/s
+(+3.5%), 23.7 GiB (−20%). Chunk 1024: 20.2 GiB but −2.1% throughput. The later change that
+writes the softmax directly in bf16 is recorded as expected to save about 2.3 GiB more, not
+yet measured.</p></div>
+
+<h2 id="par">9. Parallelism</h2>
+<p class="files">torchure/parallelism/{data_parallel,fsdp2,tensor_parallel,tp_overlap,expert_parallel}.py</p>
+
+<p>Four engines. The first two decide how the <b>data-parallel</b> axes hold the model, and
+exactly one of them is always attached as <code>trainer.parallel</code>. They expose the same
+surface (<code>requires_sync</code>, <code>sync()</code>, <code>shard_dims</code>,
+<code>shard_dim_of</code>, <code>full_shape_of</code>) so <code>train_step</code> and the
+checkpointer never branch on which one is in use.</p>
+<table>
+  <tr><th>engine</th><th>what is split</th><th>forward comm</th><th>backward comm</th><th>buys</th></tr>
+  <tr><td>DDP</td><td>nothing; every rank holds a replica</td><td>none</td><td>all-reduce of every gradient</td><td>throughput (more data per step)</td></tr>
+  <tr><td>FSDP</td><td>every parameter, along dim 0</td><td>all-gather each unit's weights</td><td>all-gather again, reduce-scatter gradients</td><td>memory: weights, grads and optimizer state ÷ N</td></tr>
+  <tr><td>TP (+SP)</td><td>linears, by output or input features</td><td>one collective per region</td><td>one per region</td><td>splits one sequence's activations and compute</td></tr>
+  <tr><td>EP</td><td>MoE experts</td><td>two all-to-alls per MoE layer</td><td>two per MoE layer</td><td>expert memory; tokens travel instead of weights</td></tr>
+</table>
+
+<h3 id="par-ddp">9.1 DDP</h3>
+<p>Every rank along <code>dp</code> holds a full replica and gets different data. After
+backward, gradients are averaged across ranks, which keeps the replicas in lockstep. The
+whole design problem is <em>when</em> to communicate.</p>
+<p><b>Buckets.</b> Parameters are grouped, in <em>reverse</em>
+<code>model.parameters()</code> order (roughly the order backward produces gradients), into
+buckets of up to <code>bucket_mb</code> (25 MB). A new bucket also starts where the dtype or
+the reduce axis changes.</p>
+<ul>
+  <li>A multi-parameter bucket owns one preallocated flat buffer. When it launches, gradients
+      are copied in with one <code>torch._foreach_copy_</code>, each <code>param.grad</code>
+      is <b>repointed at a view of the buffer</b>, and the buffer is all-reduced in place. The
+      averaged values are then already what the optimizer reads: no copy back.</li>
+  <li>A parameter at or over the cap is its own bucket and is reduced in place through its
+      <code>.grad</code>, with no staging copy. This exists for the tied embedding gradient
+      (151,936 × 1024 fp32, about 0.58 GiB, a quarter of the payload at 0.6B).</li>
+</ul>
+<p><b>Launching from inside backward.</b> Every parameter has a post-accumulate grad hook that
+decrements its bucket's <code>pending</code> count. <code>_launch_ready</code> then launches
+buckets <b>strictly in bucket order</b>, stopping at the first one still owed a gradient. Each
+launch is <code>all_reduce(..., "avg", async_op=True)</code>; the work handle is kept. Early
+buckets are on the wire while backward is still computing later layers.</p>
+<pre class="dia">
+ backward:   [ head ][ block 27 ][ block 26 ] ...            [ block 0 ][ embedding ]
+ comm:              [ bucket 0 ][ bucket 1 ][ bucket 2 ] ...            [ embedding grad ]
+                     ▲ launched by grad hooks as each bucket fills       ▲ nothing left to hide behind
+ sync():                                                                  wait for all handles
+</pre>
+<p><b>Why strict order?</b> A parameter can end a backward with no gradient (an MoE expert no
+token picked). Ranks see different data, so they can disagree on <em>which</em> parameters
+those are. If each rank launched whatever was ready, their collectives would pair up wrongly:
+a hang or a shape error. With a fixed order, a bucket missing a gradient simply stays
+unready; <code>sync()</code> then force-launches the rest, contributing zeros for the missing
+gradients. <code>tests/missing_grads.py</code> covers this for DDP and FSDP.</p>
+<p><b><code>requires_sync</code></b> is the gradient-accumulation switch: while False the hook
+returns immediately and gradients just accumulate locally. <b><code>reduce_dtype</code></b>
+(e.g. bf16) all-reduces a cast copy and copies the average back at <code>sync()</code>.
+<b><code>dim_of(param)</code></b> overrides the axis per parameter (expert weights have fewer
+replicas). At init, <code>_replicate</code> broadcasts every parameter and buffer from
+coordinate 0. With <code>dp = 1</code> no hooks are registered at all.</p>
+<div class="box m"><b class="t">Measured (notes/DDP.md, profiler trace, RTX A6000, 0.6B)</b>
+<table>
+  <tr><th class="n">dp</th><th class="n">compute</th><th class="n">comm</th><th class="n">hidden behind compute</th><th class="n">exposed</th><th class="n">exposed / step</th></tr>
+  <tr><td class="n">2</td><td class="n">623 ms</td><td class="n">192 ms</td><td class="n">79.2%</td><td class="n">40 ms</td><td class="n">6.0%</td></tr>
+  <tr><td class="n">4</td><td class="n">642 ms</td><td class="n">379 ms</td><td class="n">82.5%</td><td class="n">66 ms</td><td class="n">9.3%</td></tr>
+  <tr><td class="n">8</td><td class="n">614 ms</td><td class="n">442 ms</td><td class="n">64.7%</td><td class="n">156 ms</td><td class="n">20.2%</td></tr>
+</table>
+<p>At dp 2, 80% of the exposed time is one kernel: the tied-embedding gradient, which is ready
+last. At dp 8 the total communication (442 ms) no longer fits inside the backward window at
+all, so no bucketing can hide it; only moving fewer bytes helps. That observation is the
+notes' argument for FSDP's reduce-scatter and for bf16 reduction.</p></div>
+
+<h3 id="par-fsdp">9.2 FSDP2</h3>
+<p>Every trainable parameter is sharded along dim 0 over <code>dp_shard</code>. Each rank
+stores 1/N of every weight, 1/N of every gradient and 1/N of the optimizer state. A weight is
+whole only while its <b>unit</b> is computing.</p>
+
+<h4>One Parameter, two storages</h4>
+<p>The central trick: a parameter stays <b>one <code>nn.Parameter</code> object</b> for its
+whole life. FSDP swaps what <code>param.data</code> points at:</p>
+<table>
+  <tr><th><code>_ParamState</code> field</th><th>what</th><th>when it is <code>param.data</code></th></tr>
+  <tr><td><code>sharded</code></td><td>the fp32 master shard, zero-padded to <code>ceil(rows / N)</code> rows</td><td>unit is free: optimizer step, checkpoint</td></tr>
+  <tr><td><code>unsharded</code></td><td>the gather buffer in <code>param_dtype</code> (bf16), <code>length × N</code> rows</td><td>never directly</td></tr>
+  <tr><td><code>full</code></td><td>a view of <code>unsharded</code> without the padding rows</td><td>unit is gathered: forward and backward</td></tr>
+</table>
+<p>Because the object never changes, a tied weight stays tied, grad hooks are registered
+once, the optimizer holds an ordinary tensor, and <code>torch.compile</code>'s guards keep
+seeing the same thing.</p>
+<p><b>Freeing by resizing storage.</b> Dropping the Python reference to a gathered buffer
+would not free it: activations saved for backward keep the weight tensor alive.
+<code>_free_storage</code> calls <code>t.untyped_storage().resize_(0)</code>, which releases
+the memory while keeping the tensor object and its shape; <code>_alloc_storage</code> resizes
+it back before the next gather.</p>
+
+<h4>Units and their lifecycle</h4>
+<p>The caller passes the submodules to gather and free together; the trainer passes
+<code>model.blocks</code>. Everything <em>not</em> inside a passed unit (embedding, final norm,
+head, a VLM's vision tower) forms <b>unit 0, the root</b>.</p>
+<pre class="dia">
+ state:   FREE ──start_gather──▶ GATHERING ──wait──▶ UNSHARDED ──reshard──▶ FREE
+
+ forward-pre hook      wait for this unit's gather; START the next `prefetch` units' gathers
+ forward-post hook     reshard (blocks only; skipped when reshard_after_forward is false)
+ backward-pre hook     re-gather; start the PREVIOUS units' gathers
+ grad hook (per param) pending -= 1; at 0 → _post_backward:
+                           cast grads to reduce_dtype, pad, reduce_scatter("avg", async)
+                           reshard
+</pre>
+<ul>
+  <li><b>Prefetch.</b> While block k computes, block k+1's all-gather is already running
+      (and block k−1's in backward). The forward order of units is recorded during the first
+      step and then pinned; an assertion checks each unit appeared exactly once.</li>
+  <li><b>The root stays gathered</b> from forward to its backward (the fused loss reads the
+      head weight after <code>model.forward</code> returns), and its backward completes last,
+      when the embedding's gradient lands.</li>
+  <li><b>Draining.</b> Before launching a unit's reduce-scatters,
+      <code>_post_backward</code> waits for the <em>previous</em> unit's. They had this unit's
+      whole backward to finish, so the wait is usually free, and it bounds in-flight
+      full-size gradients to one unit's worth.</li>
+  <li><b>Accumulation.</b> Each finished reduce-scatter result is added into
+      <code>sharded_grad</code>. <code>sync()</code> waits for everything and publishes
+      <code>param.grad = sharded_grad</code>: an fp32 shard shaped like
+      <code>param.data</code>. Gradients are reduce-scattered every microbatch, so
+      <code>requires_sync</code> is ignored.</li>
+  <li><b>HSDP</b> (<code>dp_replicate &gt; 1</code>): after each reduce-scatter over
+      <code>dp_shard</code>, an async <code>all_reduce("avg")</code> over the replicate axis
+      averages the shard across replicas.</li>
+  <li><b>Uneven shards.</b> A dim 0 that does not divide by N is zero-padded. Padding rows get
+      zero gradients, so they stay zero.</li>
+  <li><b>Activation checkpointing</b> re-runs a unit's forward <em>inside</em> its backward.
+      The forward hooks check <code>unit.in_backward</code> and do nothing in that case;
+      resharding there would free weights the backward is about to read.</li>
+  <li><b>Missing gradients.</b> A unit that ends its backward short of gradients is closed by
+      the next unit's backward-pre hook (backward visits one unit at a time), contributing
+      zeros, so every rank still issues the same collectives in the same order.</li>
+  <li><b>Hooks are <code>@torch.compiler.disable</code>d.</b> They resize storages, which the
+      compiler cannot trace. The graph break lands on a unit boundary, where there is one
+      anyway.</li>
+</ul>
+<p><code>reshard_after_forward: false</code> (opt-in, recorded as not yet measured) keeps
+every unit gathered from forward to backward: one all-gather per parameter per microbatch
+instead of two, for one gathered bf16 copy of the model in memory.</p>
+
+<div class="box m"><b class="t">Measured (notes/FSDP2_H100.md, 4× H100 NVL, older cu128 build)</b>
+<table>
+  <tr><th>params</th><th class="n">micro</th><th></th><th class="n">tok/s</th><th class="n">peak GiB</th></tr>
+  <tr><td>0.57B</td><td class="n">4</td><td>ddp</td><td class="n">194,028</td><td class="n">38.48</td></tr>
+  <tr><td>0.57B</td><td class="n">4</td><td>fsdp</td><td class="n">186,622</td><td class="n">28.75</td></tr>
+  <tr><td>4.02B</td><td class="n">1</td><td>ddp</td><td class="n">34,692</td><td class="n">91.41</td></tr>
+  <tr><td>4.02B</td><td class="n">1</td><td>fsdp</td><td class="n">30,161</td><td class="n">39.94</td></tr>
+  <tr><td>4.02B</td><td class="n">4</td><td>fsdp</td><td class="n">44,465</td><td class="n">83.08</td></tr>
+</table>
+<p>At a fixed batch shape FSDP is a few percent slower. But DDP at 4B has no memory left for a
+bigger microbatch (micro 2 ran out), while FSDP can spend what it freed: 44.5k vs DDP's best
+34.7k. The note's corollary: under FSDP prefer a larger micro batch over accumulation steps,
+because each microbatch pays a full model gather. Prefetch is worth about 14% (7.57B: 20,191
+tok/s at prefetch 0, 23,032 at 1). <code>reduce_dtype: bfloat16</code> was 12% faster and 5
+GiB smaller at 11.8B.</p></div>
+
+<h3 id="par-tp">9.3 Tensor parallel</h3>
+<p>Split a layer's weights across the <code>tp</code> axis so each rank computes a slice of
+the layer's <em>features</em>. A linear <code>weight[out, in]</code> splits one of two ways:</p>
+<div class="cols">
+<div class="card"><h4>Column: split the outputs</h4>
+<p>Weight is <code>Shard(0)</code>. Takes a replicated input; each rank computes its slice of
+the output. No forward communication. The gradient of the input is a partial sum.</p></div>
+<div class="card"><h4>Row: split the inputs</h4>
+<p>Weight is <code>Shard(1)</code>. Takes an input already sharded on the feature dim; each
+rank computes a partial sum of the full output. No bias allowed (every rank would add
+it).</p></div>
+</div>
+<p>They come in pairs, as a <b>region</b>: a module whose input and output are replicated and
+whose insides are sharded. Column linears first, then operations that never mix features
+across the split (elementwise, per-head attention), then one row linear. A region costs one
+collective in forward (its output) and one in backward (the gradient of its input). For
+Qwen3 the regions are the attention module and the MLP.</p>
+<p>The collectives are small <code>autograd.Function</code>s
+(<code>_ReduceGrad</code>, <code>_ReduceOutput</code>, <code>_Gather</code>,
+<code>_Scatter</code>, <code>_Slice</code>) installed by forward hooks on the region:</p>
+<table>
+  <tr><th>where</th><th>forward</th><th>backward</th></tr>
+  <tr><td>region entry</td><td>identity</td><td><code>all_reduce</code></td></tr>
+  <tr><td>region entry, under SP</td><td><code>all_gather(seq)</code></td><td><code>reduce_scatter(seq)</code></td></tr>
+  <tr><td>region exit</td><td><code>all_reduce</code></td><td>identity</td></tr>
+  <tr><td>region exit, under SP</td><td><code>reduce_scatter(seq)</code></td><td><code>all_gather(seq)</code></td></tr>
+  <tr><td>head input, under SP</td><td><code>all_gather(seq)</code></td><td>local slice</td></tr>
+  <tr><td>head input, vocab-sharded</td><td>identity</td><td><code>all_reduce</code></td></tr>
+  <tr><td>head output, vocab-sharded</td><td><code>all_gather(vocab)</code></td><td>local slice</td></tr>
+</table>
+<p><b>Sequence parallel (SP).</b> Between regions, activations are replicated, so under plain
+TP every rank holds all of them. SP shards them along the sequence instead: a region gathers
+on entry and reduce-scatters on exit, the same bytes on the wire as the two all-reduces it
+replaces, and the norms and residual adds between regions run on 1/tp of the tokens.
+<code>tp.sp_dim: "batch"</code> shards dim 0 instead of the sequence dim: chunks are then
+contiguous, so the collectives need no layout copies (requires
+<code>micro_batch_size % tp == 0</code>).</p>
+<p><b>Vocab parallel.</b> The embedding / head weight is sharded by vocabulary rows. The
+embedding's pre-hook rewrites ids to local row indices and remembers which ids fall outside
+this rank's rows; the post-hook zeroes those outputs. Summed over ranks, the outputs are the
+full lookup. A tied weight is sharded once and stays tied.</p>
+<p><b>Replicated parameters that see partial data.</b> <code>q_norm</code> / <code>k_norm</code>
+are one weight shared by all heads, but each rank only sees its own heads ("shared"). Under
+SP the block norms see 1/tp of the tokens ("seq_local"). Each rank's gradient for these is a
+partial sum, so <code>tp.sync()</code> concatenates them and does one
+<code>all_reduce(sum)</code>. Everything else replicated needs no communication: TP peers get
+the same batch, so they compute the same gradients. Nothing re-syncs those replicas, which
+relies on kernels being deterministic across peers (the docstring notes Megatron makes the
+same assumption).</p>
+<p><b>Building.</b> <code>TP._shard</code> either slices real weights or, for a meta model,
+just creates a meta parameter of the local shape. Entries are kept by
+<code>(module, attribute)</code> rather than by parameter id, because materializing from meta
+replaces the Parameter objects.</p>
+
+<h4>Overlap modes (<code>tp_overlap.py</code>)</h4>
+<p>With <code>tp.overlap</code> set, a region's entry gather plus all its column linears
+become one autograd op (<code>_Column</code>), and its row linear plus exit scatter another
+(<code>_Row</code>). The region's pre-hook runs every column linear at once and parks the
+outputs; each column linear's replaced <code>forward</code> just returns its parked output.</p>
+<ul>
+  <li><code>"backward"</code>: launch the reduce-scatter of <code>dX</code> asynchronously and
+      compute the weight gradients <code>dW = dYᵀ X</code> (which do not need
+      <code>dX</code>) while it is in flight.</li>
+  <li><code>"collective_matmul"</code>: additionally split every collective into
+      <code>tp</code> ring steps over token chunks, interleaved with the matmuls: compute on
+      the chunk you hold while the next one arrives.</li>
+</ul>
+<div class="box m"><b class="t">Measured (notes/TP_H100.md, 4× H100 NVL, older build)</b>
+<ul>
+  <li>On one node at ≤ 4B, FSDP over all four GPUs beats every TP layout (0.6B: fsdp4 198k
+      tok/s vs the best fsdp 2 × tp 2 at 174k; 4B: 44.4k vs 41.5k). TP does not buy capacity
+      there either: FSDP already shards model state over the same four GPUs.</li>
+  <li><code>sp_dim: "batch"</code> is a free +6 to 7% over <code>"seq"</code>.</li>
+  <li>The overlap modes <em>lose</em> 1 to 5% and cost about 5 GiB on NVLink: there is little
+      communication to hide, and the fused ops break the compiled graph. The note expects them
+      to help on slower links.</li>
+  <li>Open problem recorded there: <code>collective_matmul</code> hung twice at 4B under
+      fsdp 2 × tp 2 with <code>sp_dim seq</code>; not debugged.</li>
+</ul></div>
+
+<h3 id="par-ep">9.4 Expert parallel</h3>
+<p>Split an MoE layer's experts across the <code>ep</code> axis and move the <b>tokens to the
+experts</b> instead of the expert weights to the tokens. Each EP rank holds
+<code>num_experts / ep</code> experts of every bank, and its <em>own</em> batch: EP ranks are
+data-parallel for everything that is not an expert.</p>
+<p><code>EP.__init__</code> shards each bank's three grouped linears on the expert dim and
+sets <code>bank.remote = self._remote</code>; <code>ExpertBank.forward</code> calls it instead
+of <code>local</code>:</p>
+<pre class="dia">
+ counts per expert        ──all_gather──▶  table[sender, expert]: who sends how many to whom
+ send = rows per destination rank           (.tolist(): the one host sync per MoE layer)
+ rows, sorted by expert   ──all_to_all──▶  to the rank holding the expert
+ reorder arrivals (sender, expert) → by expert;  bank.local(...)   one grouped matmul over everyone's rows
+ undo the reorder         ──all_to_all──▶  back to the sender, in the order they left
+</pre>
+<p>Experts are assigned to ranks in contiguous blocks, so rows already sorted by expert are
+already grouped by destination rank. <code>_Exchange</code> is an
+<code>autograd.Function</code> whose backward is the same all-to-all with the split sizes
+swapped, so gradients retrace the route.</p>
+<p><b>Gradient scaling.</b> The loss is the mean over all data ranks, EP ranks included.</p>
+<ul>
+  <li><b>Dense parameters:</b> every rank has a copy and a gradient from its own batch, so
+      DDP / FSDP average over <code>dp</code>, which includes <code>ep</code>.</li>
+  <li><b>Expert parameters:</b> an expert lives on one EP rank, and the dispatch's return trip
+      already delivered the gradients from every EP peer's tokens there, as a <em>sum</em>.
+      <code>ep.sync()</code> multiplies by <code>1/ep</code> to make it a mean. DDP / FSDP then
+      average only over the other copies of that expert (<code>dp_expert</code>). The
+      trainer's <code>_expert_axis</code> gives the data-parallel engine a per-parameter axis
+      function for exactly this.</li>
+</ul>
+<div class="box m"><b class="t">Measured (notes/KIMI_MOE_H100.md, 4× H100)</b>
+<p>EP does not pay at this size: fsdp <code>dp_shard 4</code> 13,320 tok/s at 31.2 GiB vs
+<code>dp_shard 2 × ep 2</code> 13,016 at 36.9 GiB. The experts are small (56 of them, hidden
+512), and dense parameters are sharded only two ways under EP.</p></div>
+
+<h3 id="par-compose">9.5 How the axes compose</h3>
+<p>The order of operations in <code>_build_model</code> is the composition rule: <b>TP and EP
+cut first</b> (on the meta model, rewriting shapes), <b>then FSDP shards whatever is left on
+the rank</b> along dim 0, or DDP replicates it.</p>
+<table>
+  <tr><th>mesh</th><th>a block's <code>q_proj</code> weight</th><th>gradient averaged over</th></tr>
+  <tr><td><code>{dp: 8}</code>, ddp</td><td>whole on every rank</td><td><code>dp</code> (all-reduce)</td></tr>
+  <tr><td><code>{dp_shard: 8}</code>, fsdp</td><td>1/8 of the rows</td><td><code>dp_shard</code> (reduce-scatter)</td></tr>
+  <tr><td><code>{dp_replicate: 2, dp_shard: 4}</code>, fsdp</td><td>1/4 of the rows; two ranks hold each quarter</td><td>reduce-scatter over <code>dp_shard</code>, then all-reduce over <code>dp_replicate</code></td></tr>
+  <tr><td><code>{dp_shard: 2, tp: 2}</code>, fsdp</td><td>TP keeps half the output rows; FSDP keeps half of those</td><td><code>dp_shard</code>; TP peers compute matching gradients for their own slices</td></tr>
+  <tr><td><code>{dp_shard: 2, ep: 2}</code>, fsdp</td><td>dense: 1/2 of the rows (expert weight: 1/2 of the experts, then 1/2 of those)</td><td>dense: <code>dp_shard</code> then <code>dp_replicate_ep</code>. expert: <code>dp_shard</code> only, then the <code>1/ep</code> scale in <code>ep.sync()</code></td></tr>
+</table>
+<p>TP together with EP is rejected by <code>validate</code>. Pipeline and context parallel
+(<code>pp</code>, <code>cp</code>) are named in <code>AXIS_ORDER</code> but not implemented.</p>
+
+<h2 id="optim">10. Optimizer and schedule</h2>
+<p class="files">torchure/optimizer/{builder,scheduler}.py</p>
+<p><b>Weight decay groups</b> are chosen by <em>module type</em>, not by tensor rank: the
+<code>weight</code> of <code>nn.Linear</code>, <code>nn.Embedding</code>, convolutions and
+<code>GroupedLinear</code> is decayed. Biases, norm gains and bare <code>nn.Parameter</code>s
+(gates, learned queries, log-rates) are exempt whatever their shape. The usual
+<code>p.dim() &gt;= 2</code> rule would decay a 2-D gate parameter such as KDA's
+<code>A_log</code>.</p>
+<p>Optimizers: <code>adamw</code> and <code>sgd</code> from <code>torch.optim</code>; configs
+use <code>"fused": true</code>.</p>
+<div class="box"><b class="t">Why the optimizer needs no changes under sharding</b>
+<p>AdamW (including decoupled weight decay) is <b>elementwise</b>: each element's update
+depends only on that element's weight, gradient and moments. Applying it to a shard gives
+exactly that shard of the full update. So under FSDP, TP and EP each rank runs a stock
+optimizer on its local pieces. The one step that needs a global quantity, the gradient norm,
+is handled by <code>clip_grad_norm</code> before the optimizer runs.</p></div>
+<p><b>Schedulers</b> (both subclass <code>LRScheduler</code>; ratios are fractions of
+<code>total_steps</code>):</p>
+<ul>
+  <li><code>wsd</code>: linear warm-up over <code>max(1, round(total × warmup_ratio))</code>
+      steps with scale <code>(step + 1) / warmup</code>, hold at 1, then linear decay to 0
+      over the last <code>decay_ratio</code>.</li>
+  <li><code>cosine</code>: the same warm-up, then cosine decay to
+      <code>min_lr_ratio × base</code>.</li>
+</ul>
+
+<h2 id="ckpt">11. Checkpointing and resume</h2>
+<p class="files">torchure/checkpoint/checkpointer.py, Trainer.checkpoint / _resume</p>
+
+<h3 id="ckpt-disk">11.1 What is on disk</h3>
+<pre class="dia">
+ checkpoints/&lt;run_name&gt;/&lt;step&gt;/           step = number of COMPLETED steps
+   model.pt                      or   model_shard{k}.pt  +  model_shards.json
+   optimizer.pt                  or   optimizer_shard{k}.pt + optimizer_shards.json
+   scheduler.pt
+   trainer.pt                    {step, config, wandb_id}
+   rng_dp{r}.pt                  cpu + cuda RNG state, one per dp coordinate
+   dataloader_dp{r}.pt           the loader's integers, one per dp coordinate
+   prefetcher_dp{r}.pt           the one batch pulled but not yet trained on
+   .done{rank}of{world}          this rank's completion marker
+</pre>
+<table>
+  <tr><th>state</th><th>written by</th></tr>
+  <tr><td>model, optimizer</td><td>one rank per <em>distinct shard</em>: the rank at coordinate 0 on every axis the state is replicated over (<code>_writes_model_state</code>). Under DDP that is rank 0 alone.</td></tr>
+  <tr><td>scheduler, trainer</td><td>rank 0</td></tr>
+  <tr><td>rng, dataloader, prefetcher</td><td>one file per dp coordinate; among TP peers (identical copies) only tp coordinate 0 writes</td></tr>
+</table>
+
+<h3 id="ckpt-layout">11.2 Shard layouts and resharding on load</h3>
+<p><code>ShardLayout.of(model, parallel, mesh, tp, ep)</code> describes how <em>this run</em>
+lays parameters out: a grid with one <b>shard axis</b> per strategy that shards
+(<code>tp</code>, <code>ep</code>, <code>dp_shard</code>), this rank's cell in it, and per
+parameter the list of cuts <code>(axis, tensor dim)</code>, outermost first, plus the
+unsharded shape. The rank at grid cell k writes its local <code>state_dict</code> as is to
+<code>model_shard{k}.pt</code>; cell 0 also writes the JSON metadata.</p>
+<p>Loading does not require the same layout. The key observation: <b>every saved piece is an
+axis-aligned box of the full tensor</b>, and so is the piece the loading rank wants.</p>
+<figure>
+<svg viewBox="0 0 640 170" width="640" style="max-width:100%;color:var(--fg)">
+  <text x="10" y="18">saved: dp_shard = 4 (rows cut 4 ways)</text>
+  <g fill="none" stroke="currentColor"><rect x="10" y="28" width="260" height="30"/><rect x="10" y="58" width="260" height="30"/>
+  <rect x="10" y="88" width="260" height="30"/><rect x="10" y="118" width="260" height="30"/></g>
+  <text x="280" y="48">shard 0</text><text x="280" y="78">shard 1</text><text x="280" y="108">shard 2</text><text x="280" y="138">shard 3</text>
+  <text x="370" y="18">wanted: dp_shard = 3, this rank = 1</text>
+  <rect x="370" y="28" width="260" height="120" fill="none" stroke="currentColor"/>
+  <rect x="370" y="68" width="260" height="40" fill="var(--accent)" opacity=".35"/>
+  <rect x="10" y="68" width="260" height="20" fill="var(--accent)" opacity=".35"/>
+  <rect x="10" y="88" width="260" height="20" fill="var(--accent)" opacity=".35"/>
+  <text x="375" y="92">rows [1/3, 2/3)</text>
+</svg>
+<figcaption>The wanted box overlaps saved shards 1 and 2. <code>_read</code> copies each
+overlap.</figcaption>
+</figure>
+<p><code>_read</code> computes the wanted box, walks the saved grid cells, intersects boxes in
+global indices, and copies each overlap into place. Along an axis that does not cut a given
+tensor, every cell holds the same copy, so it reads coordinate 0. Files are opened with
+<code>torch.load(mmap=True)</code>, so each rank reads only the byte ranges it owns and no
+rank materializes the full model. The result is always an owning copy: a view into the mmap
+handed to <code>load_state_dict</code> would drag its whole backing storage along.</p>
+<p>So a checkpoint saved on any grid, including unsharded, loads onto any other: DDP → FSDP,
+4 GPUs → 8, adding TP. <code>tests/sharded_checkpoint.py</code> saves and resumes across
+different world sizes and checks parameters and Adam moments are bitwise this rank's slice of
+the ground truth.</p>
+<p><b>Optimizer state follows its parameter.</b> A state tensor with the parameter's shape
+(Adam's <code>exp_avg</code>, <code>exp_avg_sq</code>) is sharded the same way; anything else
+(the <code>step</code> counter) is replicated.</p>
+
+<h3 id="ckpt-done">11.3 Completion without a barrier</h3>
+<p>A step directory exists from the moment its first file lands, so the directory proves
+nothing. Each rank writes <code>.done{rank}of{world}</code> after its last file, and a step is
+complete when every rank's marker is there. No collective is needed, which is what allows
+saves to be asynchronous. <code>latest()</code> and <code>valid_step()</code> consider only
+complete steps, so a run that died mid-save falls back to the last whole checkpoint. Re-saving
+over an old step first removes this rank's markers. <code>prune(keep_last_n)</code> runs on
+rank 0 <em>before</em> the save and never touches incomplete directories (one may be another
+rank's save in flight).</p>
+
+<h3 id="ckpt-async">11.4 Async save</h3>
+<p>With <code>async_save</code> (on by default), each <code>save_*</code> call
+snapshots state to CPU (<code>detach().to("cpu", copy=True)</code>, recursively) and queues
+it. <code>commit(step)</code> hands the queue to a background thread that runs
+<code>torch.save</code> for each file and then writes the marker, while training continues.
+The GPU-to-CPU snapshot is the only part training waits for.</p>
+<ul>
+  <li>At most one save is in flight: <code>commit()</code> first <code>wait()</code>s for the
+      previous one (back-pressure) and re-raises anything it failed with.</li>
+  <li>The thread is not a daemon: a save that has started finishes even if training dies.</li>
+  <li><code>Trainer.train()</code> calls <code>checkpointer.wait()</code> in a
+      <code>finally</code> before exit.</li>
+</ul>
+
+<h3 id="ckpt-resume">11.5 Resume</h3>
+<p><code>checkpointing.resume</code> is <code>null</code> (fresh), <code>"auto"</code> (latest
+complete step) or an integer step (must exist and be complete). Then:</p>
+<ol>
+  <li>Model and optimizer state load through the current layout (resharding as needed).</li>
+  <li><b>Optimizer hyperparameters come from the current config</b>, per-parameter state from
+      the checkpoint. <code>load_state_dict</code> replaces <code>param_groups</code>, so the
+      trainer saves its own groups' hyperparameters first and writes them back.</li>
+  <li>The scheduler is restored, or with <code>resume_scheduler: false</code> the
+      <em>current</em> config's schedule is fast-forwarded to the step and its learning rate
+      applied immediately.</li>
+  <li>The loader position and the prefetcher's held batch are restored, or with
+      <code>resume_dataloader: false</code> the loader is reseeded with
+      <code>seed + step</code>. A mesh change requires the latter: per-rank streams do not
+      remap.</li>
+  <li>Each dp rank's RNG state is restored; the wandb run id is read so logging reattaches to
+      the same run.</li>
+</ol>
+
+<h2 id="infer">12. Inference, profiling, scripts</h2>
+<table>
+  <tr><th>module</th><th>what it does</th></tr>
+  <tr><td><code>inference/common.py</code></td><td>Builds the model in one process and loads a checkpoint through the default (unsharded) layout, which reassembles any sharded checkpoint into full weights.</td></tr>
+  <tr><td><code>inference/export.py</code></td><td>Writes one plain <code>state_dict</code> file from any checkpoint. CPU; needs host memory for the full weights.</td></tr>
+  <tr><td><code>inference/eval_ppl.py</code></td><td>Perplexity over freshly streamed batches with the data seed bumped by one. There is no held-out split, so this is in-distribution: a sanity signal, not a benchmark.</td></tr>
+  <tr><td><code>inference/chat.py</code></td><td>A text-continuation REPL: temperature and top-k sampling, no KV cache (every token recomputes the full prefix), no chat template.</td></tr>
+  <tr><td><code>inference/diffusion_generate.py</code></td><td>Sampling for the masked-diffusion model: start from the prompt plus <code>gen_len</code> masks; at each step predict every masked position and commit only the most confident.</td></tr>
+  <tr><td><code>profiling/overlap.py</code></td><td>Runs warm-up steps, profiles a few with <code>torch.profiler</code>, splits GPU kernels into NCCL and compute, unions each set's time intervals and intersects them. "Exposed" communication is NCCL time with no compute kernel running: what distributed training actually costs. Intervals are unioned, not summed, because kernels on different streams overlap.</td></tr>
+  <tr><td><code>scripts/modal_launch.py</code></td><td>Runs torchure on Modal (one container, N GPUs, <code>torchrun</code> inside): single runs, a benchmark sweep from <code>scripts/sweeps/*.json</code>, a torchtitan comparison, and a preflight that runs the CUDA-only test.</td></tr>
+  <tr><td><code>scripts/torchtitan_recipe.py</code></td><td>A torchtitan recipe matched to the 4B FSDP sweep entries, for comparison.</td></tr>
+  <tr><td><code>scripts/gmn.py</code></td><td>A stdlib client for a GPU-node rental service's MCP endpoint (untracked in git).</td></tr>
+</table>
+
+<div class="part">Part IV: the layers underneath</div>
+
+<h2 id="compile">13. <code>torch.compile</code> in torchure</h2>
+
+<h3 id="compile-bg">13.1 What it is</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>Eager PyTorch runs one operation at a time: Python calls an op, the dispatcher picks a
+kernel, the kernel is enqueued. Each op has a fixed Python and dispatch cost (microseconds),
+and each produces its own output tensor, so a chain of elementwise ops makes one pass over
+memory per op.</p>
+<p><code>torch.compile(fn)</code> returns a wrapper. On the first call three stages run:</p>
+<ol>
+  <li><b>TorchDynamo</b> hooks CPython's frame evaluation and symbolically executes the
+      function's <em>bytecode</em>, recording tensor operations into a graph. It also records
+      <b>guards</b>: the facts it assumed (argument shapes and dtypes, object identities,
+      values of Python variables it read). When it meets something it cannot trace, it ends
+      the graph there, lets Python run that piece, and starts a new graph after it: a
+      <b>graph break</b>.</li>
+  <li><b>AOTAutograd</b> traces the backward pass ahead of time, so forward and backward are
+      both graphs that can be optimized.</li>
+  <li><b>Inductor</b> generates code: on GPU, Triton kernels that <b>fuse</b> chains of
+      elementwise operations (and the reductions around them) into single kernels. Matmuls
+      and attention still call the same library kernels as eager mode.</li>
+</ol>
+<p>On later calls the guards are checked. If they hold, the compiled code runs. If not, the
+function is <b>recompiled</b> for the new case, up to a limit, after which it falls back to
+eager.</p>
+<p>The gains are therefore: fewer kernel launches, fewer passes over memory, fewer
+temporaries, and less Python per step. The costs are compile time on the first call and
+recompiles whenever a guard fails.</p>
+</div>
+
+<h3 id="compile-where">13.2 Every place it is used</h3>
+<table>
+  <tr><th>where</th><th>what</th><th>why this granularity</th></tr>
+  <tr><td><code>Trainer._compile</code></td><td><code>block.forward = torch.compile(block.forward, mode=...)</code> for each block</td><td>see below</td></tr>
+  <tr><td><code>Trainer._compile</code></td><td><code>model.norm.compile(mode=...)</code></td><td>the final norm sees a bf16 input and an fp32 weight; compiled, it becomes one fused kernel that reads the fp32 weight directly</td></tr>
+  <tr><td><code>loss/fused_linear_ce.py</code></td><td><code>_chunk_fwd</code> with <code>dynamic=False</code>; the three vocab-parallel pieces, on CUDA only</td><td>the per-chunk softmax math is elementwise passes over a (chunk, vocab) tensor; every chunk has the same shape, so one graph</td></tr>
+  <tr><td><code>models/layers.py</code></td><td><code>_flex_attention = torch.compile(flex_attention, dynamic=False)</code></td><td>eager flex attention materializes the full score matrix</td></tr>
+  <tr><td><code>models/kimi_k31</code></td><td><code>_kda_intra_compiled</code></td><td>the pairwise-decay elementwise ops dominate eagerly</td></tr>
+</table>
+
+<h4>Why per block, and why <code>forward</code></h4>
+<ul>
+  <li><b>Per block, not whole model.</b> The trainer's docstring gives two reasons: identical
+      blocks share one graph (fast warm-up), and the boundaries match FSDP's units. A block
+      boundary is where FSDP's hooks must run eagerly anyway, and where activation
+      checkpointing cuts.</li>
+  <li><b><code>block.forward</code>, not <code>block.compile()</code>.</b> Compiling the module
+      would also trace the hooks attached to it, and FSDP's hooks must stay eager. Replacing
+      only <code>forward</code> leaves <code>Module.__call__</code>, and so the hook
+      machinery, in ordinary Python.</li>
+  <li><b>Compile happens after parallelization</b>, so every hook already exists and sits
+      outside compiled code.</li>
+</ul>
+<div class="box m"><b class="t">Measured</b>
+<ul>
+  <li>A40, 0.6B, single GPU (<code>CHANGES.md</code> round 1): eager ~8,650 tok/s → per-block
+      compile ~12,720 (+47%). Whole-model compile ~12,570: slightly slower.
+      <code>max-autotune-no-cudagraphs</code> ~12,940 (+2% more) with much longer warm-up, so
+      it is opt-in.</li>
+  <li>4× H100 (<code>TORCHTITAN_COMPARE.md</code>): whole-model vs per-block 243.3k vs 242.8k,
+      and <code>max-autotune-no-cudagraphs</code> 238.5k: both noise.</li>
+</ul></div>
+
+<h3 id="compile-disable">13.3 Where compilation is deliberately switched off</h3>
+<p><code>@torch.compiler.disable</code> marks a function as opaque: Dynamo does not trace into
+it, and a compiled caller breaks its graph around the call.</p>
+<table>
+  <tr><th>function</th><th>reason</th></tr>
+  <tr><td>FSDP's four hooks</td><td>they resize tensor storages, which the compiler cannot express</td></tr>
+  <tr><td>TP's collectives (<code>_enter_region</code>, <code>_exit_region</code>, <code>_gather</code>, <code>_slice</code>, <code>_reduce_grad</code>)</td><td>they launch collectives. A compiled block under TP therefore splits into several graphs with the collectives running eagerly between them.</td></tr>
+  <tr><td>TP's fused-region pre-hook and replaced column / row forwards</td><td>see the story below</td></tr>
+  <tr><td><code>EP._remote</code>, <code>LatentMoE.forward</code></td><td>data-dependent sizes (<code>.tolist()</code>, sort, counts) and collectives</td></tr>
+  <tr><td><code>_kda_scan</code></td><td>a Python loop over chunks; only its inner <code>_kda_intra</code> is compiled</td></tr>
+</table>
+<div class="box"><b class="t">A guard story worth remembering (notes/TP_H100.md)</b>
+<p>The first overlap benchmark ran with the fused-region pre-hook traced. The hook looks up
+per-region state keyed by the module, so Dynamo guarded on <em>which module</em> it was
+called with, and recompiled for every region until it hit the recompile limit (8) and fell
+back to eager. The numbers were wrong and had to be rerun. Any code that branches on object
+identity inside a compiled region has this failure mode, and it fails silently: just
+slower.</p></div>
+<p>The same concern shaped FSDP's <code>_free_storage</code>: resizing a storage keeps the
+<em>same tensor object</em> each step. Its docstring names the benefit: the same compile guard
+every step.</p>
+
+<h3 id="compile-launch">13.4 Launch-bound vs compute-bound</h3>
+<p>A step is <b>compute-bound</b> when the GPU is always busy and Python is waiting; it is
+<b>launch-bound</b> when Python cannot enqueue kernels as fast as the GPU finishes them.
+Compilation helps the second case most.</p>
+<ul>
+  <li>Qwen3 at these shapes is compute-bound. The H100 profile in
+      <code>TORCHTITAN_COMPARE.md</code> puts a step at 47% GEMM, 29% attention, 18% fused
+      elementwise kernels, 2% AdamW, with about 1% idle.</li>
+  <li>Kimi before the KDA rewrite was launch-bound: 42k kernel launches per step, CPU 1.3 s
+      vs GPU 0.83 s. Fixing it meant restructuring the algorithm so the work became a few
+      large batched operations, then compiling the elementwise core.</li>
+</ul>
+
+<h2 id="gil">14. The GIL, threads and processes</h2>
+
+<h3 id="gil-bg">14.1 What the GIL is</h3>
+<div class="box bg"><b class="t">Background</b>
+<p>In the standard CPython build, the <b>global interpreter lock</b> allows only one thread
+at a time to execute Python bytecode. Threads take turns; a thread that wants the lock asks
+the holder to give it up at the next switch interval (5 ms by default).</p>
+<p>C extensions can <b>release</b> the GIL while they do work that touches no Python objects.
+Blocking I/O does (socket and file reads). So do numpy's large array operations, PyTorch's
+operator implementations, PIL's image decoding, and the <code>tokenizers</code> library's
+Rust encoder. Code that <em>builds Python objects</em> cannot: <code>json.loads</code>,
+pickling, converting an Arrow column to a Python list, Python-level loops.</p>
+<p>So threads give real parallelism for I/O and for native code that releases the lock, and
+none for pure-Python work. Processes each have their own interpreter and their own GIL.</p>
+<p>The project requires Python 3.14, which also ships an optional free-threaded build
+without a GIL. Nothing in the repo selects it, so everything below assumes the standard
+build.</p>
+</div>
+
+<h3 id="gil-main">14.2 Why the training thread is precious</h3>
+<p>Each rank is one process with one thread that matters: the one running
+<code>train_step</code>. Its job is to stay ahead of the GPU (<a href="#p-cuda">section
+2.4</a>). It needs the GIL for everything written in Python: the module call stack, hooks,
+the per-chunk loop of the loss, the optimizer's Python wrapper, and, in eager code, the
+overhead between every pair of operations. Compiled regions need it far less often.</p>
+<p>If another thread in the same process holds the GIL when the training thread wants it, the
+training thread waits, kernels are enqueued late, and the GPU idles. The GPU's own work never
+involves the GIL; the cost is only in <em>launching</em> it.</p>
+<p>Ranks do not contend with each other: they are separate processes. NCCL's communication
+runs in native code on the GPU and needs no GIL either.</p>
+
+<h3 id="gil-loader">14.3 The dataloader: threads for text, processes for images</h3>
+<p>The loader's background work runs on <code>fetch_threads</code> threads inside the
+trainer's process by default. What that work does to the GIL, by step:</p>
+<table>
+  <tr><th>step</th><th>GIL</th></tr>
+  <tr><td>HTTP range read / <code>os.pread</code></td><td>released (blocking I/O)</td></tr>
+  <tr><td><code>json.loads</code> per line (JSONL)</td><td>held</td></tr>
+  <tr><td><code>tokenizer.encode_batch</code></td><td>released (Rust)</td></tr>
+  <tr><td>copying each encoding's ids into the flat array (a Python loop in <code>RawSource.tokenize</code>)</td><td>held</td></tr>
+  <tr><td>parquet decode in pyarrow; then <code>to_pylist()</code></td><td>released; then held</td></tr>
+  <tr><td>PIL decode and resize</td><td>released for the pixel work; held for the Python-side glue</td></tr>
+</table>
+<div class="box m"><b class="t">Measured (notes/DATA_LOADING.md, 2-GPU DDP, interleaved old/new)</b>
+<table>
+  <tr><th>run</th><th class="n">old loader</th><th class="n">new loader</th></tr>
+  <tr><td>text, threads</td><td class="n">124,972 / 124,546</td><td class="n">124,230 / 124,660</td></tr>
+  <tr><td>VLM, new loader on threads</td><td class="n">124,102 / 124,336</td><td class="n">105,974 / 87,178</td></tr>
+  <tr><td>VLM, new loader with <code>workers: 8</code></td><td class="n">124,100</td><td class="n">124,566 / 124,469</td></tr>
+</table>
+<ul>
+  <li><b>Text: no difference.</b> Tokenizing on threads does not slow training measurably,
+      although the note records p90 spikes of 10 to 170 ms in the training thread's
+      <code>next()</code> while windows were being tokenized.</li>
+  <li><b>Images on threads lost 15 to 30%.</b> Measured alone, the loader had 1.75× headroom,
+      so it was not falling behind. Decoding about 500 images per second per rank on 16
+      threads held the GIL often enough to slow the loop that launches kernels.</li>
+  <li>Image decode scaled from 221 to 2,390 images/s going from 1 to 16 threads, and got
+      <em>slower</em> at 32.</li>
+</ul>
+<p>The note's lesson: a loader-only benchmark measures the loader's thread, not what the
+loader does to a busy one. Judge loader changes end to end.</p></div>
+<p>Hence <code>data.workers</code>. With <code>workers: N</code> the same
+<code>source.fetch</code> code runs in N processes (a <code>ProcessPoolExecutor</code>), and
+rows come back by pickle (the note puts unpickling a 100-image block at about 7 ms, off the
+training thread). The default <code>null</code> means 0 for text and
+<code>IMAGE_WORKERS = 8</code> for image sources. Details in <code>mixture.py</code>:</p>
+<ul>
+  <li><b><code>spawn</code>, not <code>fork</code>.</b> The parent already has threads (the
+      fetch pool, the tokenizer's). Forking a multi-threaded process copies only the calling
+      thread, and any lock another thread held stays locked forever in the child.</li>
+  <li>Workers set <code>TOKENIZERS_PARALLELISM=false</code>: parallelism comes from the
+      processes, and a thread pool per worker would be hundreds of threads.</li>
+  <li>Workers <b>ignore SIGTERM</b>. A job-wide SIGTERM makes the trainer checkpoint at its
+      next stop check, and it needs batches until then. <code>MixtureLoader.close()</code>
+      kills the workers outright afterwards.</li>
+  <li>Either way a block is fetched once, by one rank.</li>
+</ul>
+<p>The training thread's own share of data loading is small by design:
+<code>__next__</code> only gathers rows into a pinned tensor (0.5 ms for text, 4 to 5 ms for
+a VLM batch in the note's measurements), and the host-to-GPU copy is a CUDA stream, not a
+thread.</p>
+
+<h3 id="gil-other">14.4 Other threads in a rank</h3>
+<ul>
+  <li><b>The async checkpoint writer.</b> One background thread runs <code>torch.save</code>.
+      The snapshot to CPU happens on the training thread first; the writer then serializes
+      and writes. File writes release the GIL; pickling the structure does not. The notes do
+      not measure its effect on step time, and <code>_run_steps</code> excludes checkpoint
+      time from the reported throughput.</li>
+  <li><b>Hooks during backward.</b> Grad hooks and FSDP's backward hooks are Python called
+      from inside the autograd engine, so each one takes the GIL. They are kept cheap: a
+      counter decrement, and occasionally launching an async collective.</li>
+  <li><b>Signal handlers</b> run on the main thread between bytecodes
+      (<a href="#trainer-sigterm">section 4.5</a>), which is why the handler only sets a
+      flag.</li>
+  <li><b>Startup</b> uses threads freely, since nothing is training yet: sources are opened in
+      parallel on the fetch pool, and parquet footers are read on 32 threads.</li>
+</ul>
+
+<h2 id="mem">15. Where the memory goes</h2>
+<p>Per-GPU memory has three parts, and each parallelism attacks a different one.</p>
+<table>
+  <tr><th>part</th><th>size</th><th>reduced by</th></tr>
+  <tr><td><b>Model state</b>: fp32 master weight + fp32 gradient + two fp32 Adam moments</td><td>16 bytes per parameter</td><td>FSDP (÷ <code>dp_shard</code>), TP / EP for the parameters they cut</td></tr>
+  <tr><td><b>Transient weights</b>: FSDP's gathered bf16 units</td><td>2 bytes per parameter of the units gathered at once</td><td>resharding after forward; prefetch depth</td></tr>
+  <tr><td><b>Activations</b> saved for backward, plus the loss chunk</td><td>grows with micro batch × sequence length × depth</td><td>bf16 residual stream, activation checkpointing, the fused loss, smaller micro batch, TP / SP</td></tr>
+</table>
+<div class="box m"><b class="t">Measured (notes/FSDP2_H100.md, 4× H100 NVL at 93 GiB, micro batch 1)</b>
+<ul>
+  <li>Steady-state model state under FSDP with <code>dp_shard = 4</code> is exactly 4 bytes
+      per parameter per GPU (16 / 4).</li>
+  <li>DDP stops near 4B on this box: 16 bytes per parameter undivided is 93 GiB at 5.8B
+      before any activation. 4B DDP at micro 1 peaked at 91.4 GiB.</li>
+  <li>Everything else (activations, gather buffers, the loss chunk) was 23 to 38 GiB and is
+      what actually binds: at 14B it was 38 GiB against 52 GiB of parameter state. 14B ran
+      at 90.45 GiB only with bf16 reduction and <code>ce_chunk_size 1024</code>.</li>
+  <li>That note predates meta init and activation checkpointing, both of which it lists as
+      the levers and both of which have since landed.</li>
+</ul></div>
+<p><b>Activation checkpointing</b> (<code>"activation_checkpointing": true</code>) wraps each
+block in <code>torch.utils.checkpoint</code>: the forward runs without saving intermediates,
+and backward re-runs the block's forward to recreate them, one block at a time.</p>
+<div class="box m"><b class="t">Measured (notes/TORCHTITAN_COMPARE.md, 4× H100, 0.6B FSDP micro 8)</b>
+<p>Without: 245.9k tok/s at 47.5 GiB. With activation checkpointing: 198.4k tok/s at 8.0 GiB.
+About a fifth of the throughput for a sixth of the memory.</p></div>
+<p>Smaller things that add up, all visible in the code:</p>
+<ul>
+  <li><code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code>, set at import of
+      <code>trainer.py</code>, to reduce allocator fragmentation.</li>
+  <li>DDP's oversized-parameter path reduces the embedding gradient in place rather than
+      staging a second copy.</li>
+  <li>The fused loss's backward scales in place: the out-of-place version allocated a second
+      fp32 <code>(V, D)</code> (594 MiB) at the peak of backward
+      (<code>DEV_LOG.md</code>).</li>
+  <li>FSDP's <code>_make_state</code> copies each shard into owning storage; a
+      <code>narrow()</code> view would keep the full tensor alive.</li>
+  <li>Image batches stay uint8 until they are on the GPU.</li>
+</ul>
+
+<h2 id="perf">16. Performance: method and numbers</h2>
+<p>All numbers here are copied from the repo's notes and README.</p>
+
+<h3 id="perf-method">16.1 How to measure (the repo's own rules)</h3>
+<p><code>AGENTS.md</code> requires that performance changes get an interleaved A/B on real
+GPUs and an entry in <code>notes/CHANGES.md</code>. The reason is in that file's methodology
+section:</p>
+<ul>
+  <li><b>Throughput decays over a run.</b> On a power-capped card (RTX A6000 at 300 W) the
+      die heats from 70 to 79 °C, the sustainable clock falls 1665 → 1590 MHz, and tok/s
+      drops about 2.8% between steps 3–12 and 61–72 <em>of the same code</em>.</li>
+  <li><b>So compare like windows</b>, do not cross-compare boxes, and <b>interleave</b>
+      A/B/A/B: back-to-back runs inherit each other's thermal state.</li>
+  <li>One slow GPU sets the pace for all: DDP is synchronous. <code>A6000_DDP.md</code>
+      records one thermally throttled card of eight holding the whole job back.</li>
+</ul>
+<p><b>MFU</b> (model FLOPs utilization) in the README is achieved FLOP/s over the GPU's peak
+dense bf16 FLOP/s, with <code>6N + 12 · L · H · head_dim · seq</code> FLOPs per token.</p>
+
+<h3 id="perf-nccl">16.2 The NCCL P2P story</h3>
+<p>The first 8-GPU DDP run (8× A40, no NVLink) reached 17% scaling efficiency.
+<code>notes/DDP.md</code> walks outward from the code: a raw all-reduce microbenchmark showed
+1.30 GB/s at every size, so the DDP integration was innocent. <code>NCCL_DEBUG=INFO</code>
+showed NCCL using peer-to-peer only inside PCIe-switch pairs and host-staged shared memory
+for every hop between pairs: its default <code>NCCL_P2P_LEVEL</code> stops at the host
+bridge. Setting <code>NCCL_P2P_LEVEL=SYS</code> gave 10.9 GB/s (8.4×) and took the job from
+17.6k to 73.5k tok/s. That is why <code>train.py</code> sets it by default, overridable from
+the environment.</p>
+
+<h3 id="perf-cuda">16.3 The CUDA build mattered more than the framework</h3>
+<p><code>TORCHTITAN_COMPARE.md</code>: with torchure unchanged and only the torch wheel
+swapped, 0.6B DDP went from 195.9k (torch 2.10, CUDA 12.8) to 238.9k (torch 2.10, CUDA 13.0).
+The torch version made no difference; the CUDA major was worth 22%, attributed to newer
+cuBLAS and cuDNN kernels. This is why <code>pyproject.toml</code> pulls torch from PyTorch's
+cu132 index (which needs NVIDIA driver ≥ 580).</p>
+
+<h3 id="perf-head">16.4 Headline numbers (README)</h3>
+<p>bf16, sequence length 4096, global tokens per second.</p>
+<table>
+  <tr><th>4× H100 NVL, plain causal</th><th class="n">torchure</th><th class="n">torchtitan</th></tr>
+  <tr><td>0.6B, DDP</td><td class="n">243k</td><td class="n">213k</td></tr>
+  <tr><td>0.6B, FSDP</td><td class="n">246k</td><td class="n">218k</td></tr>
+  <tr><td>4B, FSDP</td><td class="n">50.2k</td><td class="n">46.6k</td></tr>
+</table>
+<table>
+  <tr><th>2 nodes × 8 H100 SXM, FSDP</th><th class="n">8 GPUs</th><th class="n">16 GPUs</th><th class="n">MFU at 16</th></tr>
+  <tr><td>Qwen3 0.6B</td><td class="n">528k</td><td class="n">1.06M</td><td class="n">41.9%</td></tr>
+  <tr><td>Qwen3 4B</td><td class="n">119k</td><td class="n">217k</td><td class="n">43.0%</td></tr>
+</table>
+<table>
+  <tr><th>8× B300, Qwen3 4B, doc mask</th><th class="n">micro</th><th class="n">tok/s</th><th class="n">peak / GPU</th><th class="n">MFU</th></tr>
+  <tr><td>FSDP</td><td class="n">8</td><td class="n">245k</td><td class="n">141 GiB</td><td class="n">42.8%</td></tr>
+  <tr><td>FSDP</td><td class="n">12</td><td class="n">250k</td><td class="n">206 GiB</td><td class="n">43.6%</td></tr>
+  <tr><td>DDP</td><td class="n">8</td><td class="n">238k</td><td class="n">188 GiB</td><td class="n">41.5%</td></tr>
+</table>
+
+<h3 id="perf-not">16.5 What did not help</h3>
+<p>The hill-climb table in <code>TORCHTITAN_COMPARE.md</code> lists changes that were noise
+on 4× H100 at 0.6B (run-to-run spread about ±1k tok/s): DDP bucket size 10 or 100 MB,
+<code>NCCL_PROTO=Simple</code>, more NCCL channels, FSDP prefetch 2, <code>max-autotune</code>,
+whole-model compile, a different SDPA backend, larger loss chunks. What moved: the CUDA
+build, bf16 gradient reduction (239.2k → 242.8k DDP), and a larger FSDP micro batch (232.1k →
+245.5k). The note stops there: what remains is GEMM and attention kernel time.</p>
+
+<h2 id="tests">17. Tests and CI</h2>
+<p>Each test is a standalone script run with <code>uv run tests/&lt;name&gt;.py</code>; there
+is no pytest. Distributed tests spawn their own ranks on CPU with the gloo backend, so they
+need no GPU. The recurring pattern: because data is deterministic, <b>every rank rebuilds the
+single-process reference locally</b> and compares its own slice, so nothing has to be
+gathered for the comparison.</p>
+<table>
+  <tr><th>test</th><th>the invariant it holds</th><th>CI</th></tr>
+  <tr><td><code>collective.py</code></td><td>each collective's contract; <code>all_gather(reduce_scatter(x)) == all_reduce(x)</code></td><td>yes</td></tr>
+  <tr><td><code>placement.py</code>, <code>dtensor.py</code></td><td>placement math; every cell of the redistribute table</td><td>no</td></tr>
+  <tr><td><code>data_parallel.py</code></td><td>N ranks × batch 1 under DDP gives the gradients of 1 process × batch N; same with accumulation</td><td>yes</td></tr>
+  <tr><td><code>fsdp2.py</code></td><td>gradient parity on a tiny real Qwen3 (tied embedding), plus memory invariants</td><td>yes</td></tr>
+  <tr><td><code>tensor_parallel.py</code></td><td>TP changes where the math runs, never the math: same logits, sliced gradients and trained weights, across dp × tp, vocab / SP / overlap scenarios</td><td>yes</td></tr>
+  <tr><td><code>expert_parallel.py</code></td><td>dispatch, the 1/ep scale, which axis each kind of parameter averages over</td><td>yes</td></tr>
+  <tr><td><code>missing_grads.py</code></td><td>grad sync neither hangs nor mis-pairs when ranks disagree on which parameters got gradients</td><td>yes</td></tr>
+  <tr><td><code>grad_helper.py</code></td><td>global clip matches <code>torch.nn.utils.clip_grad_norm_</code>; sharded path counts each element once</td><td>yes</td></tr>
+  <tr><td><code>checkpointer.py</code>, <code>sharded_checkpoint.py</code></td><td>round trip; torn checkpoints are skipped; save on one mesh, resume on another, bitwise</td><td>yes</td></tr>
+  <tr><td><code>mixture_loader.py</code>, <code>data_sources.py</code></td><td>schedule, rank split covers every row once, resume gives identical batches; byte-range JSONL, parquet, captions, HTTP against a local range server</td><td>yes</td></tr>
+  <tr><td><code>doc_mask.py</code></td><td>a packed row under doc mask gives the same logits as each document alone</td><td>yes</td></tr>
+  <tr><td><code>models.py</code>, <code>experimental_archs.py</code></td><td>the model contract; <code>_kda_scan</code> matches <code>_kda_reference</code>; causality; looped / VLM / diffusion specifics</td><td>yes</td></tr>
+  <tr><td><code>fused_linear_ce.py</code></td><td>fused loss and both gradients match <code>lm_head</code> + <code>F.cross_entropy</code></td><td>no (needs CUDA)</td></tr>
+  <tr><td><code>bench_dataloader.py</code></td><td>loader-only throughput; reads real data</td><td>no</td></tr>
+</table>
+<p>CI (<code>.github/workflows/ci.yml</code>) has two jobs: <code>uvx ruff@0.14.0 check .</code>
+and the CPU suites. It installs CPU torch from <code>pyproject.toml</code> rather than the
+lockfile, to avoid downloading CUDA wheels.</p>
+
+<div class="part">Part V: putting it together</div>
+
+<h2 id="trace">18. One step, traced</h2>
+<p>A concrete trace of <code>configs/qwen3_dense_climbmix_fsdp_h100.json</code>: Qwen3 0.6B,
+<code>mesh {dp_shard: 4}</code>, FSDP, micro batch 8, global batch 32, sequence length 4096,
+doc mask on. Four ranks, one microbatch per step. Shapes are for one rank.</p>
+<h4>Data</h4>
+<ol>
+  <li>Earlier, on fetch threads: range-read a 16 MB JSONL block from the Hub, parse, tokenize,
+      cut into rows of 4096.</li>
+  <li><code>MixtureLoader.__next__</code>: plan the step, take 8 rows, gather them into pinned
+      int64 <code>(8, 4096)</code> tensors.</li>
+  <li><code>CUDAPrefetcher</code>: this batch was already copied to the GPU on the side stream
+      during the previous step. Hand it out; start copying the next.</li>
+</ol>
+<h4>Forward, under <code>autocast(bfloat16)</code></h4>
+<ol>
+  <li><code>doc_mask(ids, eos)</code> → per-document <code>position_ids</code> and one
+      <code>BlockMask</code>.</li>
+  <li>FSDP root forward-pre hook: gather the root unit. The tied embedding is stored as an
+      fp32 shard of 37,984 rows and gathered into a bf16 <code>(151936, 1024)</code> buffer
+      (311 MB). Block 0's gather starts (prefetch 1).</li>
+  <li><code>token_emb(ids)</code> → <code>(8, 4096, 1024)</code> bf16. RoPE tables
+      <code>(8, 1, 4096, 128)</code> fp32, not cached (positions restart per document).</li>
+  <li>Each of 28 compiled blocks: pre-hook waits for this block's gather and starts the
+      next; norm → Q <code>(8, 16, 4096, 128)</code>, K and V <code>(8, 8, 4096, 128)</code> →
+      per-head norm, RoPE → flex attention under the block mask → <code>o_proj</code> →
+      residual; norm → SwiGLU (width 2816) → residual; post-hook reshards (buffers shrink to
+      0 bytes).</li>
+  <li>Final norm → hidden <code>(8, 4096, 1024)</code>. The head is skipped.</li>
+</ol>
+<h4>Loss</h4>
+<p>Labels shifted by one. Hidden flattened to <code>(32768, 1024)</code>: 8 chunks of 4096
+rows. Per chunk: fp32 logits <code>(4096, 151936)</code>, 2.3 GiB, transient; bf16 logit
+gradients, 1.2 GiB, transient; <code>grad_hidden</code> written into its buffer;
+<code>grad_weight</code> accumulated into one fp32 <code>(151936, 1024)</code> buffer.</p>
+<h4>Backward</h4>
+<ol>
+  <li>The fused op scales its two stashed gradients in place.</li>
+  <li>Blocks 27 → 0. For each: backward-pre hook closes the previous block, re-gathers this
+      block's weights, starts the gather for the one before; the block's backward runs; when
+      its last gradient lands, <code>_post_backward</code> launches async
+      <code>reduce_scatter("avg")</code> over <code>dp_shard</code> and reshards.</li>
+  <li>The embedding's contribution arrives; autograd sums it with the head's; the tied
+      weight's hook fires last. The root unit is complete: reduce-scatter its gradients,
+      reshard it.</li>
+</ol>
+<h4>Step</h4>
+<ol>
+  <li><code>parallel.sync()</code>: wait for the remaining reduce-scatters. Every
+      <code>.grad</code> is now an fp32 shard shaped like <code>param.data</code>.</li>
+  <li><code>clip_grad_norm</code>: local squared norm, one scalar <code>all_reduce</code>,
+      scale.</li>
+  <li>Fused AdamW on the shards; <code>zero_grad</code>; <code>scheduler.step()</code>.</li>
+  <li>No host sync. The loss stays on the GPU until the next log point.</li>
+</ol>
+<p>Collectives per rank in this step: two all-gathers per block parameter (forward and
+backward), one per root parameter, one reduce-scatter per parameter, one scalar all-reduce.
+Under DDP the same step has no gathers: several dozen bucketed all-reduces launched from grad
+hooks during backward.</p>
+
+<h2 id="gaps">19. Known gaps and loose ends</h2>
+<h4>Recorded in the repo's own notes</h4>
+<ul>
+  <li><b>"Round 3" is unmeasured</b> (<code>CHANGES.md</code>): the bf16 residual stream under
+      DDP, the bf16 softmax in the fused loss, <code>reshard_after_forward: false</code> and
+      <code>checkpoint_kda</code> passed the CPU suite but have no GPU numbers. The same entry
+      says the CPU suite and the CUDA-only test had not yet been run on the torch 2.14.1
+      pin.</li>
+  <li><code>collective_matmul</code> hangs at 4B under fsdp 2 × tp 2 with
+      <code>sp_dim seq</code>; the overlap ops are correctness-tested only in fp32 on CPU.</li>
+  <li>Resume without loader state reseeds, so it can repeat data the run already saw. A dp
+      size change cannot resume the loader exactly.</li>
+  <li>No held-out eval split. <code>eval_ppl.py</code> is AR-only and meaningless on a
+      diffusion checkpoint.</li>
+  <li>VLM: no tensor parallel, no pretrained weight loading, one padded image per row.</li>
+  <li>FSDP's docstring lists a dedicated communication stream and flat per-unit buffers as not
+      done.</li>
+  <li><code>pp</code> and <code>cp</code> axes are named but not implemented; TP with EP is
+      rejected.</li>
+</ul>
+<h4>Things I noticed while reading</h4>
+<ul>
+  <li><code>tests/placement.py</code> and <code>tests/dtensor.py</code> are CPU-only but are
+      not in the CI workflow's list.</li>
+  <li><code>notes/KIMI_MOE_H100.md</code> says <code>_kda_chunk</code> is compiled with
+      <code>KDA_CHUNK = 128</code>; the code compiles <code>_kda_intra</code> and has
+      <code>KDA_CHUNK = 64</code>, <code>KDA_SUB = 16</code>.</li>
+  <li>Stale comments from the old Hugging Face loader: <code>CUDAPrefetcher</code>'s "needs
+      pin_memory=True on the dataloader" (the loader pins by itself),
+      <code>Checkpointer.load_dataloader</code>'s note about hf dataset state, and the last
+      line of <code>profiling/overlap.py</code>.</li>
+  <li><code>inference/chat.py</code> and <code>eval_ppl.py</code> pick
+      <code>device = "cpu"</code> when CUDA is absent but still call
+      <code>torch.autocast(device_type="cuda", ...)</code>.</li>
+  <li><code>configs/qwen3_vl_coco.json</code> sets <code>"workers": 8</code>, which is now the
+      default for image sources.</li>
+  <li>The only uncommitted change to source is a trailing-whitespace line in
+      <code>qwen3.py</code>.</li>
+</ul>
+
+<h2 id="glossary">20. Glossary</h2>
+<table>
+  <tr><th>term</th><th>meaning here</th></tr>
+  <tr><td>rank</td><td>one training process, one GPU</td></tr>
+  <tr><td>mesh axis</td><td>a named dimension of the rank grid: <code>dp_replicate</code>, <code>dp_shard</code>, <code>tp</code>, <code>ep</code></td></tr>
+  <tr><td>collective</td><td>a communication call every rank in a group makes together</td></tr>
+  <tr><td>DDP</td><td>data parallel: full replicas, gradients all-reduced</td></tr>
+  <tr><td>FSDP / HSDP</td><td>fully sharded data parallel; hybrid = sharded within a group, replicated across groups</td></tr>
+  <tr><td>unit</td><td>a submodule whose weights FSDP gathers and frees together (a block); the root unit is everything else</td></tr>
+  <tr><td>TP / SP</td><td>tensor parallel (split a layer's features); sequence parallel (shard activations between TP regions)</td></tr>
+  <tr><td>region</td><td>a module with replicated input and output and sharded insides: column linears, then one row linear</td></tr>
+  <tr><td>EP</td><td>expert parallel: experts split across ranks, tokens routed to them</td></tr>
+  <tr><td>micro / global batch</td><td>sequences per rank per backward; sequences per optimizer step across all ranks</td></tr>
+  <tr><td>block (data)</td><td>one range request's worth of a dataset; unrelated to a transformer block</td></tr>
+  <tr><td>window</td><td>a few data blocks whose rows are shuffled together</td></tr>
+  <tr><td>host sync</td><td>the Python thread waiting for the GPU to produce a value</td></tr>
+  <tr><td>exposed communication</td><td>NCCL time during which no compute kernel is running</td></tr>
+  <tr><td>MFU</td><td>achieved FLOP/s as a fraction of the GPU's peak</td></tr>
+</table>
+
+</main>
+<script>
+(function () {
+  var toc = document.getElementById('toc');
+  var heads = document.querySelectorAll('main h2[id], main h3[id]');
+  var links = [], current = null;
+  heads.forEach(function (h) {
+    var a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.textContent = h.textContent;
+    a.className = h.tagName === 'H3' ? 'h3' : 'h2';
+    if (h.tagName === 'H2') current = h.id;
+    a.dataset.parent = current;
+    toc.appendChild(a);
+    links.push({ h: h, a: a });
+  });
+  function update() {
+    var y = window.scrollY + 40, active = links[0];
+    for (var i = 0; i < links.length; i++) if (links[i].h.offsetTop <= y) active = links[i];
+    links.forEach(function (l) {
+      l.a.classList.toggle('on', l === active);
+      l.a.classList.toggle('open', l.a.className.indexOf('h3') >= 0 && l.a.dataset.parent === active.a.dataset.parent);
+    });
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  update();
+})();
+</script>
+</body>
+</html>

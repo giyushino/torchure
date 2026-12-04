@@ -3,6 +3,7 @@ equivalence tests for torchure/parallelism/tensor_parallel.py.
 
 run (gloo/cpu, no gpus needed):
     uv run tests/tensor_parallel.py
+    uv run tests/tensor_parallel.py --only "rep=2"   # scenarios by name
 
 the invariant: tensor parallel changes where the math runs, never the math. a
 tp run must match one process holding the full model -- same logits, and each
@@ -10,8 +11,9 @@ rank's grads and trained weights must be its slice of the full ones. every
 rank rebuilds the single-process reference locally (same seed, same
 deterministic batch), so nothing is gathered for the comparison.
 
-a scenario is a mesh (dp x tp), what runs on the dp axis (ddp, or fsdp
-sharding what tp left on each rank), and the two tp options: vocab parallel
+a scenario is a mesh (dp x tp, optionally x dp_replicate for hsdp), what runs
+on the dp axis (ddp, or fsdp sharding what tp left on each rank), and the two
+tp options: vocab parallel
 (embedding / lm_head weight sharded by vocab rows) and sequence parallel
 (activations between regions sharded along the sequence).
 
@@ -34,6 +36,7 @@ checks, per scenario:
                   between them behaves like one full model
 """
 
+import argparse
 import os
 import shutil
 import tempfile
@@ -86,6 +89,7 @@ class Scenario:
     batch_sp: bool = False     # sp shards the batch dim instead of the sequence
     overlap: str = "none"
     doc_mask: bool = False
+    rep: int = 1               # dp_replicate: hsdp when fsdp, more ddp replicas otherwise
 
     @property
     def name(self) -> str:
@@ -95,7 +99,9 @@ class Scenario:
             ("doc-mask", self.doc_mask),
         ) if on]
         return (
-            f"{'fsdp' if self.fsdp else 'ddp'} dp={self.dp} x tp={self.tp}"
+            f"{'fsdp' if self.fsdp else 'ddp'} "
+            + (f"rep={self.rep} x " if self.rep > 1 else "")
+            + f"dp={self.dp} x tp={self.tp}"
             + (f" + {' + '.join(opts)}" if opts else "")
         )
 
@@ -118,6 +124,8 @@ SCENARIOS = [
     Scenario(1, 2, sp=True, batch_sp=True, overlap="collective_matmul"),
     Scenario(2, 2, fsdp=True, vocab=True, sp=True, batch_sp=True, overlap="backward"),
     Scenario(3, 2, fsdp=True, vocab=True, sp=True, overlap="collective_matmul"),
+    # hsdp x tp: shards replicated along dp_replicate, cut by tp
+    Scenario(2, 2, fsdp=True, vocab=True, sp=True, rep=2),
     # document masking under every way tp lays out the sequence
     Scenario(1, 2, doc_mask=True),
     Scenario(2, 2, fsdp=True, vocab=True, sp=True, doc_mask=True),
@@ -138,6 +146,11 @@ def build_full(seed: int = 0) -> Qwen3:
     return model
 
 
+def replicate_dim(mesh: Mesh) -> str | None:
+    """hsdp: the axis fsdp's shards are replicated along, if the mesh has one."""
+    return "dp_replicate" if mesh.size("dp_replicate") > 1 else None
+
+
 def parallelize(model: Qwen3, mesh: Mesh, sc: Scenario, tp_only: bool = False):
     tp = TP(
         mesh,
@@ -149,7 +162,7 @@ def parallelize(model: Qwen3, mesh: Mesh, sc: Scenario, tp_only: bool = False):
     if tp_only:
         return tp
     if sc.fsdp:
-        par = FSDP(model, mesh, model.blocks, replicate_dim=None)
+        par = FSDP(model, mesh, model.blocks, replicate_dim=replicate_dim(mesh))
     else:
         par = DDP(model, mesh, dim="dp")
     return tp, par
@@ -170,7 +183,7 @@ def build_tp_from_meta(mesh: Mesh, sc: Scenario):
     tp = parallelize(model, mesh, sc, tp_only=True)
     cpu = torch.device("cpu")
     if sc.fsdp:
-        par = FSDP(model, mesh, model.blocks, replicate_dim=None, device=cpu)
+        par = FSDP(model, mesh, model.blocks, replicate_dim=replicate_dim(mesh), device=cpu)
     else:
         materialize(model, cpu)
     torch.manual_seed(100 + dist.get_rank())
@@ -367,7 +380,8 @@ def check_training_and_checkpoint(mesh: Mesh, sc: Scenario, checks: Checks, tmp:
     layout = ShardLayout.of(model, par, mesh, tp=tp)
     assert layout.num_shards == sc.tp * (sc.dp if sc.fsdp else 1), layout.counts
     sharded_axes = par.shard_dims + tp.shard_dims
-    if all(mesh.coordinate(a) == 0 for a in ("dp_shard", "tp") if a not in sharded_axes):
+    axes = ("dp_replicate", "dp_shard", "tp")
+    if all(mesh.coordinate(a) == 0 for a in axes if a not in sharded_axes):
         ckpt.save_model(model, 1, layout)
         ckpt.save_optimizer(optimizer, 1, layout)
     dist.barrier()
@@ -456,7 +470,7 @@ def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
     dist.init_process_group(
         "gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
     )
-    mesh = Mesh({"dp_replicate": 1, "dp_shard": sc.dp, "tp": sc.tp})
+    mesh = Mesh({"dp_replicate": sc.rep, "dp_shard": sc.dp, "tp": sc.tp})
     mesh.flatten(("dp_replicate", "dp_shard"), "dp")
     checks = Checks()
     try:
@@ -483,12 +497,20 @@ def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--only", help="run only scenarios whose name contains this")
+    only = parser.parse_args().only
+    # an exact name wins over a substring match
+    scenarios = [sc for sc in SCENARIOS if sc.name == only] or [
+        sc for sc in SCENARIOS if only is None or only in sc.name
+    ]
+    assert scenarios, f"--only {only!r} matched no scenario"
     port = 29900 + os.getpid() % 200
     failed = []
-    for sc in SCENARIOS:
+    for sc in scenarios:
         tmp = tempfile.mkdtemp(prefix="torchure_tp_")
         port += 1
-        world = sc.dp * sc.tp
+        world = sc.rep * sc.dp * sc.tp
         try:
             mp.spawn(_worker, args=(world, sc, tmp, port), nprocs=world)
             print(f"[{sc.name}] PASS", flush=True)

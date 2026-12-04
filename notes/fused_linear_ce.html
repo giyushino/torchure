@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>torchure: fused linear + cross-entropy</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1f2328; --muted: #646c76; --line: #d9d6ce;
+    --card: #ffffff; --code: #f1efe9; --accent: #b4521a; --blue: #2a62a8; --green: #2d7a46;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171a; --fg: #dcdfe4; --muted: #8e96a1; --line: #30353c;
+      --card: #1c1f23; --code: #22262b; --accent: #e8915a; --blue: #7fb0ea; --green: #7cc795;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; }
+  h2 { font-size: 21px; margin: 48px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 28px 0 8px; }
+  p, li { max-width: 72ch; }
+  .lede { color: var(--muted); font-size: 17px; margin: 0 0 24px; }
+  a { color: var(--blue); }
+  code, pre { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 13.5px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto;
+        line-height: 1.5; border: 1px solid var(--line); }
+  pre code { background: none; padding: 0; }
+  .c { color: var(--muted); }
+  .math { font-family: "Cambria Math", "STIX Two Math", Georgia, serif; font-size: 17px;
+          background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 12px 16px; margin: 12px 0; overflow-x: auto; white-space: nowrap; }
+  .math i { font-style: italic; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14.5px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.pick td { font-weight: 600; }
+  .note { border-left: 3px solid var(--accent); background: var(--card); padding: 10px 14px;
+          margin: 16px 0; border-radius: 0 8px 8px 0; }
+  .note p { margin: 0; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .card h3 { margin-top: 0; }
+  .card ol, .card ul { margin: 0; padding-left: 20px; }
+  .bars { margin: 8px 0 0; }
+  .bar { display: flex; align-items: center; gap: 10px; margin: 5px 0; font-size: 13.5px; }
+  .bar span.l { flex: 0 0 235px; }
+  .bar span.b { height: 14px; border-radius: 3px; background: var(--accent); }
+  .bar span.b.ok { background: var(--green); }
+  .bar span.v { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 12px 0; font-size: 13.5px; }
+  .flow .s { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  .flow .s.net { border-color: var(--blue); color: var(--blue); }
+  .flow .a { color: var(--muted); }
+  small, .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Fused linear + cross-entropy</h1>
+<p class="lede">How <code>torchure/loss/fused_linear_ce.py</code> computes the LM-head loss
+without ever holding the full <code>(B, S, vocab)</code> logits.</p>
+
+<h2>The problem</h2>
+<p>The last step of the model is <code>logits = lm_head(hidden)</code> followed by
+<code>F.cross_entropy</code>. With Qwen3's 151,936-token vocab, those logits are the largest
+activation in the whole step. At the benchmark shape (B=2, S=4096, so N = 8192 rows):</p>
+
+<div class="bars">
+  <div class="bar"><span class="l">logits, bf16 <small>(N, V)</small></span><span class="b" style="width:116px"></span><span class="v">2.32 GiB</span></div>
+  <div class="bar"><span class="l">fp32 upcast inside cross_entropy</span><span class="b" style="width:232px"></span><span class="v">4.64 GiB</span></div>
+  <div class="bar"><span class="l">+ logits-sized state saved for backward</span><span class="b" style="width:116px;opacity:.5"></span><span class="v">more of the same</span></div>
+  <div class="bar"><span class="l">for scale: grad of the head weight, fp32 <small>(V, D)</small></span><span class="b ok" style="width:29px"></span><span class="v">0.58 GiB</span></div>
+</div>
+
+<p>All of that exists only to produce one scalar and two gradients
+(<code>(N, D)</code> for the hidden states, <code>(V, D)</code> for the head weight), both far
+smaller than the logits.</p>
+
+<h2>The idea</h2>
+<p>Cross-entropy has a closed-form gradient with respect to the logits. For one row with
+logits <i>z</i> and label <i>y</i>:</p>
+<div class="math">
+  loss = logsumexp(<i>z</i>) − <i>z</i><sub><i>y</i></sub>
+  &emsp;&emsp;⇒&emsp;&emsp;
+  ∂loss / ∂<i>z</i> = softmax(<i>z</i>) − onehot(<i>y</i>)
+</div>
+<p>So the gradient is available the moment the logits are, in the forward pass, without
+autograd. And since <i>z</i> = <i>h</i> <i>W</i><sup>T</sup>, the chain rule through the linear layer
+is two matmuls. With <i>G</i> = ∂loss/∂logits stacked over rows:</p>
+<div class="math">
+  ∂loss / ∂<i>H</i> = <i>G</i> <i>W</i> &emsp;<span class="muted">(N, D)</span>
+  &emsp;&emsp;&emsp;
+  ∂loss / ∂<i>W</i> = <i>G</i><sup>T</sup> <i>H</i> &emsp;<span class="muted">(V, D)</span>
+</div>
+<p>Both are sums over rows, so rows can be processed in <b>chunks</b>: compute a chunk's logits,
+take its loss and its contribution to both gradients, then throw the logits away. Nothing
+logits-sized outlives a chunk. This is the same trick as Liger Kernel's fused linear CE, written
+here in plain torch plus <code>torch.compile</code>.</p>
+
+<div class="cols">
+  <div class="card">
+    <h3>Unfused path</h3>
+    <ol>
+      <li>forward: <code>logits = H Wᵀ</code> for all N rows</li>
+      <li>forward: upcast to fp32, <code>F.cross_entropy</code></li>
+      <li>backward: autograd computes softmax − onehot over all N rows</li>
+      <li>backward: <code>G W</code> and <code>Gᵀ H</code></li>
+    </ol>
+  </div>
+  <div class="card">
+    <h3>Fused path</h3>
+    <ol>
+      <li>forward, per chunk: <code>H<sub>c</sub> Wᵀ</code>, loss, <code>G<sub>c</sub></code>,
+          <code>G<sub>c</sub> W</code>, <code>G<sub>c</sub>ᵀ H<sub>c</sub></code></li>
+      <li>forward: stash the two finished gradients</li>
+      <li>backward: multiply them by one scalar</li>
+    </ol>
+  </div>
+</div>
+<p>Three GEMMs either way (logits, grad_hidden, grad_W). The fused path does not do less
+arithmetic; it moves the gradient work into the forward so the big intermediate can die early.</p>
+
+<h2>Where it plugs in</h2>
+<p>The objective asks the model for the final hidden states instead of logits, and passes the
+head's weight to the loss directly (<code>torchure/objectives/autoregressive.py</code>):</p>
+<pre><code>hidden = model(batch["input_ids"], return_final_hidden=True, ...)   <span class="c"># norm(x), no lm_head</span>
+labels = torch.full_like(batch["labels"], ignore_index)
+labels[:, :-1] = batch["labels"][:, 1:]                             <span class="c"># next-token shift</span>
+loss = fused_linear_cross_entropy(hidden, model.lm_head.weight, labels,
+                                  ignore_index, ce_chunk_size, vocab_axis=...)</code></pre>
+<p>It is on by default (<code>"fused_linear_ce": true</code>, <code>"ce_chunk_size": 4096</code>
+in the objective config); <code>false</code> falls back to the logits path. The masked
+diffusion objective uses the same function with per-token <code>weights</code>.</p>
+<p>The wrapper <code>fused_linear_cross_entropy</code> flattens <code>(B, S, D)</code> to
+<code>(N, D)</code>, and casts <code>hidden</code> to the autocast dtype if it arrived in fp32,
+because autocast does not reach inside a custom <code>autograd.Function</code>. Then it
+dispatches to one of two Functions: <code>_FusedLinearCE</code> or, under tensor parallel with
+a sharded vocab, <code>_VocabParallelFusedLinearCE</code>.</p>
+
+<h2>The forward, chunk by chunk</h2>
+<p>Before the loop, <code>_row_weights</code> builds one fp32 number per row: 1 for a scored
+token (or the caller's weight), 0 where the label is <code>ignore_index</code>. Ignored rows
+then need no branching anywhere; they just multiply out to zero loss and zero gradient.</p>
+
+<p>Each chunk goes through the compiled kernel <code>_chunk_fwd</code>:</p>
+<pre><code>logits = (hidden @ weight.t()).float()             <span class="c"># (C, V)  bf16 GEMM, fp32 result</span>
+safe   = labels.clamp_min(0).unsqueeze(1)          <span class="c"># -100 -> 0 so gather is legal</span>
+
+lse      = torch.logsumexp(logits, dim=-1)         <span class="c"># (C,)</span>
+target   = logits.gather(1, safe).squeeze(1)       <span class="c"># (C,)  the label's logit</span>
+loss_sum = ((lse - target) * row_weight).sum()     <span class="c"># fp32 scalar, summed not averaged</span>
+
+<span class="c"># (softmax - onehot) * row_weight</span>
+grad_logits = (torch.exp(logits - lse.unsqueeze(1)) * row_weight.unsqueeze(1)).to(hidden.dtype)
+target_grad = (torch.exp(target - lse) - 1) * row_weight
+grad_logits.scatter_(1, safe, target_grad.to(hidden.dtype).unsqueeze(1))
+
+grad_hidden = grad_logits @ weight                 <span class="c"># (C, D)</span></code></pre>
+
+<p>and the caller finishes the chunk:</p>
+<pre><code>loss_sum += chunk_loss
+grad_hidden[s:e] = gh                              <span class="c"># into a preallocated (N, D)</span>
+torch.addmm(grad_weight, grad_logits.t(), hidden[s:e],
+            out_dtype=torch.float32, out=grad_weight)   <span class="c"># grad_W += Gᵀ H, into fp32 (V, D)</span>
+del grad_logits</code></pre>
+
+<h3>Precision choices</h3>
+<table>
+  <tr><th>piece</th><th>dtype</th><th>why</th></tr>
+  <tr><td>the three GEMMs</td><td>bf16</td><td>same as the unfused path under autocast; this is where the time goes</td></tr>
+  <tr><td>logsumexp, loss</td><td>fp32</td><td>matches what <code>F.cross_entropy</code> does under autocast</td></tr>
+  <tr><td>softmax in <code>grad_logits</code></td><td>written directly in bf16</td><td>avoids an fp32 <code>(C, V)</code> probability buffer</td></tr>
+  <tr><td>the target column</td><td>fp32, rounded once</td><td>see below</td></tr>
+  <tr><td><code>grad_weight</code> accumulator</td><td>fp32</td><td>summing many bf16 chunk partials would round on every add</td></tr>
+</table>
+
+<p><b>The target column.</b> The one-hot's −1 lands on the label's entry, giving
+<i>p</i> − 1. For a confident prediction <i>p</i> ≈ 1, and bf16 has too few mantissa bits
+near 1 to represent the difference, so computing it there would round the gradient to zero.
+That single entry per row is computed in fp32 as <code>exp(target − lse) − 1</code> and
+scattered over the bf16 value.</p>
+
+<p><b>The addmm.</b> <code>out_dtype=torch.float32</code> runs a bf16 GEMM that accumulates
+straight into the fp32 buffer, with no per-chunk <code>(V, D)</code> temporary. An earlier
+version cast each chunk's grad_W to fp32 first, which cost a full <code>(V, D)</code>
+read and write per chunk (about 360 TPS in the round-2 measurements). This overload only has
+a CUDA kernel, which is why the dense path is CUDA-only.</p>
+
+<h2>The backward</h2>
+<p>Everything above computed gradients of the <em>sum</em> of row losses. The forward returns
+<code>loss_sum / n_valid</code> (<code>n_valid</code> = number of non-ignored labels), and
+stashes <code>grad_hidden</code>, <code>grad_weight</code> and <code>n_valid</code> on
+<code>ctx</code>. Backward is then just:</p>
+<pre><code>scale = grad_out / ctx.n_valid
+ctx.grad_hidden = ctx.grad_weight = ctx.n_valid = None   <span class="c"># free as soon as autograd is done</span>
+grad_hidden.mul_(scale)
+grad_weight.mul_(scale)
+return grad_hidden, grad_weight, None, ...</code></pre>
+<ul>
+  <li>The scaling is <b>in place</b>. <code>grad_weight</code> is a full fp32 <code>(V, D)</code>
+      (594 MiB at this vocab); an out-of-place multiply would allocate a second one at the
+      peak of backward.</li>
+  <li>The grads are plain <code>ctx</code> attributes rather than
+      <code>save_for_backward</code> so they can be mutated and dropped.</li>
+  <li>Consequence: backward works <b>once</b>. A second call raises a clear error;
+      <code>retain_graph</code> does not work through this op.</li>
+  <li>The returned <code>grad_weight</code> reaches <code>lm_head.weight</code> as an ordinary
+      autograd gradient, so tied embeddings and the DDP/FSDP hooks on that parameter behave
+      as usual.</li>
+  <li>A frozen head (<code>requires_grad=False</code>) skips the grad_W buffer and its GEMM.</li>
+</ul>
+
+<h2>Vocab-parallel variant</h2>
+<p>Under tensor parallel with <code>vocab_parallel</code>, each rank holds only a slice of the
+head's rows, so it can only compute a slice of each row's logits, yet the softmax normalizer
+needs all of them. <code>hidden</code> and <code>labels</code> are full and replicated; every
+rank returns the same full loss. Per chunk:</p>
+
+<div class="flow">
+  <span class="s">local logits, row max</span><span class="a">→</span>
+  <span class="s net">all_reduce(max)</span><span class="a">→</span>
+  <span class="s">Σ exp(z − max), owned target logit</span><span class="a">→</span>
+  <span class="s net">all_reduce(sum)</span><span class="a">→</span>
+  <span class="s">lse = max + log Σ</span><span class="a">→</span>
+  <span class="s">local grads</span>
+</div>
+
+<ul>
+  <li><b>Global max first</b> so every rank subtracts the same value and the summed
+      exponentials add up to a correct, stable logsumexp.</li>
+  <li><b>Target logit:</b> a label's global id maps to a local row as
+      <code>labels − coordinate × rows</code>. Exactly one rank owns it; the others contribute
+      0 to the sum.</li>
+  <li>The two collectives carry a few floats per row (<code>(C,)</code> and
+      <code>(2, C)</code>), never anything vocab-sized.</li>
+  <li>Once <code>lse</code> is known, <code>softmax − onehot</code> restricted to this rank's
+      columns is purely local, and so is <code>grad_W</code> for this rank's rows. The −1 is
+      applied only on the owning rank (<code>exp(...) − owned</code>).</li>
+  <li><code>grad_hidden</code> on each rank is a partial sum over its vocab slice; one
+      <code>all_reduce(sum)</code> after the loop completes it.</li>
+</ul>
+<p>This variant also runs on CPU (uncompiled, with a plain fp32 <code>addmm_</code>), which is
+how the CI tests exercise it over gloo.</p>
+
+<h2>What it bought</h2>
+<p>Round 2 in <code>notes/CHANGES.md</code>: A40, Qwen3 0.6B, seq_len 4096, batch size 2.</p>
+<table>
+  <tr><th>config</th><th class="n">steady TPS</th><th class="n">peak mem</th><th class="n">vs unfused</th></tr>
+  <tr><td>unfused CE</td><td class="n">~12730</td><td class="n">29.7 GiB</td><td class="n">—</td></tr>
+  <tr><td>fused, chunk 1024</td><td class="n">~12460</td><td class="n">20.2 GiB</td><td class="n">−2.1%</td></tr>
+  <tr><td>fused, chunk 2048</td><td class="n">~12960</td><td class="n">21.4 GiB</td><td class="n">+1.8%</td></tr>
+  <tr class="pick"><td>fused, chunk 4096 (default)</td><td class="n">~13180</td><td class="n">23.7 GiB</td><td class="n">+3.5%</td></tr>
+  <tr><td>fused, chunk 8192 (one chunk)</td><td class="n">~13230</td><td class="n">28.1 GiB</td><td class="n">+3.9%</td></tr>
+</table>
+<p>Chunk size is a memory/speed dial: smaller chunks hold less at once but pay more per-chunk
+overhead. 4096 was adopted as the knee. The freed memory also allowed batch size 4 (~14150 TPS,
+34.5 GiB), measured but not adopted.</p>
+<div class="note"><p>These numbers predate the round-3 change that writes the softmax straight
+in bf16 instead of through an fp32 <code>(C, V)</code> buffer. CHANGES.md expects about 2.3 GiB
+less peak at chunk 4096 from that, but records it as not yet measured.</p></div>
+
+<h2>Things to know when using it</h2>
+<ul>
+  <li><b>Semantics:</b> matches <code>F.cross_entropy(reduction="mean", ignore_index=...)</code>.
+      With <code>weights</code>, each token's loss is scaled but the mean still divides by the
+      count of non-ignored tokens, not the sum of weights.</li>
+  <li><b>Labels must already be shifted.</b> Unlike <code>cross_entropy_loss</code>, this
+      function does no next-token shift; the objective does it.</li>
+  <li><b>Model contract:</b> the model must expose <code>lm_head.weight</code> and accept
+      <code>return_final_hidden=True</code>.</li>
+  <li><b>It bypasses the <code>lm_head</code> module</b>, so anything hooked on that module does
+      not run. That is why the trainer sets <code>objective.tp</code> and the objective calls
+      <code>tp.head_input(hidden)</code> itself.</li>
+  <li><b>The gradient work happens in forward regardless</b> of whether backward is ever
+      called: <code>grad_hidden</code> is always computed, and <code>grad_weight</code> whenever
+      the weight has <code>requires_grad</code>. For a loss you will not differentiate, the
+      unfused path does less work.</li>
+  <li><b>One backward only</b>, no <code>retain_graph</code>, no double backward.</li>
+  <li><b>Dense path needs CUDA</b> (the <code>addmm(out_dtype=)</code> overload).</li>
+</ul>
+
+<h2>Tests</h2>
+<table>
+  <tr><th>file</th><th>what it checks</th></tr>
+  <tr><td><code>tests/fused_linear_ce.py</code></td><td>loss and both grads against
+      <code>lm_head</code> + <code>F.cross_entropy</code>: uneven chunks, single chunk, the real
+      <code>(2, 4096, 1024, 151936)</code> shape, and weighted cases. Needs CUDA, not in CI.</td></tr>
+  <tr><td><code>tests/tensor_parallel.py</code></td><td>the vocab-parallel path under TP</td></tr>
+  <tr><td><code>tests/experimental_archs.py</code></td><td>per-token weights on the vocab-parallel path</td></tr>
+  <tr><td><code>tests/fsdp2.py</code></td><td>grad parity through <code>ARObjective</code>'s fused path (skipped without CUDA)</td></tr>
+</table>
+<p class="muted">Further reading: <code>notes/DEEP_DIVE.md</code> §8, <code>notes/CHANGES.md</code>
+rounds 2 and 3, <code>notes/DEV_LOG.md</code> ("freeing the fused-CE grads").</p>
+
+</main>
+</body>
+</html>
