@@ -46,7 +46,10 @@ doc_mask does on one process. documents are found on the FULL row, which
 every cp rank reads anyway: `set_documents(ids)` before the forward. the
 ring then masks each K/V block by document as well, and the position hook
 hands rope this rank's per-document positions. the model's own doc mask
-stays off (it would only see this rank's tokens).
+stays off (it would only see this rank's tokens). the ring uses the
+documents of the LAST set_documents call, also when activation checkpointing
+re-runs it in backward: a backward that doesn't directly follow its own
+forward (pipeline parallel) must call set_documents again first.
 
 loss and grads: cp ranks are data parallel over TOKENS. a rank's loss covers
 its own tokens, and its grads are a partial sum of the row's grads. so the

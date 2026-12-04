@@ -264,7 +264,7 @@ class PP:
         compute: Callable[[dict[str, torch.Tensor]], torch.Tensor],
         num_microbatches: int,
         before_last_backward: Callable[[], None] | None = None,
-        before_backward: Callable[[], None] | None = None,
+        before_backward: Callable[[dict[str, torch.Tensor]], None] | None = None,
     ) -> torch.Tensor:
         """
         forward and backward of `num_microbatches` microbatches through this
@@ -280,9 +280,15 @@ class PP:
         before_last_backward()
                          called before the step's final backward (ddp:
                          requires_sync = True)
-        before_backward()
-                         called before every backward (fsdp:
-                         prepare_backward)
+        before_backward(batch)
+                         called before every backward, with the microbatch
+                         it belongs to. a stage's backward comes after later
+                         microbatches' forwards, so anything a forward left
+                         behind for its backward has to be put back here:
+                         fsdp's gathered weights (prepare_backward), and
+                         per-batch state that activation checkpointing's
+                         re-run of the forward reads (context parallel's
+                         documents)
 
         returns the summed loss on the last stage, 0 on the others.
         """
@@ -292,8 +298,8 @@ class PP:
         self._before_last_backward = before_last_backward
         self._before_backward = before_backward
         self._next_batch, self._compute = next_batch, compute
-        # (stage input or None, stage output) of forwards awaiting backward
-        self._live: deque[tuple[torch.Tensor | None, torch.Tensor]] = deque()
+        # (stage input or None, stage output, microbatch) of forwards awaiting backward
+        self._live: deque[tuple[torch.Tensor | None, torch.Tensor, dict]] = deque()
         self._loss = None
         # drawn up front: its shape sizes the buffers activations (and their
         # grads) are received into, the same for every microbatch
@@ -402,11 +408,8 @@ class PP:
         batch = self._first_batch if self._first_batch is not None else self._next_batch()
         self._first_batch = None
         start = time.perf_counter()
-        if x is not None:
-            x.requires_grad_(True)
-            batch = {**batch, "inputs_embeds": x}
-        out = self._compute(batch)
-        self._live.append((x, out))
+        out = self._compute(batch if x is None else {**batch, "inputs_embeds": x.requires_grad_(True)})
+        self._live.append((x, out, batch))
         self.stats["compute"] += time.perf_counter() - start
         if self.is_last:
             loss = out.detach()
@@ -418,11 +421,11 @@ class PP:
         """backward of the oldest live forward; returns the grad of its input."""
         if self._backwards == self._m - 1 and self._before_last_backward is not None:
             self._before_last_backward()
+        x, out, batch = self._live.popleft()
         if self._before_backward is not None:
-            self._before_backward()
+            self._before_backward(batch)
         self._backwards += 1
         start = time.perf_counter()
-        x, out = self._live.popleft()
         if self.is_last:
             out.backward()
         else:
