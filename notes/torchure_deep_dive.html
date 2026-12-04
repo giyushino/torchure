@@ -2625,9 +2625,10 @@ only onto the stage count it was saved with; the assertion says so.</p>
 nothing. Each rank writes <code>.done{rank}of{world}</code> after its last file, and a step is
 complete when every rank's marker is there. No collective is needed, which is what allows
 saves to be asynchronous. <code>latest()</code> and <code>valid_step()</code> consider only
-complete steps, so a run that died mid-save falls back to the last whole checkpoint. Re-saving
-over an old step first removes this rank's markers. <code>prune(keep_last_n)</code> runs on
-rank 0 <em>before</em> the save and never touches incomplete directories (one may be another
+complete steps, so a run that died mid-save falls back to the last whole checkpoint. Saving over
+a complete step raises <code>FileExistsError</code>; to branch from an older step, copy it
+into a new run directory. <code>prune(keep_last_n)</code> runs on rank 0 before it commits
+the new step and never touches incomplete directories (one may be another
 rank's save in flight).</p>
 
 <h3 id="ckpt-async">11.4 Async save</h3>

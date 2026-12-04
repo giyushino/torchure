@@ -123,11 +123,16 @@ others.
 ## state and resume
 
 ```
-micro_index, credit carried into the current step,
+effective shuffle seed, micro_index, credit carried into the current step,
 per source: (epoch, window, pos), mix_text, shape (dp, G, b, seq_len)
 ```
 
-resume rebuilds the current step's plan from the credit and refetches one
+With `resume_dataloader: false`, streams start fresh but the mix schedule
+continues at the resumed optimizer step, with fresh rounding credit. New
+checkpoints record that stream's effective seed for later exact resumes.
+Older checkpoints without the seed use the configured seed.
+
+An exact resume rebuilds the current step's plan from the credit and refetches one
 window per source: O(window), not O(position). tested: resuming mid-step,
 on a step boundary and after an epoch wrap gives identical batches to an
 uninterrupted run. the trainer's held-batch mechanism (prefetcher) works as

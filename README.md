@@ -99,6 +99,9 @@ Each run is described by one JSON file. A few things to know:
   at startup with the reason.
 - **`eval` reports held-out loss during training**: `"eval": {"every": 500,
   "source": <a held-out dataset>}`.
+- **Complete checkpoints are immutable.** Resume from the latest step to
+  continue in place. To branch from an older step, copy that step to a new
+  run directory rather than overwriting a later checkpoint.
 - **`data` picks the training data.** Use either `source` (one dataset) or
   `mix` (a Python file of weighted sources, like `mixes/example_mix.py`).
 

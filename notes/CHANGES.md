@@ -402,6 +402,25 @@ against (p-1)/(m+p-1) (`configs/qwen3_dense_climbmix_pp_h100.json`;
   masking, and passes the same suites as qwen3. No pretrained weights:
   checkpoint import (M3) is not built. `configs/llama3_1b_climbmix.json`.
 
+## Checkpoint bug fixes (2026-12-04)
+
+- **Saving over a complete step now raises `FileExistsError`.** Previously,
+  rewriting a sharded step as unsharded left the old shard index beside the
+  new `model.pt`. Loading succeeded but returned the *old weights*. Resume
+  the latest step to continue in place. To branch from an older step, copy
+  that step into a new run directory. The fix prevents new overwrites; it
+  does not repair checkpoints already affected.
+- **Export and inference can read pipeline checkpoints.** They used to
+  look for `model.pt` even when the weights were saved as `pp0_model.pt`,
+  `pp1_model.pt`, etc. The checkpointer now discovers the saved stages and
+  assembles the full model. `tests/checkpointer.py` covers both the rejected
+  overwrite and reconstruction from two stages.
+- **A reshuffled data stream can be resumed exactly.** With
+  `resume_dataloader: false`, the stream starts fresh but the mix schedule
+  continues at the resumed optimizer step. New checkpoints save the effective
+  shuffle seed so the next exact resume reproduces the same batches
+  (`tests/mixture_loader.py`). Older checkpoints fall back to the config seed.
+
 ## Changed defaults
 
 None. `doc_mask`, `eval` and the cp / pp axes are all opt-in.

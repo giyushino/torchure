@@ -2314,9 +2314,9 @@ column-parallel weight is cut on dim 1 by `tp` first and on dim 0 by
 `commit(step)` writes this rank's `.done{rank}of{world}` marker after its
 last file. A step is complete once markers for every rank of some world
 size exist (`is_complete`); `latest()` ignores incomplete directories. No
-collective fences the save. When re-saving over an existing step directory,
-a rank first removes its own marker so the directory cannot read as complete
-while its files are being rewritten.
+collective fences the save. Once a step is complete, a new save at that
+step raises `FileExistsError` rather than mixing files from two layouts.
+To branch from an older step, copy it into a new run directory.
 
 ### 11.6 Async save
 
