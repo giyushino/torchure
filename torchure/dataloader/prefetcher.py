@@ -17,6 +17,9 @@ class CUDAPrefetcher:
     """
     copies batch N+1 to the gpu on a side stream while batch N computes.
     needs pin_memory=True on the dataloader, or the copy silently blocks.
+
+    on a cpu device (the trainer's test path) there is no copy and no
+    stream; it only holds the one batch ahead, so checkpoints look the same.
     """
     def __init__(
         self,
@@ -26,7 +29,7 @@ class CUDAPrefetcher:
     ):
         self.loader_iter = loader_iter
         self.device = device
-        self.stream = torch.cuda.Stream()
+        self.stream = torch.cuda.Stream() if device.type == "cuda" else None
         self.next_batch: dict[str, torch.Tensor] | None = None
         # first_batch: the held batch from a checkpoint; it goes out before
         # anything is pulled from the (already advanced) loader
@@ -36,7 +39,8 @@ class CUDAPrefetcher:
         """the batch pulled from the loader but not yet handed to training."""
         if self.next_batch is None:
             return {"next_batch": None}
-        torch.cuda.current_stream().wait_stream(self.stream)
+        if self.stream is not None:
+            torch.cuda.current_stream().wait_stream(self.stream)
         return {"next_batch": {k: v.cpu() for k, v in self.next_batch.items()}}
 
     def _preload(self, batch: dict[str, torch.Tensor] | None = None) -> None:
@@ -46,6 +50,9 @@ class CUDAPrefetcher:
             except StopIteration:
                 self.next_batch = None
                 return
+        if self.stream is None:
+            self.next_batch = batch
+            return
         with torch.cuda.stream(self.stream):
             self.next_batch = {
                 k: v.to(self.device, non_blocking=True) for k, v in batch.items()
@@ -57,10 +64,11 @@ class CUDAPrefetcher:
     def __next__(self) -> dict[str, torch.Tensor]:
         if self.next_batch is None:
             raise StopIteration
-        torch.cuda.current_stream().wait_stream(self.stream)
         batch = self.next_batch
-        # so the allocator doesn't free them while compute still uses them
-        for v in batch.values():
-            v.record_stream(torch.cuda.current_stream())
+        if self.stream is not None:
+            torch.cuda.current_stream().wait_stream(self.stream)
+            # so the allocator doesn't free them while compute still uses them
+            for v in batch.values():
+                v.record_stream(torch.cuda.current_stream())
         self._preload()
         return batch

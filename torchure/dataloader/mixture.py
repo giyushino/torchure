@@ -308,8 +308,8 @@ class MixtureLoader:
 
         tokenizer_name = data_cfg.get("tokenizer")
         if tokenizer is None and tokenizer_name is not None:
-            from tokenizers import Tokenizer
-            tokenizer = Tokenizer.from_pretrained(tokenizer_name)
+            from torchure.utils import load_tokenizer
+            tokenizer = load_tokenizer(tokenizer_name)
 
         def token(key: str) -> int | None:
             if tokenizer is None or data_cfg.get(key) is None:
