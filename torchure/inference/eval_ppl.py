@@ -21,6 +21,7 @@ import math
 import torch
 
 from torchure.dataloader.builder import build_dataloader
+from torchure.dataloader.prefetcher import move_batch
 from torchure.inference.common import load_config, load_model_and_tokenizer
 from torchure.objectives.builder import build_objective
 
@@ -38,6 +39,8 @@ def main() -> None:
     config = load_config(args.config)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, tokenizer = load_model_and_tokenizer(config, args.step, device)
+    if config["doc_mask"]:
+        model.doc_mask_eos = tokenizer.token_to_id(config["data"]["eos_token"])
 
     data_cfg = dict(config["data"])
     data_cfg["seed"] = data_cfg["seed"] + 1
@@ -53,24 +56,28 @@ def main() -> None:
     loader = build_dataloader(
         data_cfg, tokenizer, ignore_index, dp_rank=0, dp_size=1,
         total_steps=config["optimizer"]["scheduler"]["total_steps"],
+        vision=((model.image_size, model.num_image_tokens)
+                if model.num_image_tokens is not None else None),
     )
 
-    losses = []
+    total_nll, n_tokens = 0.0, 0
     it = iter(loader)
     with torch.no_grad():
         for i in range(args.num_batches):
-            batch = {k: v.to(device) for k, v in next(it).items()}
+            batch = move_batch(next(it), device)
             with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
                 loss = objective.compute_loss(model, batch).float()
-            losses.append(loss.item())
-            running = sum(losses) / len(losses)
-            print(f"batch {i + 1}/{args.num_batches} || {kind}={loss.item():.4f} "
+            n = objective.target_count(batch["labels"]).item()
+            value = loss.item()
+            n_tokens += n
+            total_nll += value * n
+            running = total_nll / max(n_tokens, 1)
+            print(f"batch {i + 1}/{args.num_batches} || {kind}={value:.4f} "
                   f"|| running avg {kind}={running:.4f} || running ppl={math.exp(running):.2f}")
 
-    avg_loss = sum(losses) / len(losses)
+    avg_loss = total_nll / max(n_tokens, 1)
     loader.close()
-    n_tokens = len(losses) * data_cfg["micro_batch_size"] * data_cfg["seq_len"]
-    print(f"\n{len(losses)} batches ({n_tokens} tokens) || avg {kind}={avg_loss:.4f} "
+    print(f"\n{args.num_batches} batches ({n_tokens} targets) || avg {kind}={avg_loss:.4f} "
           f"|| perplexity{' <=' if bound else '='}{math.exp(avg_loss):.2f}")
 
 

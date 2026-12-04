@@ -20,7 +20,7 @@ from torchure.core.mesh import Mesh, build_mesh
 from torchure.core.meta import materialize
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
-from torchure.dataloader.prefetcher import CUDAPrefetcher
+from torchure.dataloader.prefetcher import CUDAPrefetcher, move_batch
 from torchure.models.builder import build_model
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
@@ -243,8 +243,8 @@ class Trainer:
                 "perf/tps": tokens_per_step / step_time,
                 "perf/step_time": step_time,
                 "perf/peak_mem_gib": self._peak_mem_gib(),
-                # the schedule's mix at this step
-                **({f"mix/{name}": w for name, w in self.dataloader.weights(step).items()}
+                # The loader planned the just-completed step using its zero-based index.
+                **({f"mix/{name}": w for name, w in self.dataloader.weights(step - 1).items()}
                    if len(self.dataloader.names) > 1 else {}),
                 **extra,
             },
@@ -546,16 +546,20 @@ class Trainer:
         # shared by cp peers, which must draw the same noise for a row
         torch.manual_seed(self.seed + 1 + self.mesh.coordinate("dp"))
         loss = torch.zeros((), device=self.device)
-        batches = ({k: v.to(self.device) for k, v in batch.items()} for batch in self.eval_batches)
+        batches = (move_batch(batch, self.device) for batch in self.eval_batches)
+        count = torch.zeros((), device=self.device, dtype=torch.long)
         if self.pp is not None:
             # stage by stage; only the last stage has the loss
-            loss += self.pp.evaluate(batches, lambda batch: self._stage_forward(batch, 1.0)).float()
+            loss += self.pp.evaluate(batches, lambda batch: self._stage_forward(
+                batch, self._loss_weight(batch, count)
+            )).float()
             all_reduce(loss, self.mesh, "pp", "sum")
         else:
             for batch in batches:
                 with self._autocast():
-                    loss += self.objective.compute_loss(self.model, batch).float()
-        loss /= len(self.eval_batches)
+                    mean = self.objective.compute_loss(self.model, batch).float()
+                    loss += mean * self._loss_weight(batch, count)
+        loss *= self._token_correction(count)
         if self.parallelism == "fsdp":
             # no backward came to reshard the root unit
             self.parallel.reshard()
@@ -609,10 +613,6 @@ class Trainer:
     def checkpoint(self, step: int) -> None:
         # no barrier: each rank writes a done-marker after its files, and the
         # step is complete once every rank's marker exists
-        if self.rank == 0 and self.keep_last_n is not None:
-            # prune before saving: if this save dies, keep_last_n complete
-            # checkpoints are still there
-            self.checkpointer.prune(self.keep_last_n, keep=(step,))
         if self.tp is not None:
             # only the tp=0 peer's copy of a tp-replicated param is saved
             drift = self.tp.resync(self.model, self.optimizer)
@@ -646,6 +646,10 @@ class Trainer:
             # with the current data pass
             held = self.prefetcher.state_dict()
             self.checkpointer.save_prefetcher(held, step, dp_rank)
+        if self.rank == 0 and self.keep_last_n is not None:
+            # Only prune once the new step has accepted our writes, but before
+            # publishing it, so keep_last_n older complete saves survive.
+            self.checkpointer.prune(self.keep_last_n, keep=(step,))
         self.checkpointer.commit(step)
 
     def _on_sigterm(self, signum, frame) -> None:
@@ -717,10 +721,7 @@ class Trainer:
         )
         # each pipeline stage saved its own files; with a different stage
         # count now, every tensor is looked up across all of them
-        saved_pp = saved_mesh.get("pp", 1)
-        parts = None
-        if saved_pp != self.pp_size:
-            parts = [f"pp{stage}_" for stage in range(saved_pp)] if saved_pp > 1 else [""]
+        parts = self.checkpointer.parts_for(step, self.pp_size)
         layout = self._shard_layout()
         self.checkpointer.load_model(self.model, step, layout, parts=parts)
         self._resume_optimizer(step, layout, parts)
@@ -736,7 +737,7 @@ class Trainer:
             # a fresh shuffle, not the start of the run's own order again
             # (which the same seed would replay). it can still overlap what
             # the run already saw
-            self.dataloader.reseed(self.dataloader.seed + step)
+            self.dataloader.reseed(self.dataloader.seed + step, step)
         # each dp rank's own stream (older checkpoints: rank 0's, in
         # trainer.pt). a rank with none, after growing the mesh, keeps its seed
         rng = self.checkpointer.load_rng(step, dp_rank)
@@ -799,24 +800,45 @@ class Trainer:
     def _peak_mem_gib(self) -> float:
         return torch.cuda.max_memory_allocated() / 2**30 if self.on_cuda else 0.0
 
-    def micro_train_step(self) -> torch.Tensor:
+    def _tokens_per_micro(self) -> int:
+        return self.micro_batch_size * self.config["data"]["seq_len"]
+
+    def _loss_weight(
+        self, batch: dict[str, torch.Tensor], count: torch.Tensor | None
+    ) -> float | torch.Tensor:
+        if count is None:
+            return 1.0
+        valid = self.objective.target_count(batch["labels"])
+        count.add_(valid)
+        # Keep backward magnitudes comparable to an ordinary mean. The exact
+        # global denominator is only known after consuming the last microbatch.
+        return valid / self._tokens_per_micro()
+
+    def _token_correction(self, count: torch.Tensor) -> torch.Tensor:
+        if self.dp_size > 1:
+            all_reduce(count, self.mesh, "dp", "sum")
+        # DP already averaged gradients (and averages reported losses).
+        return self.dp_size * self._tokens_per_micro() / count.clamp_min(1)
+
+    def micro_train_step(self, count: torch.Tensor | None = None) -> torch.Tensor:
         batch = next(self.prefetcher)
         with self._autocast():
-            loss = self.objective.compute_loss(self.model, batch) / self.microbatches_per_step
+            loss = self.objective.compute_loss(self.model, batch) * (
+                self._loss_weight(batch, count) / self.microbatches_per_step
+            )
 
         loss.backward()
         return loss.detach()
 
-    def _stage_forward(self, batch: dict[str, torch.Tensor], scale: float | None = None) -> torch.Tensor:
+    def _stage_forward(
+        self, batch: dict[str, torch.Tensor], scale: float | torch.Tensor
+    ) -> torch.Tensor:
         """
         pipeline parallel: this stage's forward of one microbatch. the last
-        stage returns the loss, times `scale` (default: 1 / the step's
-        microbatches); the others their output activations (their final norm
+        stage returns the loss, times `scale`; the others their output activations (their final norm
         is an Identity). the previous stage's output arrives as
         batch["inputs_embeds"].
         """
-        if scale is None:
-            scale = 1 / self.microbatches_per_step
         with self._autocast():
             if self.pp.is_last:
                 return self.objective.compute_loss(self.model, batch) * scale
@@ -831,25 +853,42 @@ class Trainer:
     def _sync_on_last(self) -> None:
         self.parallel.requires_sync = True
 
+    def _before_stage_backward(self, batch: dict[str, torch.Tensor]) -> None:
+        """
+        pipeline parallel: a stage's backward of `batch` runs after later
+        microbatches' forwards, so what its forward left behind is put back.
+        """
+        if self.parallelism == "fsdp":
+            # the previous backward resharded the units a forward gathers
+            self.parallel.prepare_backward()
+        if self.cp is not None:
+            # activation checkpointing re-runs the ring, which masks by the
+            # documents of the last batch it was shown
+            self.cp.set_documents(batch["input_ids"])
+
     def train_step(self) -> dict[str, torch.Tensor]:
         loss = torch.zeros((), device=self.device)
+        # Packed text has a fixed count, so pays no extra kernel or collective.
+        count = (torch.zeros((), device=self.device, dtype=torch.long)
+                 if "labels" in self.dataloader.keys else None)
         self.parallel.requires_sync = False
         if self.pp is not None:
             # the schedule interleaves the microbatches' forwards and
             # backwards; only the step's last backward syncs grads
             loss += self.pp.step(
-                lambda: next(self.prefetcher), self._stage_forward,
+                lambda: next(self.prefetcher), lambda batch: self._stage_forward(
+                    batch, self._loss_weight(batch, count) / self.microbatches_per_step
+                ),
                 self.microbatches_per_step, before_last_backward=self._sync_on_last,
-                # fsdp: a stage's backwards don't each follow their own forward
-                before_backward=getattr(self.parallel, "prepare_backward", None),
+                before_backward=self._before_stage_backward,
             )
         else:
             for _ in range(self.microbatches_per_step - 1):
-                loss += self.micro_train_step()
+                loss += self.micro_train_step(count)
 
             # only the last microbatch syncs grads (fsdp ignores this flag)
             self.parallel.requires_sync = True
-            loss += self.micro_train_step()
+            loss += self.micro_train_step(count)
         self.parallel.sync()
         if self.pp is not None:
             # after parallel.sync(), as for tp
@@ -859,6 +898,11 @@ class Trainer:
             self.tp.sync()
         if self.ep is not None:
             self.ep.sync()
+        if count is not None:
+            correction = self.microbatches_per_step * self._token_correction(count)
+            grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+            torch._foreach_mul_(grads, correction)
+            loss *= correction
         grad_norm = clip_grad_norm(
             self.model.parameters(), self.mesh, self.max_norm,
             shard_dims_of=self._grad_shard_dims,
