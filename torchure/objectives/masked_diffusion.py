@@ -40,6 +40,9 @@ class MaskedDiffusionObjective:
         self.tp = None
         self.cp = None
 
+    def target_count(self, labels: torch.Tensor) -> torch.Tensor:
+        return (labels != self.ignore_index).sum()
+
     def noise(
         self, ids: torch.Tensor, labels: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -62,7 +65,7 @@ class MaskedDiffusionObjective:
             noised, targets, weights, labels = (
                 self.cp.local(x) for x in (noised, targets, weights, labels)
             )
-        num_tokens = (labels != self.ignore_index).sum().clamp_min(1)
+        num_tokens = self.target_count(labels)
 
         if self.fused_linear_ce:
             hidden = model(noised, return_final_hidden=True, **model_inputs(batch))
@@ -78,7 +81,7 @@ class MaskedDiffusionObjective:
                 self.ignore_index,
                 self.ce_chunk_size,
                 vocab_axis=self.tp.vocab_axis if self.tp is not None else None,
-                weights=weights * (num_masked / num_tokens),
+                weights=weights * (num_masked / num_tokens.clamp_min(1)),
             )
             if self.cp is not None:
                 loss = loss * self.cp.loss_scale(num_tokens)
@@ -89,4 +92,4 @@ class MaskedDiffusionObjective:
             logits.flatten(0, 1).float(), targets.flatten(),
             ignore_index=self.ignore_index, reduction="none",
         )
-        return (nll * weights.flatten()).sum() / num_tokens
+        return (nll * weights.flatten()).sum() / num_tokens.clamp_min(1)

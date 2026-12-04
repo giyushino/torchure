@@ -14,4 +14,6 @@ def cross_entropy_loss(
     B, S, V = logits.shape
     targets = torch.full_like(labels, ignore_index)
     targets[:, :-1] = labels[:, 1:]
-    return F.cross_entropy(logits.reshape(-1, V), targets.reshape(-1), ignore_index=ignore_index)
+    summed = F.cross_entropy(logits.reshape(-1, V), targets.reshape(-1),
+                             ignore_index=ignore_index, reduction="sum")
+    return summed / (targets != ignore_index).sum().clamp_min(1)

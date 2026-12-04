@@ -31,19 +31,25 @@ def _compiled(fn, device: torch.device):
     return _COMPILED[fn]
 
 
-# compiled on cuda, as is on cpu (see _compiled)
+def _chunk_stats(hidden, weight, labels, row_weight):
+    logits = (hidden @ weight.t()).float()
+    safe = labels.clamp_min(0).unsqueeze(1)
+    lse = torch.logsumexp(logits, dim=-1)
+    target = logits.gather(1, safe).squeeze(1)
+    return ((lse - target) * row_weight).sum(), logits, safe, lse, target
+
+
+def _chunk_loss(hidden, weight, labels, row_weight):
+    return _chunk_stats(hidden, weight, labels, row_weight)[0]
+
+
 def _chunk_fwd(
     hidden: torch.Tensor,      # (C, D) activation dtype (bf16 under autocast)
     weight: torch.Tensor,      # (V, D) pre-cast to hidden.dtype
     labels: torch.Tensor,      # (C,) long
     row_weight: torch.Tensor,  # (C,) fp32: the token's weight, 0 on ignored rows
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    logits = (hidden @ weight.t()).float()              # (C, V) fp32
-    safe = labels.clamp_min(0).unsqueeze(1)              # (C, 1) gather-safe
-
-    lse = torch.logsumexp(logits, dim=-1)                # (C,)
-    target = logits.gather(1, safe).squeeze(1)           # (C,)
-    loss_sum = ((lse - target) * row_weight).sum()       # fp32 scalar, sum-reduced
+    loss_sum, logits, safe, lse, target = _chunk_stats(hidden, weight, labels, row_weight)
 
     # d(loss_sum)/d(logits) = (softmax - onehot) * row weight. the softmax is
     # written straight in the activation dtype (no fp32 (C, V) buffer); the
@@ -179,7 +185,7 @@ def _vp_grads(logits, lse, target, row_weight, safe, owned, weight):
 
 class _VocabParallelFusedLinearCE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights):
+    def forward(ctx, hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights, loss_only):
         N, _ = hidden.shape
         w = weight.to(hidden.dtype)
         rows = weight.shape[0]
@@ -192,8 +198,9 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
         row_weight_all = _row_weights(labels, ignore_index, weights)
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=device)
-        grad_hidden = torch.empty_like(hidden)
-        grad_weight = _new_grad_weight(weight)
+        if not loss_only:
+            grad_hidden = torch.empty_like(hidden)
+            grad_weight = _new_grad_weight(weight)
 
         for s in range(0, N, chunk_size):
             e = min(s + chunk_size, N)
@@ -206,6 +213,10 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
             stats = _compiled(_vp_stats, device)(logits, row_max, safe, owned)
             all_reduce(stats, mesh, axis, "sum")
             lse = row_max + torch.log(stats[0])
+            if loss_only:
+                loss_sum += ((lse - stats[1]) * row_weight).sum()
+                del logits
+                continue
 
             chunk_loss, gh, grad_logits = _compiled(_vp_grads, device)(
                 logits, lse, stats[1], row_weight, safe, owned, w
@@ -222,15 +233,17 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
                 grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
             del logits, grad_logits
 
+        n_valid = valid_all.sum().clamp_min(1)
+        if loss_only:
+            return loss_sum / n_valid
         # each rank holds the part of grad_hidden that flows through its rows
         all_reduce(grad_hidden, mesh, axis, "sum")
 
-        n_valid = valid_all.sum().clamp_min(1)
         return _stash_grads(ctx, loss_sum, n_valid, grad_hidden, grad_weight)
 
     @staticmethod
     def backward(ctx, grad_out):
-        return (*_scaled_grads(ctx, grad_out), None, None, None, None, None, None)
+        return (*_scaled_grads(ctx, grad_out), None, None, None, None, None, None, None)
 
 
 def fused_linear_cross_entropy(
@@ -260,6 +273,16 @@ def fused_linear_cross_entropy(
     if vocab_axis is not None:
         mesh, axis = vocab_axis
         return _VocabParallelFusedLinearCE.apply(
-            hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights
+            hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights,
+            not torch.is_grad_enabled(),
         )
+    if not torch.is_grad_enabled():
+        w = weight.to(hidden.dtype)
+        row_weight = _row_weights(labels, ignore_index, weights)
+        loss_sum = hidden.new_zeros((), dtype=torch.float32)
+        chunk_loss = _compiled(_chunk_loss, hidden.device)
+        for start in range(0, len(labels), chunk_size):
+            rows = slice(start, start + chunk_size)
+            loss_sum += chunk_loss(hidden[rows], w, labels[rows], row_weight[rows])
+        return loss_sum / (labels != ignore_index).sum().clamp_min(1)
     return _FusedLinearCE.apply(hidden, weight, labels, ignore_index, chunk_size, weights)

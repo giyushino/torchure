@@ -34,6 +34,9 @@ class ARObjective:
         # then sees only this rank's tokens of each row
         self.cp = None
 
+    def target_count(self, labels: torch.Tensor) -> torch.Tensor:
+        return (labels[:, 1:] != self.ignore_index).sum()
+
     def compute_loss(self, model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         if self.fused_linear_ce:
             ids = batch["input_ids"]
