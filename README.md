@@ -4,9 +4,9 @@ A training stack for transformer language models, written in plain PyTorch.
 
 Most LLM training code builds on large frameworks: Megatron, DeepSpeed,
 Accelerate, or PyTorch's own `torch.distributed` sharding APIs. torchure
-implements those pieces itself: the device mesh, the collectives, and four
-kinds of parallelism (data, fully sharded data, tensor and expert). Each one
-is small enough to read, and each is tested against PyTorch's own version.
+implements those pieces itself: the device mesh, the collectives, and six
+kinds of parallelism (data, fully sharded data, tensor, context, expert and
+pipeline). Each one is small enough to read, and each is tested against PyTorch's own version.
 The only runtime dependencies are `torch`, `numpy`, `tokenizers` and
 `pyarrow`.
 
@@ -22,12 +22,12 @@ It's meant for:
 
 | | |
 |---|---|
-| **Models** | Qwen3 (dense), OLMo 3 (sliding-window attention), and a Kimi-style mixture-of-experts model with linear attention |
+| **Models** | Qwen3 (dense), Llama 3, OLMo 3 (sliding-window attention), and a Kimi-style mixture-of-experts model with linear attention |
 | **Experimental** | A masked-diffusion LM, a looped transformer, and a Qwen3 + SigLIP VLM (see [Configs](#configs) and `notes/EXPERIMENTAL_ARCHS.md`) |
-| **Parallelism** | DDP, FSDP (a from-scratch FSDP2), HSDP, tensor + sequence parallel, expert parallel, freely combined on one device mesh |
+| **Parallelism** | DDP, FSDP (a from-scratch FSDP2), HSDP, tensor + sequence parallel, context parallel (ring attention), expert parallel and pipeline parallel (GPipe, 1F1B), combined on one device mesh ([which combinations](#configs)) |
 | **Data** | Streams datasets straight from the Hugging Face Hub, HTTP or local disk (jsonl, parquet, pre-tokenized shards) and tokenizes on the fly, so there's no preprocessing step. Weighted mixes of several datasets whose weights can change over training |
-| **Training** | bf16, fused linear + cross-entropy loss, `torch.compile`, activation checkpointing, document masking, WSD/cosine schedules, optional wandb logging |
-| **Checkpoints** | Sharded and async. They resume on a *different* number of GPUs or a different layout, and a job that gets SIGTERM saves before it exits |
+| **Training** | bf16, fused linear + cross-entropy loss, `torch.compile`, activation checkpointing, document masking, WSD/cosine schedules, held-out loss during training, optional wandb logging |
+| **Checkpoints** | Sharded and async. They resume on a *different* number of GPUs or a different layout (including a different number of pipeline stages), and a job that gets SIGTERM saves before it exits |
 | **Inference** | Export any checkpoint to a single `state_dict`, measure perplexity, or run a simple text-continuation REPL |
 
 ## Quick start
@@ -84,9 +84,21 @@ Each run is described by one JSON file. A few things to know:
   `torchure/config.py` before anything is built. Unknown keys are errors, and
   optional keys get their defaults there.
 - **`mesh` picks the parallel layout.** Its axes are `dp_replicate`,
-  `dp_shard` (or just `dp`), `tp` (tensor parallel) and `ep` (expert parallel,
-  for MoE models). `"parallelism": "ddp"` or `"fsdp"` says how the data
-  parallel axes hold the model.
+  `dp_shard` (or just `dp`), `tp` (tensor parallel), `cp` (context parallel:
+  each sequence is split across ranks), `ep` (expert parallel, for MoE
+  models) and `pp` (pipeline parallel: the layers are split across ranks).
+  `"parallelism": "ddp"` or `"fsdp"` says how the data parallel axes hold
+  the model.
+- **Most combinations work.** DDP or FSDP combine with `tp`, `cp` and `pp`
+  in any mix (up to `pp` x `dp_shard` x `cp` x `tp`), and with `ep` plus
+  `tp` for the MoE model. `ep` does not combine with `cp` or `pp`: the MoE
+  model supports neither. Qwen3, Llama 3, OLMo 3 and the looped model
+  support `tp`, `cp` and `pp`; the VLM supports `pp` only. Context and
+  pipeline parallel are tested on CPU only so far: they have not been run
+  or measured on GPUs. A config that asks for something unsupported fails
+  at startup with the reason.
+- **`eval` reports held-out loss during training**: `"eval": {"every": 500,
+  "source": <a held-out dataset>}`.
 - **`data` picks the training data.** Use either `source` (one dataset) or
   `mix` (a Python file of weighted sources, like `mixes/example_mix.py`).
 
@@ -97,8 +109,11 @@ Starting points:
 | `qwen3_dense_climbmix.json` | Qwen3 0.6B, single GPU |
 | `qwen3_dense_climbmix_ddp.json` | the same, data parallel |
 | `qwen3_dense_climbmix_fsdp_h100.json` / `_hsdp_h100.json` / `_tp_h100.json` | FSDP, hybrid sharding, tensor parallel |
+| `qwen3_dense_climbmix_cp_h100.json` | FSDP + context parallel at sequence length 16384 (not yet run on GPUs) |
+| `qwen3_dense_climbmix_pp_h100.json` | pipeline parallel (2 stages) + DDP (not yet run on GPUs) |
 | `qwen3_dense_mix_smoke.json` | a two-dataset mix whose weights change over training |
 | `olmo3_7b_dolma.json` | OLMo 3 7B |
+| `llama3_1b_climbmix.json` | Llama 3 at the 3.2 1B shape (tied embeddings), trained from scratch with the Qwen tokenizer |
 | `kimi_k31_4b_climbmix_fsdp_ep.json` | 4B mixture-of-experts with FSDP + expert parallel |
 | `qwen3_diffusion_climbmix.json` | experimental: masked-diffusion LM, sampled with `torchure.inference.diffusion_generate` |
 | `looped_qwen3_climbmix.json` | experimental: looped transformer |
@@ -153,8 +168,9 @@ types, the MoE work, and the data loader design.
 ```
 torchure/
   core/          device mesh, collectives, a minimal DTensor, grad clipping
-  parallelism/   ddp, fsdp2, tensor parallel (+ comm overlap), expert parallel
-  models/        qwen3, olmo3, kimi_k31, looped, vlm, shared layers and moe
+  parallelism/   ddp, fsdp2, tensor parallel (+ comm overlap), context
+                 parallel, expert parallel, pipeline parallel
+  models/        qwen3, llama3, olmo3, kimi_k31, looped, vlm, shared layers and moe
   dataloader/    streaming sources, mixing, token shards, prefetch
   checkpoint/    sharded, async, reshardable checkpoints
   objectives/    autoregressive and masked-diffusion objectives
@@ -179,8 +195,13 @@ they don't need GPUs:
 ```bash
 uv run tests/fsdp2.py --world-size 4
 uv run tests/tensor_parallel.py
+uv run tests/context_parallel.py
 uv run tests/sharded_checkpoint.py
+uv run tests/trainer.py              # the trainer itself, every layout, on CPU
 ```
+
+On a machine with GPUs, prefix a test with `CUDA_VISIBLE_DEVICES=` to keep
+its worker processes off them.
 
 `.github/workflows/ci.yml` has the full list CI runs. `tests/fused_linear_ce.py`
 needs CUDA, so it isn't in CI. Lint with `uvx ruff@0.14.0 check .`.

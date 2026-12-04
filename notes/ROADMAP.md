@@ -46,6 +46,14 @@ or fsdp, vocab-parallel embedding with a parallel fused loss, sequence
 parallel, meta-device init. see the phase 4 status block. tp throughput,
 the batch-dim sp layout and comm overlap were measured 11/12 (TP_H100.md).
 
+**12/04:** context parallel (phase 5) and pipeline parallel (phase 7) landed,
+wired into the trainer and the config validator, with part of phase 8 (the
+golden 3d test, through the trainer). all of it is verified on cpu / gloo
+only: no gpu has run cp or pp yet, so their exit criteria that need
+hardware are still open. see the status blocks in phases 5, 7 and 8. the
+table and the debt list below were written 11/09; rows touched since are
+dated.
+
 the 7/30 overlap trace (DDP.md) sharpens what phase 2 is *for* on this
 hardware: at 8 gpus the grad all-reduce (442 ms/step) no longer fits inside the
 backward window (~350 ms), so 156 ms/step is exposed no matter how it is
@@ -61,9 +69,10 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
 | `core/grad_helper.py` | **done (phase 1.3).** `clip_grad_norm(params, mesh, max_norm, shard_dims=())` — placement-aware global grad-norm clip, returns the pre-clip norm for logging. local path matches `torch.nn.utils.clip_grad_norm_` and runs at memory-bandwidth limit (~10 ms / 2.1 GiB of grads, ~1.8% of a step); sharded path is what fsdp passes its shard axis to. tests in `tests/grad_helper.py` |
 | `parallelism/fsdp2.py` | **done (phase 2.2, 2.5).** per-param `Shard(0)` along `dp_shard`, hsdp when `dp_replicate > 1`. model-agnostic: the caller passes the unit modules (`units=model.blocks`), everything else is the root unit; fsdp reads no model attribute names. async gather with prefetch, reduce-scatter per microbatch, fp32 sharded masters + bf16 gathered buffers. uneven dims are zero-padded to equal shards. built from a meta-device model it allocates only this rank's shards (`finish_init()` after the model's init). hooks stand down for activation checkpointing's forward re-run. not done: dedicated comm stream, flat per-unit buffers. `tests/fsdp2.py` (gloo, in ci) |
 | `parallelism/tensor_parallel.py` | **done (phase 4).** model-agnostic engine: column linears `Shard(0)`, row linears `Shard(1)`, one forward and one backward collective per region, vocab-parallel embedding / head, sequence parallel, grads of shared params all_reduced in `sync()`. the model supplies the plan (`Qwen3.tp_plan`). composes with ddp or fsdp on the dp axes. builds from a meta model, so no rank holds full weights. `tests/tensor_parallel.py` (gloo, in ci) |
-| `parallelism/context_parallel.py` | not started (the empty stub was removed 11/19) |
-| models | qwen3 dense (0.6B validated, per-block compile, ~13k tps on A40, 73.5k global on 8x A40; 4x h100 nvl on cuda 13: 239k ddp, 245.5k fsdp micro 8 + bf16 reduce, 4B fsdp 50k — beats torchtitan, see TORCHTITAN_COMPARE.md); llama3 not started (M2; the empty stub was removed 11/19) |
-| trainer | single-gpu and dp through the same path (world_size=1 is not a special case). lifecycle build → parallelize → init → optimizer → data, so sharded init slots in without reordering. grad accumulation (`global_batch_size / (micro_batch_size × dp)` microbatches) and grad-norm clipping both land in `train_step`; `train_step` returns a metrics dict (loss, grad_norm). no eval loop, no metrics logger, `self.parallel` is DDP or FSDP behind one surface (`requires_sync`, `sync()`, `shard_dims`, `shard_dim_of`), so `train_step` and checkpointing never branch on the strategy. torch is seeded from `config.seed`: one shared seed through init, then a per-dp-rank stream (`seed + 1 + dp coord`) |
+| `parallelism/context_parallel.py` | **done on cpu (phase 5, 12/04).** ring attention over the cp axis with zigzag / contiguous layouts, global rope positions, sliding windows and document masking in the ring; composes with ddp / fsdp, tp and pp. model-agnostic (`cp_plan`: qwen3, llama3, olmo3, looped). kernel is plain matmul + softmax, not flash. never run on a gpu. `tests/context_parallel.py` (gloo, in ci) |
+| `parallelism/pipeline_parallel.py` | **done on cpu (phase 7, 12/04).** gpipe and 1f1b over the pp axis, tied embedding / head shared by the end stages, stages cut by block count or by cost; composes with ddp / fsdp, tp and cp. model-agnostic (`pp_plan`: qwen3, llama3, olmo3, looped, vlm). never run on a gpu, bubble not measured on one. `tests/pipeline_parallel.py` (gloo, in ci) |
+| models | qwen3 dense (0.6B validated, per-block compile, ~13k tps on A40, 73.5k global on 8x A40; 4x h100 nvl on cuda 13: 239k ddp, 245.5k fsdp micro 8 + bf16 reduce, 4B fsdp 50k — beats torchtitan, see TORCHTITAN_COMPARE.md); llama3 landed 12/04 (M2), cpu-tested only, no pretrained weights |
+| trainer | **12/04:** also runs on cpu (fp32, gloo) when there is no cuda, which is what `tests/trainer.py` and `tests/sigterm.py` (both in ci) launch; held-out eval every `eval.every` steps. the "no eval loop" below is out of date. single-gpu and dp through the same path (world_size=1 is not a special case). lifecycle build → parallelize → init → optimizer → data, so sharded init slots in without reordering. grad accumulation (`global_batch_size / (micro_batch_size × dp)` microbatches) and grad-norm clipping both land in `train_step`; `train_step` returns a metrics dict (loss, grad_norm). no eval loop, no metrics logger, `self.parallel` is DDP or FSDP behind one surface (`requires_sync`, `sync()`, `shard_dims`, `shard_dim_of`), so `train_step` and checkpointing never branch on the strategy. torch is seeded from `config.seed`: one shared seed through init, then a per-dp-rank stream (`seed + 1 + dp coord`) |
 | checkpointing | **done (phase 3; multi-axis layout 11/10).** shard layouts are a grid over one or more axes (dp_shard, tp), each piece a box of the full tensor, so any grid loads onto any other. per-step dirs, `resume: null \| "auto" \| <step>`, full state (model/optimizer/scheduler/dataloader/rng/config). sharded: one rank per shard writes `{model,optimizer}_shard{k}.pt`, load reshards any saved shard count onto the current layout (fsdp ↔ hsdp ↔ ddp) via mmap range reads. per-dp-rank dataloader and rng files. per-rank `.done{rank}of{world}` markers instead of a barrier. async by default (`checkpointing.async_save`): cpu snapshot, background-thread write. a mesh change needs `resume_dataloader: false`. the prefetcher's held batch is saved, so resume no longer skips one. SIGTERM → checkpoint at the next log point → exit (second SIGTERM kills). tests: `tests/checkpointer.py`, `tests/sharded_checkpoint.py` (both in ci) |
 | objectives | AR CE, with the chunked fused-linear-CE landed and wired into `ARObjective` (default on). backward scales the stashed grads in place — see DEV_LOG 7/27 |
 | dataloader | **one path (11/19)**, no torch DataLoader / hf `datasets`: `data.source` (one dataset) or `data.mix` (a python schedule, `mixes/*.py`). sources: raw jsonl (byte-range blocks split at newlines, no index), jsonl.zst/.gz (whole-file blocks), parquet (row-group blocks), all tokenized on fetch threads (or `data.workers` processes); image-caption parquet decoded the same way (uint8 pixels); optional pre-tokenized token shards (`tokenize_shards.py`). local / http / `hf://`, kept-alive connections + cached hub redirects. exact per-step counts, rank-disjoint blocks, O(1) resume. loader-only 5.9x the old hf path's text tok/s and 4.5x its coco images/s, first batch in seconds; end-to-end equal to the old path for text and the vlm (vlm with `data.workers`) — DATA_LOADING.md, DATA_MIXING.md, `tests/{data_sources,mixture_loader}.py` (ci). feeds the CUDA prefetcher. packing allows cross-document attention unless `doc_mask` is on (flex attention, qwen3 + olmo3; TORCHTITAN_COMPARE.md) |
@@ -89,8 +98,10 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
 - **a vlm config needs `data.workers`** (`qwen3_vl_coco.json` sets 8): on
   threads the vlm trains 15-30% slower from gil contention
   (DATA_LOADING.md). it could default on for caption sources.
-- **the SIGTERM stop is only checked at log points**, so the worst case
-  before the checkpoint starts is `log_every` steps. torchrun gives its
+- **the SIGTERM stop is checked every `checkpointing.stop_check_every`
+  steps (default: the log points)**, so the worst case before the
+  checkpoint starts is that many steps. each check is a host sync, which is
+  why it is not every step by default. torchrun gives its
   workers a fixed grace period after forwarding the signal before it
   SIGKILLs them; a large `log_every` × step time, or a slow save, can exceed it.
 - fixed: checkpoint done marker (per-rank `.done` markers; `latest()` skips a
@@ -110,17 +121,23 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
   all_gathers enqueued in different orders across ranks. see TP_H100.md.
 - **tp overlap ops are only tested in fp32 on cpu/gloo.** bf16 and real
   concurrency are only covered by the 11/12 gpu sweep (losses matched).
-- **tp replicas are never re-synced.** params replicated over tp (embedding,
-  block norms) stay equal only because peers compute identical grads from
-  identical inputs. a nondeterministic kernel would let them drift.
+- fixed 12/04: tp replicas are re-synced at every checkpoint (`TP.resync`:
+  params, buffers and adam state replicated over tp are overwritten with tp
+  coordinate 0's, the copy the checkpoint keeps; drift is printed). between
+  checkpoints they still stay equal only because peers compute identical
+  grads from identical inputs.
 - fixed 11/10: `tests/data_parallel.py`, `tests/grad_helper.py` and
   `tests/fsdp2.py` are in ci.
 - **sharded checkpointing at scale**: exercised at 0.6B on 2 gpus with compile
   and activation checkpointing on (SIGTERM mid-run, resume, loss matches the
   uninterrupted run). not yet on a shared filesystem across nodes.
-- **meta init, activation checkpointing and the SIGTERM path have no
-  committed tests**; they were checked with scratch scripts and the 0.6B
-  run. padded shards are covered by `tests/sharded_checkpoint.py`.
+- fixed 12/04: meta init, activation checkpointing and the SIGTERM path
+  are tested through the trainer on cpu (`tests/trainer.py`,
+  `tests/sigterm.py`, both in ci). padded shards are covered by
+  `tests/sharded_checkpoint.py`.
+- **cp and pp have only ever run on cpu / gloo** (12/04). on a gpu the
+  first things to check are bf16 through the ring's fp32 score matrix, the
+  async ring hop over nccl, and pp's p2p pairs over nccl.
 - **the benchmark numbers are boost-clock numbers.** throughput decays 2–3%
   over a run as the card power-caps (measured 7/30: `SwPowerCap` from step 0,
   clocks 1665 → 1590 MHz as it heats 70 → 79 °C). rounds 1–2 were 10–30 step
@@ -128,8 +145,9 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
   isn't one, and sequential A/B runs inherit each other's thermal state. see
   CHANGES.md 7/30 for the methodology fix; this also means some of the 8-gpu
   scaling gap in DDP.md is thermal, not comm.
-- **experimental archs (EXPERIMENTAL_ARCHS.md)**: `eval_ppl.py` reports a
-  meaningless number on a masked-diffusion checkpoint; the vlm's vision
+- **experimental archs (EXPERIMENTAL_ARCHS.md)**: (fixed 12/04: `eval_ppl.py`
+  reports the objective's nll bound for a masked-diffusion checkpoint.) the
+  vlm's vision
   tower is in fsdp's root unit and uncompiled; vlm + tp is unsupported. new
   models were only tested multi-rank on gloo/cpu.
 - fixed 7/27: norm weights were bf16 *parameters*, so AdamW's updates rounded
@@ -543,6 +561,42 @@ the comms.
   shard identically; loss is summed over local tokens then
   all_reduced("sum") over cp with the token count.
 
+**status (2026-12-04): landed, cpu only.**
+- `parallelism/context_parallel.py`: `CP(mesh, attention, positions, causal,
+  windows, doc_eos, layout)`. the model's `scaled_self_attention` is replaced
+  by the ring; K/V circulate with `ring_send_recv` (async, the next hop
+  flies while the current block computes), partial outputs merge by their
+  lse, backward turns the ring the other way.
+- **kernel**: option (3) of the list above, hand-written blockwise attention
+  with fp32 scores, for every model size. flash returns the lse as a
+  non-differentiable output, so using it needs a hand-written backward; not
+  built. this stores an (S_local x S_local) score matrix per head per ring
+  step, so a long-context run needs activation checkpointing and will be
+  slow.
+- **layouts**: zigzag for causal (default), contiguous for bidirectional
+  (the masked diffusion objective), `cp.layout` in the config.
+- **loss / grads**: cp ranks are data parallel over tokens. grads sync over
+  the `dp_cp` mesh axis, each rank's loss is scaled so the average over that
+  axis is the full-batch mean, fsdp's replicate axis is `dp_replicate_cp`.
+- **sliding windows** (olmo3) and **document masking** (`doc_mask: true`)
+  are applied by the ring on global positions; documents are found on the
+  full row, which every cp rank reads.
+- **models**: qwen3, llama3, looped qwen3, olmo3. kimi can't (kda is a recurrence
+  along the sequence, not attention over a set a ring can visit in any
+  order); the vlm doesn't yet (a rank holding part of a row can't tell
+  which image features its placeholders take).
+- verified on cpu (gloo, `tests/context_parallel.py`): hidden states, loss,
+  grads, activation checkpointing and 3 clipped adamw steps against one
+  process, for ddp and fsdp (incl. padded shards) x cp 2 and 4, bidirectional,
+  x tp with vocab / sequence parallel, and the three models; through the
+  trainer in `tests/trainer.py`.
+- exit criteria: (a) ✅ on cpu. (c) ✅ on cpu, engine and trainer level.
+  (b) **open**: needs gpus. `configs/qwen3_dense_climbmix_cp_h100.json` is
+  the run to try (fsdp 2 x cp 2, seq 16384, activation checkpointing on); it
+  has never been launched.
+- cp with pp ✅ on cpu, through the trainer (pp x ddp / fsdp x cp x tp).
+- not built: cp with ep (no moe model has a cp plan).
+
 **exit criteria:** (a) cp=2 matches single-gpu loss on identical data (fp32
 tiny model near-exact — this is the test that catches lse bugs); (b)
 demonstrated long-context run: seq_len ≥ 16k at 0.6B on 2×A40 that OOMs
@@ -595,11 +649,67 @@ build these things).
 - loss/metrics live on the last stage; broadcast scalars to rank 0 for
   logging.
 
+**status (2026-12-04): landed, cpu only.**
+- `parallelism/pipeline_parallel.py`: `PP(mesh, model, blocks, first, last,
+  hidden_dim, costs, schedule)`. what a stage doesn't hold becomes an
+  `nn.Identity` in place, so a stage's state_dict is a subset of the full
+  model's. gpipe and 1f1b (`pp.schedule`, default 1f1b); the microbatches
+  are the step's accumulation microbatches.
+- **tied embedding / head**: kept on both end stages, the two half grads
+  swapped and added in `pp.sync()`; counted once in the global grad norm.
+- **p2p**: `collective.send_recv`, one batched send + recv per exchange (two
+  blocking calls would deadlock in 1f1b's steady state).
+- **stage cut**: even by block count, or by cost when the plan gives
+  `costs` (the looped model: its core is one block that runs several times).
+- **models**: qwen3, llama3, olmo3 (untied), looped, vlm (vision tower and
+  projector on stage 0). kimi doesn't yet: with attn_res a block reads every earlier
+  block group's output, so a stage boundary would carry a list of
+  activations.
+- **checkpoints**: one set of files per stage (`pp{stage}_`). a stage's
+  state_dict is a subset of the full model's, so a checkpoint loads onto
+  any stage count or none; optimizer state is matched by param name.
+- **with fsdp**: `FSDP.prepare_backward()` before every backward (the root
+  unit, resharded by the previous backward, is gathered again). **with tp /
+  cp**: each stage builds its own tp / cp over the modules it holds, and the
+  wire carries the residual stream as they shard it.
+- **eval**: `PP.evaluate`, forward only.
+- verified on cpu (gloo, `tests/pipeline_parallel.py`): stage contents,
+  loss and grads of one step, activation checkpointing, 3 clipped adamw
+  steps and meta init against one process, for both schedules, pp 2 / 3 / 4,
+  fewer microbatches than stages, x ddp, with document masking, and the
+  models; through the trainer in `tests/trainer.py`, where pp x ddp / fsdp
+  x tp x cp layouts (up to 16 ranks) resume a ddp checkpoint and must log
+  its loss curve, and a pp checkpoint resumes onto ddp.
+- exit criteria: pp=2 gpipe + 1f1b matching one process ✅ on cpu; pp x dp
+  ✅ on cpu. the bubble is **open**: `tests/pipeline_parallel.py --bubble`
+  prints measured vs theory on cpu, but no number is recorded and none
+  exists for a gpu. `configs/qwen3_dense_climbmix_pp_h100.json` is the run.
+- not built: pp with ep (kimi has no pp plan), any objective but AR,
+  interleaved / virtual stages. pp x tp / cp / fsdp have no engine-level
+  (grad by grad) test, only the trainer's loss-curve one.
+
 **exit criteria:** pp=2 (GPipe then 1F1B) matches single-gpu loss;
 bubble-fraction measured and matching theory ((p−1)/(m+p−1)); pp × dp
 composes.
 
 ## phase 8: full composition + config schema
+
+**status (2026-12-04): partly done.**
+- the config keeps `mesh` + `parallelism` rather than one `"parallelism"`
+  block, and the trainer applies the engines in the fixed order pp -> tp ->
+  cp -> ep -> fsdp / ddp -> compile (`Trainer._build_model`).
+- `config.validate` holds the divisibility and composition rules. what it
+  still refuses: cp or pp with ep (kimi, the one moe model, has neither
+  plan), and pp with a non-AR objective. everything else composes: ddp /
+  fsdp x tp x cp x pp, and ddp / fsdp x tp x ep.
+- **golden 3d test** ✅ on cpu, at both levels: `tests/context_parallel.py`
+  (engines) and `tests/trainer.py` (the real entrypoint: fsdp dp_shard=2 x
+  cp=2 x tp=2 on 8 gloo ranks resumes a 2-rank ddp checkpoint and logs its
+  loss curve, with activation checkpointing and with document masking).
+  not run on 8 gpus.
+- the full 4d mesh, pp=2 x fsdp dp_shard=2 x cp=2 x tp=2 with document
+  masking on 16 gloo ranks, passes the same trainer test.
+- open: the compositions the validator refuses, and any of this on gpus.
 
 mostly integration and validation once phases 0–7 exist:
 
@@ -637,7 +747,10 @@ runs as a parallel track; each item unblocks or exercises a parallelism phase.
   cut points, moe modules. plans live *next to the parallelism code*, keyed
   by model name — models stay parallelism-agnostic, plans stay model-aware.
 
-**M2 — llama3 (fill the stub).** structurally qwen3 minus qk-norm, plus
+**M2 — llama3.** landed 12/04 (`models/llama3/llama3.py`): self-contained,
+tp / cp / pp plans, doc mask, `tie_embeddings` for the 3.2 shapes. the
+trainer and the engines needed no change for it. cpu-tested only. original
+plan: structurally qwen3 minus qk-norm, plus
 untied embeddings and different ffn sizing/rope base. its real job is proving
 M1 isn't qwen-shaped: no code in trainer/parallelism may mention a concrete
 model class. cheap once M1 exists.
@@ -657,12 +770,16 @@ block class shared; only the mlp swaps.
 any real finetune: KV cache in the attention module (the padded/mask path
 already exists), greedy/top-p sampler, a small eval loop (held-out val loss
 per N steps, rank-0 only at first, dp-sharded later). deliberately minimal —
-no serving ambitions.
+no serving ambitions. **12/04:** the eval loop landed (`eval.every /
+batches / source`, dp-sharded from the start, every layout but pp). the KV
+cache and a sampler beyond `inference/chat.py` have not.
 
 **M6 — masked-diffusion LM (DLLM).** **landed on `claude/experimental-arch`
 (11/19)**: `causal` flag, `objectives/masked_diffusion.py`, weighted fused
-loss, llada sampler. see EXPERIMENTAL_ARCHS.md; diffusion eval (ELBO) still
-owed. original plan: the objective abstraction in
+loss, llada sampler. see EXPERIMENTAL_ARCHS.md. diffusion eval, 12/04: the
+objective's nll bound on held-out data, in training (`eval`) and in
+`inference/eval_ppl.py`; one noise level per row per pass, so it is a noisy
+estimate, not an average over t. original plan: the objective abstraction in
 `torchure/objectives/` was built for this moment:
 - model: needs bidirectional attention — `is_causal=False` path through sdpa
   (the mask plumbing exists; add a `causal: bool` to the model config);

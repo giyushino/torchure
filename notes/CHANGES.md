@@ -313,7 +313,8 @@ on the h100 box with `--steps 60` (it now prints `steady tps`, the mean past
 - **torch 2.10+cu130 -> 2.14.1+cu132** (11/23), because b300s need cuda
   13.1+ and torch 2.10 has no cuda 13.2 build. on the h100 box 2.14.1+cu132
   was level with 2.10+cu130 (237.8k vs 238.9k, TORCHTITAN_COMPARE.md). the
-  cpu suite and `tests/fused_linear_ce.py` have not been run on it yet.
+  cpu suite passed on it 12/04 (round 4); `tests/fused_linear_ce.py` has not
+  been run on it yet.
 
 ## Opt-in (defaults unchanged)
 
@@ -332,3 +333,94 @@ on the h100 box with `--steps 60` (it now prints `steady tps`, the mean past
   can cost more than it saves on a single gpu.
 - moving the alloc-conf / tf32 setup out of `trainer.py`'s import: two
   entrypoints rely on it, and getting the order wrong costs memory or tps.
+
+
+---
+
+# Round 4 (2026-12-04): cp / pp landing, written without gpus, NOT yet measured
+
+Context parallel (`parallelism/context_parallel.py`) and pipeline parallel
+(`parallelism/pipeline_parallel.py`) are in the trainer and the config
+validator. Everything below passed the cpu suite on torch 2.14.1 (gloo);
+nothing here has run on a gpu, so there is no tps, memory or bubble number
+yet. Owed, in ROADMAP order: a seq >= 16k cp run that OOMs without cp
+(`configs/qwen3_dense_climbmix_cp_h100.json`), and pp's measured bubble
+against (p-1)/(m+p-1) (`configs/qwen3_dense_climbmix_pp_h100.json`;
+`tests/pipeline_parallel.py --bubble` is the cpu version).
+
+## New
+
+- **The trainer runs on cpu** when there is no cuda: fp32, no autocast, gloo.
+  It is a test path, not a way to train. `tests/trainer.py` uses it to run
+  every layout through `torchure.train.train`: each one resumes a 2-rank ddp
+  run's checkpoint on its own mesh and must log the same losses, up to the
+  roadmap's golden fsdp dp_shard=2 x cp=2 x tp=2 on 8 ranks, and pp x fsdp
+  x cp x tp on 16.
+  `tests/sigterm.py` runs on it too, so both are in ci.
+  `data.tokenizer` may be a local `tokenizer.json`.
+- **`doc_mask` under cp and pp.** Under cp the ring masks each K/V block by
+  document and rope gets per-document positions, both from the full row
+  (`CP.set_documents`); the model's own mask stays off. Under pp it only
+  needed the validator to stop refusing it.
+- **cp / pp plans beyond qwen3.** olmo3: cp (the ring applies each layer's
+  sliding window on global positions) and pp. looped qwen3: cp, and pp with
+  stages cut by cost (the core is one block that runs several times). vlm:
+  pp, with the vision tower and projector on stage 0. kimi (cp, pp) and the
+  vlm under cp refuse with the reason instead of training something else:
+  before this the vlm inherited qwen3's `cp_plan` and would have spliced the
+  wrong image features in silently.
+- **`eval`: held-out loss during training** (`eval.every`, `eval.batches`,
+  `eval.source`; off by default). The same batches every time, the rng
+  seeded for the pass and put back, so training is bit-for-bit what it would
+  be without it (checked for AR and masked diffusion). For masked diffusion
+  it is the objective's nll bound; `inference/eval_ppl.py` now reports that
+  bound too instead of a causal perplexity that meant nothing. Not under pp.
+- **tp replicas are re-synced at every checkpoint** (`TP.resync`): params,
+  buffers and adam state replicated over tp are overwritten with tp
+  coordinate 0's, which is the copy a checkpoint keeps, and any drift is
+  printed.
+- A resume may change the mesh and still restore the dataloader, as long as
+  the number of data ranks is the same (ddp <-> fsdp, adding tp or cp).
+- **pp composes with fsdp, tp and cp**, in any mix up to pp x fsdp x cp x
+  tp. What it took: fsdp gathers its kept-gathered units again before a
+  backward that doesn't follow its own forward (`FSDP.prepare_backward`,
+  called by the pipeline before every backward) and no longer prefetches a
+  unit the running backward is done with; the wire between stages carries
+  the residual stream as cp / sequence parallel shard it; a stage's tp plan
+  drops the modules it doesn't hold.
+- **pp checkpoints reshard**: saved with any stage count, loaded onto any
+  other or onto none. Optimizer state is found by param name, so it needs a
+  checkpoint written from now on (`param_names` in the optimizer file); an
+  older pp checkpoint still resumes onto its own stage count.
+- **eval under pp** (a forward-only pass, `PP.evaluate`).
+- **tp with ep** needed nothing but the validator's permission (kimi's tp
+  plan only shards the vocab). `tests/trainer.py` now also covers ep and
+  fsdp x ep through the trainer.
+- **llama3** (`models/llama3`, registry `llama3`, roadmap M2): pre-norm,
+  no qk-norm, untied head by default (`tie_embeddings` for the 3.2 shapes),
+  8.03B params at its defaults. It has tp, cp and pp plans and document
+  masking, and passes the same suites as qwen3. No pretrained weights:
+  checkpoint import (M3) is not built. `configs/llama3_1b_climbmix.json`.
+
+## Changed defaults
+
+None. `doc_mask`, `eval` and the cp / pp axes are all opt-in.
+
+## Checked on cpu, torch 2.14.1
+
+The whole ci list, plus `tests/placement.py` and `tests/dtensor.py`.
+`tests/fused_linear_ce.py` still needs cuda and was not run; the dense fused
+loss now has a cpu path (the trainer test goes through it), but the test
+itself builds bf16 cuda tensors.
+
+## Not done
+
+- cp or pp with ep: kimi, the only moe model, has neither plan (below).
+  pp with an objective other than AR. the validator refuses each.
+- kimi under cp or pp, the vlm under cp or tp.
+- a pp x tp / cp / fsdp engine-level test: those compositions are covered
+  through the trainer only (`tests/trainer.py`), against the ddp loss curve
+  to 4 decimals, not grad by grad.
+- cp's attention kernel is still plain matmul + softmax with an fp32
+  (S_local x S_local) score matrix per head per ring step: at seq 16k it
+  needs `activation_checkpointing`, and it will not be fast.
