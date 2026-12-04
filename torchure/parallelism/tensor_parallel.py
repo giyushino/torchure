@@ -402,6 +402,44 @@ class TP:
         for buf in model.buffers():
             broadcast(buf, self.mesh, self.dim, src=0)
 
+    def resync(self, model: nn.Module, optimizer: torch.optim.Optimizer | None = None) -> float:
+        """
+        make the tp peers' copies of everything NOT sharded over tp equal
+        again: params, buffers and (with `optimizer`) the optimizer state of
+        those params are overwritten with tp coordinate 0's.
+
+        the copies only stay equal because peers compute the same grads from
+        the same inputs; a nondeterministic kernel lets them drift apart. a
+        checkpoint keeps coordinate 0's copy alone, so the trainer calls this
+        before every save: what a resume would load is what every peer
+        already has.
+
+        returns the largest |difference| this rank's copies had from
+        coordinate 0's (0.0 on coordinate 0 itself, and normally everywhere).
+        """
+        if self.group_size == 1:
+            return 0.0
+        sharded = self._lookup()
+        tensors = []
+        for param in model.parameters():
+            if id(param) in sharded:
+                continue
+            tensors.append(param.data)
+            state = optimizer.state.get(param, {}) if optimizer is not None else {}
+            # in key order, the same on every peer
+            tensors += [
+                value for _, value in sorted(state.items())
+                if torch.is_tensor(value) and value.shape == param.shape
+            ]
+        tensors += list(model.buffers())
+        drift = 0.0
+        for tensor in tensors:
+            mine = tensor.clone()
+            broadcast(tensor, self.mesh, self.dim, src=0)
+            if tensor.numel() and tensor.is_floating_point():
+                drift = max(drift, float((tensor - mine).abs().max()))
+        return drift
+
     def _region_pre(self, module: nn.Module, args: tuple) -> tuple:
         return (_enter_region(args[0], self.mesh, self.dim, self._seq_dim), *args[1:])
 

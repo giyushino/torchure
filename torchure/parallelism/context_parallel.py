@@ -32,10 +32,21 @@ this file knows nothing about any model. the model's `cp_plan` names:
                 module(position_ids, ...)). CP rewrites the ids to the GLOBAL
                 positions of this rank's tokens
     causal      whether attention is causal
+    windows     optional, one per attention module: its sliding window (a
+                query sees the `window` most recent positions, itself
+                included) or None for full attention
 
 data: all cp ranks of a dp cell read the same batch (the dataloader is keyed
 by the dp coordinate, which doesn't include cp) and keep their tokens with
 `cp.local(ids)`. labels are shifted on the full row first, then sliced.
+
+document masking (`doc_eos`): each token attends only to earlier tokens of
+its own document and positions restart per document, as models/layers.py
+doc_mask does on one process. documents are found on the FULL row, which
+every cp rank reads anyway: `set_documents(ids)` before the forward. the
+ring then masks each K/V block by document as well, and the position hook
+hands rope this rank's per-document positions. the model's own doc mask
+stays off (it would only see this rank's tokens).
 
 loss and grads: cp ranks are data parallel over TOKENS. a rank's loss covers
 its own tokens, and its grads are a partial sum of the row's grads. so the
@@ -57,6 +68,7 @@ tests: uv run tests/context_parallel.py  (gloo/cpu, no gpus needed)
 """
 
 from collections.abc import Iterable
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -120,7 +132,8 @@ def _block_attention(
     """
     attention of Q (B, H, Sq, D) over ONE K/V block (B, Hkv, Sk, D), as
     (output, lse): the softmax is normalized within the block, and lse (B, H,
-    Sq), fp32, is the log of its denominator. mask (Sq, Sk) bool, True = attend.
+    Sq), fp32, is the log of its denominator. mask (Sq, Sk) or (B, 1, Sq, Sk)
+    bool, True = attend.
     """
     groups = Q.shape[1] // K.shape[1]
     if groups > 1:
@@ -142,6 +155,7 @@ class CP:
     """
     usage:
         cp = CP(mesh, **model.cp_plan())
+        cp.set_documents(ids)                # only matters with doc_eos set
         ids, labels = cp.local(ids), cp.local(shifted_labels)
         loss = mean_loss_over_local_tokens * cp.loss_scale(num_local_tokens)
         loss.backward(); parallel.sync()     # over the dp_cp axis
@@ -158,6 +172,8 @@ class CP:
         causal: bool = True,
         dim: str = "cp",
         layout: str | None = None,
+        windows: Iterable[int | None] | None = None,
+        doc_eos: int | None = None,
     ):
         self.mesh = mesh
         self.dim = dim
@@ -168,13 +184,26 @@ class CP:
         assert self.layout in LAYOUTS, f"cp layout {self.layout!r}: expected one of {LAYOUTS}"
         # (local seq len, coordinate, device) -> global positions
         self._index: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+        # document masking: the eos id documents end at, and for the rows of
+        # the last set_documents() call, each token's document number (B, S,
+        # full rows) and this rank's tokens' positions within their document
+        assert doc_eos is None or causal, "document masking needs causal attention"
+        self.doc_eos = doc_eos
+        self._doc: torch.Tensor | None = None
+        self._doc_positions: torch.Tensor | None = None
         if self.group_size == 1:
             return
-        for module in attention:
+        attention = list(attention)
+        windows = [None] * len(attention) if windows is None else list(windows)
+        assert len(windows) == len(attention), (
+            f"cp plan: {len(windows)} windows for {len(attention)} attention modules"
+        )
+        assert causal or all(w is None for w in windows), "a sliding window needs causal attention"
+        for module, window in zip(attention, windows, strict=True):
             assert hasattr(module, "scaled_self_attention"), (
                 f"{type(module).__name__} has no scaled_self_attention to replace"
             )
-            module.scaled_self_attention = self._ring_attention
+            module.scaled_self_attention = partial(self._ring_attention, window=window)
         for module in positions:
             module.register_forward_pre_hook(self._positions_pre, with_kwargs=True)
 
@@ -198,6 +227,22 @@ class CP:
         )
         return x.index_select(dim, self.index(seq_len // self.group_size, x.device))
 
+    def set_documents(self, ids: torch.Tensor) -> None:
+        """
+        call with each batch's FULL rows (B, S) before the model runs on
+        `local(ids)`. with `doc_eos` set it records where the documents are
+        (a document ends at, and includes, an eos); otherwise a no-op.
+        """
+        if self.doc_eos is None or self.group_size == 1:
+            return
+        B, S = ids.shape
+        starts = torch.ones_like(ids, dtype=torch.bool)
+        starts[:, 1:] = ids[:, :-1] == self.doc_eos
+        idx = torch.arange(S, device=ids.device).expand(B, S)
+        positions = idx - torch.where(starts, idx, 0).cummax(dim=1).values
+        self._doc = starts.cumsum(dim=1)
+        self._doc_positions = positions[:, self.index(S // self.group_size, ids.device)]
+
     def loss_scale(self, count: torch.Tensor) -> torch.Tensor:
         """
         what to multiply this rank's mean loss over its `count` local tokens
@@ -212,19 +257,33 @@ class CP:
     def _positions_pre(self, module: nn.Module, args: tuple, kwargs: dict):
         position_ids = args[0]
         assert kwargs.get("cacheable", False), (
-            "context parallel needs plain arange positions: no padding mask, no doc mask"
+            "context parallel needs plain arange positions from the model: no padding "
+            "mask, and document masking through CP(doc_eos=...), not the model's own"
         )
+        if self.doc_eos is not None:
+            assert self._doc_positions is not None and (
+                self._doc_positions.shape == position_ids.shape
+            ), "document masking under cp: call cp.set_documents(full ids) before the forward"
+            # they change every batch
+            return (self._doc_positions, *args[1:]), {**kwargs, "cacheable": False}
         index = self.index(position_ids.shape[1], position_ids.device)
         return (index[position_ids], *args[1:]), kwargs
 
     @torch.compiler.disable
-    def _ring_attention(self, Q, K, V, attention_mask=None):
+    def _ring_attention(self, Q, K, V, attention_mask=None, window: int | None = None):
         assert attention_mask is None, (
             "context parallel doesn't support attention masks (padding, doc mask)"
         )
         g, mesh, axis = self.group_size, self.mesh, self.dim
         local_len, device = Q.shape[-2], Q.device
         q_pos = self.index(local_len, device)
+
+        q_doc = None
+        if self.doc_eos is not None:
+            assert self._doc is not None and self._doc.shape == (Q.shape[0], local_len * g), (
+                "document masking under cp: call cp.set_documents(full ids) before the forward"
+            )
+            q_doc = self._doc[:, q_pos]
 
         kv = torch.stack((K, V))
         outs, lses = [], []
@@ -238,6 +297,12 @@ class CP:
                 # after `step` hops this rank holds the block of coord - step
                 k_pos = self.index(local_len, device, (self.coord - step) % g)
                 mask = q_pos[:, None] >= k_pos[None, :]
+                if window is not None:
+                    mask &= (q_pos[:, None] - k_pos[None, :]) < window
+                if q_doc is not None:
+                    # (B, 1, Sq, Sk): same document, per row
+                    same = q_doc[:, :, None] == self._doc[:, k_pos][:, None, :]
+                    mask = mask[None, None] & same[:, None]
             out, lse = _block_attention(Q, kv[0], kv[1], mask)
             outs.append(out)
             lses.append(lse)

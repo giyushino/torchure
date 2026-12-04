@@ -27,6 +27,9 @@ this file knows nothing about any model. the model's `pp_plan` names:
     first        attributes of the model only stage 0 runs (the embedding)
     last         attributes only the last stage runs (final norm, head)
     hidden_dim   width of the activations passed between stages
+    costs        optional, one relative cost per block, when blocks are not
+                 equally expensive (a looped core runs its layers several
+                 times). stages are then cut to even out their cost
 
 what a stage doesn't own is replaced by an nn.Identity (`Absent`), in place: indices and
 names stay what they were, so a stage's state_dict is a subset of the full
@@ -60,9 +63,10 @@ usage:
 tests: uv run tests/pipeline_parallel.py  (gloo/cpu, no gpus needed)
 """
 
+import functools
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import torch
 import torch.nn as nn
@@ -72,12 +76,56 @@ from torchure.core.collective import MeshLike, send_recv
 SCHEDULES = ("gpipe", "1f1b")
 
 
-def stage_blocks(num_blocks: int, stages: int, stage: int) -> range:
-    """the block indices stage `stage` of `stages` holds: contiguous, sizes within one."""
+def stage_blocks(
+    num_blocks: int, stages: int, stage: int, costs: Sequence[float] | None = None
+) -> range:
+    """
+    the block indices stage `stage` of `stages` holds: contiguous, and sizes
+    within one. with `costs` (one per block) the cut instead minimizes the
+    most expensive stage's cost, then how uneven the stages are.
+    """
     assert num_blocks >= stages, f"pp={stages} needs at least {stages} blocks, got {num_blocks}"
-    base, extra = divmod(num_blocks, stages)
-    start = stage * base + min(stage, extra)
-    return range(start, start + base + (stage < extra))
+    if costs is None:
+        base, extra = divmod(num_blocks, stages)
+        start = stage * base + min(stage, extra)
+        return range(start, start + base + (stage < extra))
+    assert len(costs) == num_blocks, f"{len(costs)} costs for {num_blocks} blocks"
+    bounds = _balanced_cuts(tuple(float(c) for c in costs), stages)
+    return range(bounds[stage], bounds[stage + 1])
+
+
+@functools.cache
+def _balanced_cuts(costs: tuple[float, ...], stages: int) -> tuple[int, ...]:
+    """
+    stage boundaries (stages + 1 of them) of the contiguous split of `costs`
+    into `stages` non-empty runs with the smallest maximum run cost; among
+    those, the smallest sum of squared run costs. deterministic, so every
+    rank computes the same cut.
+    """
+    n = len(costs)
+    prefix = [0.0]
+    for c in costs:
+        prefix.append(prefix[-1] + c)
+
+    def split(objective) -> tuple[float, tuple[int, ...]]:
+        # best[s][i]: (value, cuts) for the first i blocks in s runs
+        best: list[dict[int, tuple[float, tuple[int, ...]]]] = [{0: (0.0, (0,))}]
+        for s in range(1, stages + 1):
+            row = {}
+            for i in range(s, n - (stages - s) + 1):
+                options = [
+                    (objective(value, prefix[i] - prefix[j]), (*cuts, i))
+                    for j, (value, cuts) in best[s - 1].items() if j < i
+                ]
+                options = [o for o in options if o[0] is not None]
+                if options:
+                    row[i] = min(options)
+            best.append(row)
+        return best[stages][n]
+
+    limit, _ = split(lambda value, run: max(value, run))
+    _, cuts = split(lambda value, run: value + run * run if run <= limit else None)
+    return cuts
 
 
 class Absent(nn.Identity):
@@ -99,6 +147,8 @@ class PP:
         dim: str = "pp",
         schedule: str = "1f1b",
         act_dtype: torch.dtype = torch.float32,
+        costs: Sequence[float] | None = None,
+        wire_shape: Callable[[tuple[int, int]], tuple[int, int]] | None = None,
     ):
         assert schedule in SCHEDULES, f"pp schedule {schedule!r}: expected one of {SCHEDULES}"
         self.mesh = mesh
@@ -113,6 +163,10 @@ class PP:
         # dtype of the activations (and their grads) on the wire: the
         # autocast dtype when the forward runs under autocast
         self.act_dtype = act_dtype
+        # (batch, seq) of the activations between stages, given the ids'.
+        # the ids' own by default; smaller when something else shards the
+        # residual stream (context parallel, tp's sequence parallel)
+        self.wire_shape = wire_shape
         # seconds this rank spent computing vs blocked on a neighbour, since
         # reset_stats(): the measured bubble
         self.stats = {"compute": 0.0, "wait": 0.0}
@@ -137,7 +191,7 @@ class PP:
                         if id(param) in first_ids and shared:
                             self._tied.append((sub, name))
 
-        owned = stage_blocks(len(blocks), self.stages, self.stage)
+        owned = stage_blocks(len(blocks), self.stages, self.stage, costs)
         self.block_range = owned
         for index in range(len(blocks)):
             if index not in owned:
@@ -210,6 +264,7 @@ class PP:
         compute: Callable[[dict[str, torch.Tensor]], torch.Tensor],
         num_microbatches: int,
         before_last_backward: Callable[[], None] | None = None,
+        before_backward: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """
         forward and backward of `num_microbatches` microbatches through this
@@ -225,6 +280,9 @@ class PP:
         before_last_backward()
                          called before the step's final backward (ddp:
                          requires_sync = True)
+        before_backward()
+                         called before every backward (fsdp:
+                         prepare_backward)
 
         returns the summed loss on the last stage, 0 on the others.
         """
@@ -232,6 +290,7 @@ class PP:
         self._m = m
         self._backwards = 0
         self._before_last_backward = before_last_backward
+        self._before_backward = before_backward
         self._next_batch, self._compute = next_batch, compute
         # (stage input or None, stage output) of forwards awaiting backward
         self._live: deque[tuple[torch.Tensor | None, torch.Tensor]] = deque()
@@ -239,9 +298,7 @@ class PP:
         # drawn up front: its shape sizes the buffers activations (and their
         # grads) are received into, the same for every microbatch
         self._first_batch = next_batch()
-        ids = self._first_batch["input_ids"]
-        self._act_shape = (*ids.shape, self.hidden_dim)
-        self._act_device = ids.device
+        self._set_wire(self._first_batch["input_ids"])
 
         if self.schedule == "gpipe":
             for _ in range(m):
@@ -270,8 +327,41 @@ class PP:
 
         assert not self._live, "pp schedule left a forward without its backward"
         loss = self._loss
-        self._next_batch = self._compute = self._before_last_backward = self._loss = None
+        self._next_batch = self._compute = self._loss = None
+        self._before_last_backward = self._before_backward = None
         return loss if loss is not None else torch.zeros((), device=self._act_device)
+
+    def _set_wire(self, ids: torch.Tensor) -> None:
+        batch_seq = tuple(ids.shape)
+        if self.wire_shape is not None:
+            batch_seq = tuple(self.wire_shape(batch_seq))
+        self._act_shape = (*batch_seq, self.hidden_dim)
+        self._act_device = ids.device
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        batches: Iterable[dict[str, torch.Tensor]],
+        compute: Callable[[dict[str, torch.Tensor]], torch.Tensor],
+    ) -> torch.Tensor:
+        """
+        forward only: each of `batches` through this stage, one at a time, no
+        backward. `compute` as for step(), except that the last stage's loss
+        is not divided by anything. returns the summed loss on the last
+        stage, 0 on the others. every stage must be given the same batches.
+        """
+        total = None
+        for batch in batches:
+            self._set_wire(batch["input_ids"])
+            x = self._comm(recv_prev=not self.is_first)
+            if x is not None:
+                batch = {**batch, "inputs_embeds": x}
+            out = compute(batch)
+            if self.is_last:
+                total = out if total is None else total + out
+            else:
+                self._comm(send_next=out)
+        return total if total is not None else torch.zeros((), device=self._act_device)
 
     def _comm(self, send_next=None, send_prev=None, recv_prev=False, recv_next=False):
         """
@@ -328,6 +418,8 @@ class PP:
         """backward of the oldest live forward; returns the grad of its input."""
         if self._backwards == self._m - 1 and self._before_last_backward is not None:
             self._before_last_backward()
+        if self._before_backward is not None:
+            self._before_backward()
         self._backwards += 1
         start = time.perf_counter()
         x, out = self._live.popleft()

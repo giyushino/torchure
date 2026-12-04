@@ -32,6 +32,11 @@ the head weight).
 - activation checkpointing re-runs a unit's forward inside its backward.
   the forward hooks skip that re-run: resharding there would free weights
   the backward is about to read.
+- pipeline parallel runs several forwards of a stage before their
+  backwards. forwards and backwards of different microbatches may
+  interleave freely (weights don't change within a step, so a re-gather
+  restores what a saved graph expects), given `prepare_backward()` before
+  each backward.
 - missing grads: a unit reduces its grads once every param has one. a param
   that gets none (an moe expert no token picked) is reduced as zeros once
   the backward has moved on, so the unit never waits forever and every rank
@@ -426,7 +431,8 @@ class FSDP:
             if unit.index == 0:
                 # a new forward: the previous backward (if any) is over
                 self._close_backward()
-            if not self._order_checked:
+            if not self._order_checked and unit.index not in self._exec_order:
+                # (a pipeline stage runs several forwards before a backward)
                 self._exec_order.append(unit.index)
             self._wait_gather(unit)
             # prefetch: the next units' gathers run while this unit computes
@@ -456,7 +462,10 @@ class FSDP:
             self._open.append(unit)
             self._wait_gather(unit)
             for prv in self._neighbours(unit.index, forward=False):
-                self._start_gather(prv)
+                # not one this backward is already done with (a pipeline
+                # stage whose root holds only the head: its grads come first)
+                if prv.index not in self._fired:
+                    self._start_gather(prv)
 
         return hook
 
@@ -612,6 +621,24 @@ class FSDP:
         """`param`'s true unsharded shape (its local shard may be padded)."""
         entry = self._by_param.get(id(param))
         return tuple(param.shape) if entry is None else entry[1].full_shape
+
+    def prepare_backward(self) -> None:
+        """
+        call before a backward that does not directly follow its own forward
+        (pipeline parallel: a stage runs several forwards, then their
+        backwards). the previous backward resharded every unit; the ones
+        with no backward-pre hook of their own (the root, and every unit when
+        reshard_after_forward is off) rely on a forward to gather them
+        again, so they are gathered here. a no-op when they still are.
+        """
+        if self.group_size == 1:
+            return
+        self._close_backward()
+        kept = [unit for unit in self._units if not unit.reshard_after_forward]
+        for unit in kept:
+            self._start_gather(unit)
+        for unit in kept:
+            self._wait_gather(unit)
 
     def reshard(self) -> None:
         """
