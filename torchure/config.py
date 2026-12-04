@@ -112,6 +112,11 @@ SCHEMA = {
         # steps between checks for a SIGTERM; null = log_every
         "stop_check_every": None,
     },
+    # held-out loss during training: every `every` steps (null = off), the
+    # objective's loss on `batches` microbatches per data rank from `source`
+    # (same forms as data.source), the same batches every time. for the
+    # masked diffusion objective that is its nll bound, with fixed noise
+    "eval": {"every": None, "batches": 8, "source": None},
     "wandb": {"enabled": False, "project": "torchure", "entity": None},
 }
 
@@ -254,6 +259,13 @@ def _check_values(config: dict) -> None:
            f"checkpointing.keep_last_n {ckpt['keep_last_n']}: expected null or >= 1")
     expect(ckpt["stop_check_every"] is None or ckpt["stop_check_every"] >= 1,
            "checkpointing.stop_check_every: expected null or >= 1")
+    ev = config["eval"]
+    expect(ev["every"] is None or (isinstance(ev["every"], int) and ev["every"] >= 1),
+           f"eval.every {ev['every']!r}: expected null or a step count >= 1")
+    expect(isinstance(ev["batches"], int) and ev["batches"] >= 1, "eval.batches: expected >= 1")
+    expect(ev["every"] is None or isinstance(ev["source"], (str, dict)),
+           "eval.every needs eval.source: a held-out dataset (a location string or an "
+           "object with `path`), not the training data")
     data = config["data"]
     expect((data["source"] is None) != (data["mix"] is None),
            "data needs exactly one of `source` (one dataset) or `mix` (a mix script)")
@@ -290,11 +302,9 @@ def validate(config: dict, world_size: int) -> None:
     cp, pp = mesh.get("cp", 1), mesh.get("pp", 1)
     expect(config["parallelism"] != "fsdp" or mesh.get("dp_shard", 1) > 1,
            "parallelism 'fsdp' needs mesh.dp_shard > 1; use 'ddp' for pure replication")
-    expect(tp == 1 or ep == 1, "tensor parallel together with expert parallel is not supported yet")
     expect(cp == 1 or ep == 1, "context parallel together with expert parallel is not supported yet")
     model_cfg = config["model"]["config"]
     if cp > 1:
-        expect(not config["doc_mask"], "context parallel doesn't support doc_mask")
         layout = config["cp"]["layout"] or ("zigzag" if model_cfg.get("causal", True) else "contiguous")
         chunks = 2 * cp if layout == "zigzag" else cp
         seq_len = config["data"]["seq_len"]
@@ -306,17 +316,11 @@ def validate(config: dict, world_size: int) -> None:
                    f"sequence parallel under cp needs data.seq_len / cp = {seq_len // cp} "
                    f"divisible by tp {tp}")
     if pp > 1:
-        # the pipeline is built for the dense ddp path first; each of these
-        # is a composition nobody has run
-        expect(tp == 1 and cp == 1 and ep == 1,
-               "pipeline parallel together with tp / cp / ep is not supported yet")
-        expect(config["parallelism"] == "ddp",
-               "pipeline parallel needs parallelism 'ddp': fsdp assumes each backward "
-               "follows its own forward, and a pipeline stage runs several forwards first")
+        # no moe model has a pipeline plan
+        expect(ep == 1, "pipeline parallel together with expert parallel is not supported yet")
         expect(config["objective"]["name"] == "AR",
                "pipeline parallel supports the AR objective only (the first and last stage "
                "would each need the same noised inputs)")
-        expect(not config["doc_mask"], "pipeline parallel doesn't support doc_mask")
         layers = model_cfg.get("num_layers")
         expect(layers is None or layers >= pp,
                f"mesh.pp {pp} needs at least {pp} model layers, got {layers}")

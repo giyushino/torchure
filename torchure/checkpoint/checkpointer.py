@@ -28,7 +28,13 @@ optimizer state follows its param: a state tensor shaped like the param
 
 pipeline parallel: the stages hold different params, so each is its own
 checkpoint in the same step dir (`part="pp{stage}_"` prefixes its model and
-optimizer files) and resumes only onto the same stage count.
+optimizer files). a stage's state_dict is a subset of the full model's, under
+the same names, so a checkpoint saved with one stage count loads onto
+another (or onto none): pass load_* the `parts` it was saved with, and each
+tensor is read from whichever part holds it. optimizer state is keyed by
+position, which differs between stages, so save_optimizer also records each
+param's names (`param_names`); a checkpoint without them only resumes onto
+the stage count it was saved with.
 
 completion: `commit(step)` writes this rank's `.done{rank}of{world}` marker
 after its last file. a step is complete once every rank's marker is there,
@@ -229,6 +235,14 @@ def _legacy_meta(meta: dict, shards: list[dict], pick_of) -> dict:
     return out
 
 
+def _param_names(model: nn.Module, params: list[nn.Parameter]) -> list[list[str]]:
+    """every state_dict name of each of `params` (a tied weight has two), in order."""
+    names: dict[int, list[str]] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        names.setdefault(id(param), []).append(name)
+    return [names.get(id(param), []) for param in params]
+
+
 def _snapshot(obj):
     """a cpu copy of `obj` that later training steps can't mutate."""
     if torch.is_tensor(obj):
@@ -254,7 +268,7 @@ class Checkpointer:
     ):
         # prefix of this rank's model / optimizer files. pipeline parallel:
         # each stage holds different params, so each writes its own set
-        # ("pp1_model.pt", ...); a stage only ever loads its own
+        # ("pp1_model.pt", ...)
         self.part = part
         self.checkpoint_save_path = checkpoint_save_path
         self.rank = rank
@@ -413,11 +427,15 @@ class Checkpointer:
         self._save_shard(model.state_dict(), step, f"{self.part}model", layout, meta)
 
     def save_optimizer(
-        self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED
+        self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED,
+        model: nn.Module | None = None,
     ) -> None:
+        """`model`: the optimizer's model, to record each param's names (see load_optimizer)."""
         state = optimizer.state_dict()
         # state_dict keys per-param state by position across the param groups
         params = [p for group in optimizer.param_groups for p in group["params"]]
+        if model is not None:
+            state["param_names"] = _param_names(model, params)
         # followers: the state tensors shaped like their param, sharded with it
         meta: dict = {"splits": {}, "shapes": {}, "followers": {}}
         for idx, param_state in state["state"].items():
@@ -466,21 +484,37 @@ class Checkpointer:
     def load_trainer(self, step: int) -> dict:
         return self._load(step, "trainer.pt")
 
-    def load_model(self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED) -> None:
-        shards, meta = self._load_shards(
-            step, f"{self.part}model", lambda name, key: (lambda shard: shard[name])
-        )
+    def load_model(
+        self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED,
+        parts: list[str] | None = None,
+    ) -> None:
+        """
+        parts: the part prefixes the checkpoint was saved with, when they are
+        not this checkpointer's own (a different pipeline stage count). each
+        of the model's tensors is then read from the part that holds it.
+        """
+        pick_of = lambda name, key: (lambda shard: shard[name])  # noqa: E731
         want = {
             name: layout.splits[id(p)]
             for name, p in model.named_parameters(remove_duplicate=False)
             if id(p) in layout.splits
         }
+        if parts is None:
+            shards, meta = self._load_shards(step, f"{self.part}model", pick_of)
+            sources = dict.fromkeys(shards[0], (shards, meta))
+        else:
+            saved = [self._load_shards(step, f"{part}model", pick_of) for part in parts]
+            sources = {}
+            for name in model.state_dict():
+                holders = [(shards, meta) for shards, meta in saved if name in shards[0]]
+                assert holders, f"{name} is in no part ({parts}) of the checkpoint at step {step}"
+                sources[name] = holders[0]
         state = {}
-        for name, value in shards[0].items():
+        for name, (shards, meta) in sources.items():
             state[name] = _read(
                 shards,
                 lambda shard, name=name: shard[name],
-                tuple(meta["shapes"].get(name, value.shape)),
+                tuple(meta["shapes"].get(name, shards[0][name].shape)),
                 tuple(map(tuple, meta["splits"].get(name, ()))),
                 tuple(meta["counts"]),
                 want.get(name, ()),
@@ -488,48 +522,87 @@ class Checkpointer:
             )
         model.load_state_dict(state)
 
+    def _read_param_state(
+        self, shards: list[dict], meta: dict, idx: int, param: nn.Parameter, layout: ShardLayout
+    ) -> dict:
+        """the saved optimizer state at position `idx`, laid out for `param` on this rank."""
+        want = layout.splits.get(id(param), ())
+        # the param's unsharded shape, to spot state that follows it when
+        # the checkpoint itself was saved unsharded
+        full_shape = tuple(layout.shapes.get(id(param), param.shape))
+        followers = meta.get("followers", {}).get(str(idx), ())
+        out = {}
+        for key, value in shards[0]["state"][idx].items():
+            if not torch.is_tensor(value):
+                out[key] = value
+                continue
+            if key in followers:
+                # saved sharded, alongside its param
+                shape = tuple(meta["shapes"][str(idx)])
+                saved_splits = tuple(map(tuple, meta["splits"][str(idx)]))
+                follows = True
+            else:
+                # saved whole: it follows the param if it has its shape
+                shape, saved_splits = tuple(value.shape), ()
+                follows = shape == full_shape
+            out[key] = _read(
+                shards,
+                lambda shard, idx=idx, key=key: shard["state"][idx][key],
+                shape,
+                saved_splits,
+                tuple(meta["counts"]),
+                want if follows else (),
+                layout,
+            )
+        return out
+
     def load_optimizer(
-        self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED
+        self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED,
+        parts: list[str] | None = None, model: nn.Module | None = None,
     ) -> None:
-        shards, meta = self._load_shards(
-            step, f"{self.part}optimizer",
-            lambda idx, key: (lambda shard: shard["state"][int(idx)][key]),
-        )
+        """
+        parts: as for load_model. positions differ between parts, so each
+        param's state is found by name: needs `model` (the optimizer's) and a
+        checkpoint whose save_optimizer was given one.
+        """
+        pick_of = lambda idx, key: (lambda shard: shard["state"][int(idx)][key])  # noqa: E731
         params = [p for group in optimizer.param_groups for p in group["params"]]
-        state: dict = {}
-        for idx, saved in shards[0]["state"].items():
-            param = params[idx]
-            want = layout.splits.get(id(param), ())
-            # the param's unsharded shape, to spot state that follows it when
-            # the checkpoint itself was saved unsharded
-            full_shape = tuple(layout.shapes.get(id(param), param.shape))
-            followers = meta.get("followers", {}).get(str(idx), ())
-            state[idx] = {}
-            for key, value in saved.items():
-                if not torch.is_tensor(value):
-                    state[idx][key] = value
-                    continue
-                if key in followers:
-                    # saved sharded, alongside its param
-                    shape = tuple(meta["shapes"][str(idx)])
-                    saved_splits = tuple(map(tuple, meta["splits"][str(idx)]))
-                    follows = True
-                else:
-                    # saved whole: it follows the param if it has its shape
-                    shape, saved_splits = tuple(value.shape), ()
-                    follows = shape == full_shape
-                state[idx][key] = _read(
-                    shards,
-                    lambda shard, idx=idx, key=key: shard["state"][idx][key],
-                    shape,
-                    saved_splits,
-                    tuple(meta["counts"]),
-                    want if follows else (),
-                    layout,
-                )
-        optimizer.load_state_dict(
-            {"state": state, "param_groups": shards[0]["param_groups"]}
-        )
+        if parts is None:
+            shards, meta = self._load_shards(step, f"{self.part}optimizer", pick_of)
+            state = {
+                idx: self._read_param_state(shards, meta, idx, params[idx], layout)
+                for idx in shards[0]["state"]
+            }
+            optimizer.load_state_dict(
+                {"state": state, "param_groups": shards[0]["param_groups"]}
+            )
+            return
+
+        assert model is not None, "loading optimizer state across parts needs the model"
+        saved = [self._load_shards(step, f"{part}optimizer", pick_of) for part in parts]
+        # a param's name -> where its state was saved
+        where: dict[str, tuple[list[dict], dict, int]] = {}
+        for shards, meta in saved:
+            assert "param_names" in shards[0], (
+                f"the checkpoint at step {step} was saved before optimizer state recorded "
+                "param names: it resumes only onto the pipeline stage count it was saved with"
+            )
+            for idx, names in enumerate(shards[0]["param_names"]):
+                for name in names:
+                    where.setdefault(name, (shards, meta, idx))
+        state = {}
+        for idx, names in enumerate(_param_names(model, params)):
+            found = next((where[name] for name in names if name in where), None)
+            assert found is not None, f"no optimizer state for {names} in parts {parts}"
+            shards, meta, saved_idx = found
+            # absent: the param had not been stepped yet
+            if saved_idx in shards[0]["state"]:
+                state[idx] = self._read_param_state(shards, meta, saved_idx, params[idx], layout)
+        # this optimizer's groups (its own param positions), the saved hparams
+        groups = optimizer.state_dict()["param_groups"]
+        for group, saved_group in zip(groups, saved[0][0][0]["param_groups"], strict=True):
+            group.update({k: v for k, v in saved_group.items() if k != "params"})
+        optimizer.load_state_dict({"state": state, "param_groups": groups})
 
     def load_scheduler(self, scheduler: torch.optim.lr_scheduler.LRScheduler, step: int) -> None:
         scheduler.load_state_dict(self._load(step, "scheduler.pt"))

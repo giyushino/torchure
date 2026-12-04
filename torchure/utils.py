@@ -13,6 +13,15 @@ def debug_time(func):
     return wrapper
 
 
+def load_tokenizer(name: str):
+    """`data.tokenizer`: a hub repo id, or the path of a local tokenizer.json."""
+    from tokenizers import Tokenizer
+
+    if os.path.isfile(name):
+        return Tokenizer.from_file(name)
+    return Tokenizer.from_pretrained(name)
+
+
 def get_project_dir() -> str:
     """the repo root (the directory holding the `torchure` package)."""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
