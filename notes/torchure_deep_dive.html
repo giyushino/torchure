@@ -84,17 +84,21 @@ streams, the GIL).</p>
 
 <div class="box">
 <b class="t">How to read this</b>
-<p>Written against the working tree on 2026-12-02 (HEAD <code>c0182ea</code> plus the
-uncommitted files). Three kinds of statement appear, and they are marked where it matters:</p>
+<p>Written against the working tree on 2026-12-02 and updated on 2026-12-04 to the committed
+state at HEAD <code>115eac9</code>, which added context parallel, pipeline parallel, Llama 3, a held-out
+eval loop and a CPU path through the trainer. Three kinds of statement appear, and they are
+marked where it matters:</p>
 <ul>
   <li><b>What the code does</b>: read from the source, with the file named.</li>
   <li><span style="color:var(--green)"><b>Measured</b></span>: numbers copied from
-      <code>notes/</code> and the READMEs, with the hardware. I did not run anything on GPUs.</li>
+      <code>notes/</code> and the READMEs, with the hardware. I did not run anything on GPUs.
+      <b>Context and pipeline parallel have no measured numbers at all</b>: the repo's notes
+      say they have only ever run on CPU over gloo.</li>
   <li><span style="color:var(--blue)"><b>Background</b></span>: how PyTorch, CPython, CUDA or
       NCCL behave in general. This is not from the repo; it is there so the code makes sense.</li>
 </ul>
-<p><code>notes/DEEP_DIVE.md</code> covers much of the same ground in prose; this page adds the
-background layers and diagrams. The fused loss has its own shorter page,
+<p><code>notes/DEEP_DIVE.md</code> covers much of the same ground in prose (it predates
+context and pipeline parallel); this page adds the background layers and diagrams. The fused loss has its own shorter page,
 <code>notes/fused_linear_ce.html</code>.</p>
 </div>
 
@@ -105,11 +109,11 @@ background layers and diagrams. The fused loss has its own shorter page,
 <p>torchure trains transformer language models with plain PyTorch. It does not use Megatron,
 DeepSpeed, Accelerate, or PyTorch's own <code>DistributedDataParallel</code>, FSDP or
 <code>DTensor</code>. It implements those pieces itself: a device mesh, a thin layer of
-collectives, and four kinds of parallelism (data, fully sharded data, tensor, expert) that
-combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</code>,
+collectives, and six kinds of parallelism (data, fully sharded data, tensor, context, expert,
+pipeline) that combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</code>,
 <code>tokenizers</code> and <code>pyarrow</code> (<code>pyproject.toml</code>).</p>
 
-<p>The package is about 9,100 lines of Python, with about 5,300 more in standalone tests.</p>
+<p>The package is about 10,900 lines of Python, with about 7,700 more in standalone tests.</p>
 
 <h3 id="lifecycle">1.1 One run, start to finish</h3>
 <pre class="dia">
@@ -120,7 +124,9 @@ combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</c
  Trainer.__init__   load_config + validate            config.py
                     build_mesh                        core/mesh.py
                     build model (maybe on "meta")     models/
+                    PP keeps this stage's layers      parallelism/pipeline_parallel.py
                     TP / EP rewrite param shapes      parallelism/tensor_parallel.py, expert_parallel.py
+                    CP swaps attention for the ring   parallelism/context_parallel.py
                     DDP or FSDP attach hooks          parallelism/data_parallel.py, fsdp2.py
                     init weights (per-shard seeds)
                     torch.compile each block
@@ -132,10 +138,12 @@ combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</c
  train_step         for each microbatch:
                         batch → autocast(bf16) → model → fused linear+CE → backward
                         (grad hooks launch all-reduces / reduce-scatters during backward)
-                    parallel.sync() → tp.sync() → ep.sync()
+                    (under pp: pp.step() runs the microbatches in GPipe / 1F1B order instead)
+                    parallel.sync() → pp.sync() → tp.sync() → ep.sync()
                     clip_grad_norm → optimizer.step → zero_grad → scheduler.step
                     ▼
  _run_steps         every log_every steps: one host sync, print, wandb
+                    every eval.every steps: held-out loss
                     every save_steps: checkpoint (async, sharded)
                     SIGTERM: all ranks vote, checkpoint, exit
 </pre>
@@ -148,35 +156,40 @@ combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</c
   <li><b>Hooks, not wrappers.</b> DDP, FSDP, TP and EP never wrap the model or rewrite its
       <code>forward</code>. They register module hooks and gradient hooks and, for sharding, swap
       what a parameter's storage points at. Model files stay ordinary <code>nn.Module</code>
-      code.</li>
+      code. The two newest engines bend this slightly, still without touching
+      <code>forward</code>: context parallel replaces one <em>method</em> on each attention
+      module (<code>scaled_self_attention</code>), and pipeline parallel replaces the modules
+      a stage does not hold with <code>nn.Identity</code>.</li>
   <li><b>The model declares, the engine acts.</b> Parallelism engines read no attribute names
       off a model. The model hands over a plan: <code>model.blocks</code> (the units FSDP gathers
       and <code>torch.compile</code> traces), <code>tp_plan()</code> (which linears split which
-      way), <code>ep_plan()</code> (which expert banks to shard).</li>
+      way), <code>cp_plan()</code> (which attention modules and position tables the ring
+      takes over), <code>pp_plan()</code> (where to cut the layers into stages),
+      <code>ep_plan()</code> (which expert banks to shard).</li>
   <li><b>All communication goes through one file.</b> <code>core/collective.py</code> is the
       only module that calls <code>torch.distributed</code> communication ops. Callers pass
       <code>(tensor, mesh, axis_name)</code>, never a process group.</li>
   <li><b>The block is the unit of everything.</b> One transformer block is one compile graph,
-      one FSDP unit, and one activation-checkpoint segment. That shared granularity is why the
-      three features compose.</li>
+      one FSDP unit, one activation-checkpoint segment, and the thing pipeline parallel deals
+      out to stages. That shared granularity is why the features compose.</li>
 </ol>
 
 <h3 id="map">1.3 Repository map</h3>
 <table>
   <tr><th>path</th><th>what is in it</th><th class="n">lines</th></tr>
-  <tr><td><code>torchure/train/</code></td><td><code>train.py</code> entry point, <code>trainer.py</code> orchestrator</td><td class="n">852</td></tr>
-  <tr><td><code>torchure/config.py</code></td><td>config loading, inheritance, schema, validation</td><td class="n">302</td></tr>
-  <tr><td><code>torchure/core/</code></td><td>mesh, collectives, placements, a bookkeeping DTensor, grad clipping, meta materialize</td><td class="n">949</td></tr>
-  <tr><td><code>torchure/parallelism/</code></td><td>DDP, FSDP2, tensor parallel (+ overlap ops), expert parallel</td><td class="n">1,835</td></tr>
-  <tr><td><code>torchure/models/</code></td><td>shared layers, Qwen3, OLMo 3, Kimi K3.1, MoE blocks, looped, VLM</td><td class="n">2,111</td></tr>
-  <tr><td><code>torchure/dataloader/</code></td><td>sources, token shards, the mixture loader, the CUDA prefetcher</td><td class="n">1,463</td></tr>
-  <tr><td><code>torchure/loss/</code>, <code>objectives/</code></td><td>cross entropy, fused linear + CE, AR and masked-diffusion objectives</td><td class="n">427</td></tr>
+  <tr><td><code>torchure/train/</code></td><td><code>train.py</code> entry point, <code>trainer.py</code> orchestrator</td><td class="n">1,101</td></tr>
+  <tr><td><code>torchure/config.py</code></td><td>config loading, inheritance, schema, validation</td><td class="n">344</td></tr>
+  <tr><td><code>torchure/core/</code></td><td>mesh, collectives, placements, a bookkeeping DTensor, grad clipping, meta materialize</td><td class="n">1,045</td></tr>
+  <tr><td><code>torchure/parallelism/</code></td><td>DDP, FSDP2, tensor parallel (+ overlap ops), context parallel, expert parallel, pipeline parallel</td><td class="n">2,651</td></tr>
+  <tr><td><code>torchure/models/</code></td><td>shared layers, Qwen3, Llama 3, OLMo 3, Kimi K3.1, MoE blocks, looped, VLM</td><td class="n">2,480</td></tr>
+  <tr><td><code>torchure/dataloader/</code></td><td>sources, token shards, the mixture loader, the CUDA prefetcher</td><td class="n">1,471</td></tr>
+  <tr><td><code>torchure/loss/</code>, <code>objectives/</code></td><td>cross entropy, fused linear + CE, AR and masked-diffusion objectives</td><td class="n">457</td></tr>
   <tr><td><code>torchure/optimizer/</code></td><td>optimizer and scheduler builders</td><td class="n">126</td></tr>
-  <tr><td><code>torchure/checkpoint/</code></td><td>sharded, async, reshardable checkpoints</td><td class="n">547</td></tr>
-  <tr><td><code>torchure/inference/</code>, <code>profiling/</code></td><td>export, perplexity, chat REPL, diffusion sampling, overlap profiler</td><td class="n">505</td></tr>
+  <tr><td><code>torchure/checkpoint/</code></td><td>sharded, async, reshardable checkpoints</td><td class="n">629</td></tr>
+  <tr><td><code>torchure/inference/</code>, <code>profiling/</code></td><td>export, perplexity, chat REPL, diffusion sampling, overlap profiler</td><td class="n">514</td></tr>
   <tr><td><code>configs/</code>, <code>mixes/</code></td><td>run configs (JSON, with inheritance) and data-mix scripts</td><td></td></tr>
-  <tr><td><code>tests/</code></td><td>standalone scripts, CPU + gloo; one needs CUDA</td><td></td></tr>
-  <tr><td><code>scripts/</code></td><td>Modal launcher and sweeps, a torchtitan comparison recipe, a node-rental client</td><td></td></tr>
+  <tr><td><code>tests/</code></td><td>standalone scripts, CPU + gloo; one needs CUDA</td><td class="n">7,738</td></tr>
+  <tr><td><code>scripts/</code></td><td>Modal launcher and sweeps, a torchtitan comparison recipe, a node-rental client. Never committed: the README still points at it, but it is not in git and was not in the working tree on 12-04.</td><td></td></tr>
   <tr><td><code>notes/</code></td><td>design notes, benchmark write-ups, roadmap, change log</td><td></td></tr>
 </table>
 
@@ -203,10 +216,13 @@ tests use.</p>
 <p>In torchure, <code>train.py</code> calls <code>torch.cuda.set_device(local_rank)</code>
 <em>before</em> <code>init_process_group</code>; otherwise every rank's NCCL context would land
 on GPU 0. It also sets <code>NCCL_P2P_LEVEL=SYS</code> by default, which matters on machines
-without NVLink (<a href="#perf-nccl">section 16.2</a>).</p>
+without NVLink (<a href="#perf-nccl">section 16.2</a>). On a machine with no CUDA the same
+entry point runs on CPU over gloo (<a href="#trainer-cpu">section 4.8</a>), and
+<code>--backend gloo</code> forces gloo on a GPU box so several ranks can share one GPU for a
+smoke test.</p>
 
 <h3 id="p-coll">2.2 The collectives</h3>
-<p>Six operations cover everything in the repo. "g" is the group size.</p>
+<p>Seven operations cover everything in the repo. "g" is the group size.</p>
 <table>
   <tr><th>collective</th><th>what each rank ends with</th><th>per-rank size</th><th>used for</th></tr>
   <tr><td><code>all_reduce</code></td><td>the sum / mean / max of everyone's tensor</td><td>same (in place)</td><td>DDP gradients, logged loss, grad norm, SIGTERM vote</td></tr>
@@ -214,12 +230,93 @@ without NVLink (<a href="#perf-nccl">section 16.2</a>).</p>
   <tr><td><code>all_gather</code></td><td>everyone's tensors, concatenated in coordinate order</td><td>× g</td><td>FSDP un-sharding weights, sequence parallel</td></tr>
   <tr><td><code>reduce_scatter</code></td><td>its 1/g slice of the reduced tensor</td><td>÷ g</td><td>FSDP gradients, sequence parallel</td></tr>
   <tr><td><code>all_to_all</code></td><td>chunk j from every rank j</td><td>same</td><td>expert parallel token dispatch</td></tr>
-  <tr><td><code>ring_send_recv</code></td><td>its left neighbour's tensor</td><td>same</td><td>the "collective matmul" overlap mode</td></tr>
+  <tr><td><code>ring_send_recv</code></td><td>its left neighbour's tensor</td><td>same</td><td>the "collective matmul" overlap mode; context parallel's ring attention</td></tr>
+  <tr><td><code>send_recv</code></td><td>one named peer's tensor (and / or that peer gets this rank's)</td><td>same (in place)</td><td>pipeline parallel: activations to the next stage, gradients to the previous</td></tr>
 </table>
+<p>The last two are point-to-point rather than true collectives: only the two ranks involved
+take part, but both must issue matching halves.</p>
 <p>The identity that makes FSDP work, and which <code>tests/collective.py</code> checks:</p>
 <div class="math">all_gather( reduce_scatter(<i>x</i>) ) = all_reduce(<i>x</i>)</div>
 <p>A reduce-scatter is "half an all-reduce": it puts <code>(g−1)/g · S</code> bytes on the wire
 where an all-reduce puts about twice that.</p>
+<figure>
+<svg viewBox="0 0 700 244" width="700" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-coll" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="216" y="16" text-anchor="middle" style="fill:var(--muted)">rank 0</text>
+<text x="340" y="16" text-anchor="middle" style="fill:var(--muted)">rank 1</text>
+<text x="508" y="16" text-anchor="middle" style="fill:var(--muted)">rank 0</text>
+<text x="632" y="16" text-anchor="middle" style="fill:var(--muted)">rank 1</text>
+<text x="278" y="34" text-anchor="middle" style="fill:var(--muted);font-size:11px">before</text>
+<text x="570" y="34" text-anchor="middle" style="fill:var(--muted);font-size:11px">after</text>
+<text x="10" y="61" text-anchor="start" style="font-weight:700">all_reduce</text>
+<rect x="160" y="44" width="112" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="216" y="61" text-anchor="middle">a</text>
+<rect x="284" y="44" width="112" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="340" y="61" text-anchor="middle">b</text>
+<rect x="452" y="44" width="112" height="26" rx="3" fill="var(--green)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="508" y="61" text-anchor="middle">a + b</text>
+<rect x="576" y="44" width="112" height="26" rx="3" fill="var(--green)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="632" y="61" text-anchor="middle">a + b</text>
+<line x1="406" y1="57" x2="442" y2="57" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-coll)"/>
+<text x="10" y="101" text-anchor="start" style="font-weight:700">broadcast</text>
+<rect x="160" y="84" width="112" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="216" y="101" text-anchor="middle">a</text>
+<rect x="284" y="84" width="112" height="26" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="340" y="101" text-anchor="middle"></text>
+<rect x="452" y="84" width="112" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="508" y="101" text-anchor="middle">a</text>
+<rect x="576" y="84" width="112" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="632" y="101" text-anchor="middle">a</text>
+<line x1="406" y1="97" x2="442" y2="97" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-coll)"/>
+<text x="10" y="141" text-anchor="start" style="font-weight:700">all_gather</text>
+<rect x="160" y="124" width="112" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="216" y="141" text-anchor="middle">a</text>
+<rect x="284" y="124" width="112" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="340" y="141" text-anchor="middle">b</text>
+<rect x="452" y="124" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="480" y="141" text-anchor="middle">a</text>
+<rect x="508" y="124" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="536" y="141" text-anchor="middle">b</text>
+<rect x="576" y="124" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="604" y="141" text-anchor="middle">a</text>
+<rect x="632" y="124" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="660" y="141" text-anchor="middle">b</text>
+<line x1="406" y1="137" x2="442" y2="137" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-coll)"/>
+<text x="10" y="181" text-anchor="start" style="font-weight:700">reduce_scatter</text>
+<rect x="160" y="164" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="188" y="181" text-anchor="middle">a0</text>
+<rect x="216" y="164" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="244" y="181" text-anchor="middle">a1</text>
+<rect x="284" y="164" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="312" y="181" text-anchor="middle">b0</text>
+<rect x="340" y="164" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="368" y="181" text-anchor="middle">b1</text>
+<rect x="452" y="164" width="112" height="26" rx="3" fill="var(--green)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="508" y="181" text-anchor="middle">a0 + b0</text>
+<rect x="576" y="164" width="112" height="26" rx="3" fill="var(--green)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="632" y="181" text-anchor="middle">a1 + b1</text>
+<line x1="406" y1="177" x2="442" y2="177" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-coll)"/>
+<text x="10" y="221" text-anchor="start" style="font-weight:700">all_to_all</text>
+<rect x="160" y="204" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="188" y="221" text-anchor="middle">a0</text>
+<rect x="216" y="204" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="244" y="221" text-anchor="middle">a1</text>
+<rect x="284" y="204" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="312" y="221" text-anchor="middle">b0</text>
+<rect x="340" y="204" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="368" y="221" text-anchor="middle">b1</text>
+<rect x="452" y="204" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="480" y="221" text-anchor="middle">a0</text>
+<rect x="508" y="204" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="536" y="221" text-anchor="middle">b0</text>
+<rect x="576" y="204" width="56" height="26" rx="3" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="604" y="221" text-anchor="middle">a1</text>
+<rect x="632" y="204" width="56" height="26" rx="3" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="660" y="221" text-anchor="middle">b1</text>
+<line x1="406" y1="217" x2="442" y2="217" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-coll)"/>
+</svg>
+<figcaption>The five true collectives with a group of two. Orange is what rank 0 started with, blue rank 1, green a reduction of both. <code>reduce_scatter</code> then <code>all_gather</code> gives <code>all_reduce</code>'s result, which is the identity above.</figcaption>
+</figure>
 
 <h3 id="p-autograd">2.3 Autograd, and the four hooks the repo lives on</h3>
 <div class="box bg"><b class="t">Background</b>
@@ -249,7 +346,9 @@ receives the output's gradient and returns the inputs' gradients.</p>
       a region.</li>
   <li><b>Backward pre hooks</b> are how FSDP re-gathers a block's weights before its backward.</li>
   <li><b>Custom Functions</b> carry the collectives through autograd (tensor parallel, expert
-      parallel) and implement the fused loss.</li>
+      parallel, context parallel's ring hop) and implement the fused loss.</li>
+  <li>Pipeline parallel uses none of these. It calls <code>backward()</code> itself, once per
+      microbatch per stage, seeded with a gradient received from the next stage.</li>
 </ul>
 
 <h3 id="p-cuda">2.4 CUDA is asynchronous</h3>
@@ -288,7 +387,9 @@ optimizer state are fp32; bf16 is for compute and, optionally, for the wire.</b>
 <table>
   <tr><th>thing</th><th>dtype</th><th>where it is decided</th></tr>
   <tr><td>master weights, Adam moments, <code>.grad</code> at <code>optimizer.step()</code></td><td>fp32</td><td>never cast</td></tr>
-  <tr><td>forward / backward matmuls and attention</td><td>bf16</td><td><code>torch.autocast</code> around <code>compute_loss</code> in <code>micro_train_step</code></td></tr>
+  <tr><td>forward / backward matmuls and attention</td><td>bf16</td><td><code>torch.autocast</code> around <code>compute_loss</code> in <code>micro_train_step</code> (<code>Trainer._autocast</code>; disabled on the CPU test path, which is fp32 throughout)</td></tr>
+  <tr><td>activations and their gradients between pipeline stages</td><td>bf16 on CUDA</td><td><code>PP(act_dtype=...)</code>: the residual stream's dtype</td></tr>
+  <tr><td>context parallel's attention scores and logsumexps</td><td>fp32</td><td><code>.float()</code> in <code>_block_attention</code></td></tr>
   <tr><td>the residual stream</td><td>bf16</td><td><code>layers.to_compute_dtype(token_emb(x))</code></td></tr>
   <tr><td>RoPE tables, softmax in the loss, KDA state, q/k L2 norms</td><td>fp32</td><td>explicit <code>.float()</code></td></tr>
   <tr><td>FSDP gathered weights</td><td><code>fsdp.param_dtype</code> (bf16)</td><td>cast before the all-gather: half the bytes moved and held</td></tr>
@@ -307,15 +408,16 @@ be bf16. Casting the embedding output makes both modes train the same numerics. 
 <p class="files">torchure/train/train.py, torchure/config.py, configs/*.json</p>
 
 <h3 id="entry-train">3.1 <code>train.py</code></h3>
-<p>Three flags: <code>--config</code>, <code>--steps N</code> (benchmark mode), and
-<code>--warmup-steps</code>. <code>main()</code> does, in order:</p>
+<p>Four flags: <code>--config</code>, <code>--steps N</code> (benchmark mode),
+<code>--warmup-steps</code>, and <code>--backend</code> (the process-group backend; default
+NCCL, or gloo when there is no CUDA). <code>main()</code> does, in order:</p>
 <ol>
   <li><code>os.environ.setdefault</code> for <code>MASTER_ADDR</code>, <code>MASTER_PORT</code>,
       <code>RANK</code>, <code>LOCAL_RANK</code>, <code>WORLD_SIZE</code>, so a plain
       <code>uv run -m torchure.train.train</code> behaves like a one-rank <code>torchrun</code>.</li>
   <li><code>NCCL_P2P_LEVEL=SYS</code> unless already set.</li>
-  <li><code>torch.cuda.set_device(local_rank)</code>, then
-      <code>dist.init_process_group(timeout=10 min)</code>.</li>
+  <li><code>torch.cuda.set_device(local_rank)</code> if CUDA is available, then
+      <code>dist.init_process_group(args.backend, timeout=10 min)</code>.</li>
   <li>Build <code>Trainer</code>, run <code>train()</code> or <code>train_n_step_test()</code>,
       and <code>destroy_process_group()</code> in a <code>finally</code>.</li>
 </ol>
@@ -342,10 +444,22 @@ into checkpoints and sent to wandb), after four passes:</p>
 </ol>
 <p><code>validate(config, world_size)</code> then holds the rules that depend on how many ranks
 were launched, each of which would otherwise show up as a hang or a shape error at step 0:
-the mesh's axis sizes multiply to <code>world_size</code>; <code>pp</code> and <code>cp</code>
-are size 1 (not implemented); FSDP needs <code>dp_shard &gt; 1</code>; TP together with EP is
-rejected; the global batch divides by <code>micro_batch_size ×</code> data ranks; sequence
-parallel needs <code>seq_len % tp == 0</code>; <code>num_experts % ep == 0</code>.</p>
+the mesh's axis sizes multiply to <code>world_size</code>; FSDP needs
+<code>dp_shard &gt; 1</code>; the global batch divides by <code>micro_batch_size ×</code> data
+ranks; sequence parallel needs <code>seq_len % tp == 0</code>;
+<code>num_experts % ep == 0</code>. The rules for the two new axes:</p>
+<ul>
+  <li><b><code>cp &gt; 1</code>:</b> not with <code>ep</code>. <code>seq_len</code> must divide
+      by <code>2 × cp</code> under the zigzag layout (by <code>cp</code> under contiguous).
+      With sequence parallel on the sequence dim, <code>seq_len / cp</code> must divide by
+      <code>tp</code> (SP shards what CP left).</li>
+  <li><b><code>pp &gt; 1</code>:</b> not with <code>ep</code>; the objective must be
+      <code>AR</code> (under masked diffusion the first and last stage would each need the
+      same noised inputs); <code>num_layers &gt;= pp</code>.</li>
+</ul>
+<p>TP together with EP used to be rejected and is now allowed (Kimi's TP plan only shards the
+vocabulary). Whether a <em>model</em> supports an axis is not checked here: a model without a
+plan raises <code>NotImplementedError</code> with the reason when the trainer asks for it.</p>
 
 <h4>The top-level keys</h4>
 <table>
@@ -353,19 +467,22 @@ parallel needs <code>seq_len % tp == 0</code>; <code>num_experts % ep == 0</code
   <tr><td><code>run_name</code></td><td>required</td><td>checkpoint directory name; wandb name gets a timestamp suffix</td></tr>
   <tr><td><code>seed</code></td><td>67</td><td>model init and per-rank RNG streams</td></tr>
   <tr><td><code>model</code></td><td>required</td><td><code>{name, config}</code>; name looked up in <code>MODEL_REGISTRY</code></td></tr>
-  <tr><td><code>mesh</code></td><td>free</td><td>axis sizes: <code>dp_replicate</code>, <code>dp_shard</code> (or <code>dp</code>), <code>tp</code>, <code>ep</code></td></tr>
+  <tr><td><code>mesh</code></td><td>free</td><td>axis sizes: <code>pp</code>, <code>dp_replicate</code>, <code>dp_shard</code> (or <code>dp</code>), <code>cp</code>, <code>tp</code>, <code>ep</code></td></tr>
   <tr><td><code>parallelism</code></td><td><code>"ddp"</code></td><td>how the data-parallel axes hold the model</td></tr>
   <tr><td><code>ddp</code></td><td><code>bucket_mb 25, reduce_dtype float32</code></td><td></td></tr>
   <tr><td><code>fsdp</code></td><td><code>param_dtype bfloat16, reduce_dtype float32, prefetch 1, reshard_after_forward true</code></td><td></td></tr>
   <tr><td><code>tp</code></td><td><code>vocab_parallel true, sequence_parallel true, sp_dim "seq", overlap "none"</code></td><td></td></tr>
+  <tr><td><code>cp</code></td><td><code>layout null</code></td><td><code>"zigzag"</code> or <code>"contiguous"</code>; null picks zigzag for causal attention, contiguous for bidirectional</td></tr>
+  <tr><td><code>pp</code></td><td><code>schedule "1f1b"</code></td><td>or <code>"gpipe"</code>. The pipeline's microbatches are the step's accumulation microbatches</td></tr>
   <tr><td><code>compile</code>, <code>compile_mode</code></td><td><code>true</code>, <code>"default"</code></td><td>per-block <code>torch.compile</code></td></tr>
   <tr><td><code>activation_checkpointing</code></td><td><code>false</code></td><td>recompute each block's activations in backward</td></tr>
-  <tr><td><code>doc_mask</code></td><td><code>false</code></td><td>attend within documents only (Qwen3, OLMo 3)</td></tr>
+  <tr><td><code>doc_mask</code></td><td><code>false</code></td><td>attend within documents only (Qwen3, Llama 3, OLMo 3)</td></tr>
   <tr><td><code>log_every</code></td><td>10</td><td>steps between host syncs</td></tr>
   <tr><td><code>optimizer</code></td><td></td><td><code>{name, config, max_norm, scheduler}</code>; <code>scheduler.total_steps</code> is also the length of the run</td></tr>
   <tr><td><code>objective</code></td><td></td><td><code>{name, config}</code>: <code>AR</code> or <code>masked_diffusion</code></td></tr>
   <tr><td><code>data</code></td><td></td><td>source or mix, tokenizer, batch sizes, <code>seq_len</code>, block / window / thread knobs</td></tr>
   <tr><td><code>checkpointing</code></td><td></td><td><code>save_steps</code>, <code>resume</code>, <code>async_save</code>, <code>keep_last_n</code>, <code>dir</code>, ...</td></tr>
+  <tr><td><code>eval</code></td><td><code>every null, batches 8, source null</code></td><td>held-out loss every <code>every</code> steps on <code>batches</code> microbatches per data rank from <code>source</code>; off by default</td></tr>
   <tr><td><code>wandb</code></td><td>disabled</td><td></td></tr>
 </table>
 <div class="box"><b class="t">Worth knowing</b>
@@ -385,6 +502,13 @@ length 4096) and state only what differs:</p>
   "ddp":  {"bucket_mb": 25},
   "run_name": "climbmix_test_run_ddp"
 }</code></pre>
+<p>Three configs arrived with the 12-04 work. <code>qwen3_dense_climbmix_cp_h100.json</code>:
+FSDP <code>dp_shard 2 × cp 2</code> at sequence length 16,384 with activation checkpointing.
+<code>qwen3_dense_climbmix_pp_h100.json</code>: <code>pp 2 × dp 2</code> under DDP, 1F1B, four
+microbatches per step. Neither has been launched on GPUs.
+<code>llama3_1b_climbmix.json</code>: Llama 3 at the 3.2 1B shape (16 layers, width 2048,
+tied embeddings) with the Qwen tokenizer; it has no <code>base</code> and spells everything
+out.</p>
 
 <h2 id="trainer">4. The trainer</h2>
 <p class="files">torchure/train/trainer.py</p>
@@ -398,36 +522,46 @@ entry points that build a <code>Trainer</code> (<code>train.py</code> and
 <table>
   <tr><th>#</th><th>step</th><th>why here</th></tr>
   <tr><td>1</td><td><code>load_config</code>, <code>validate</code>, <code>torch.manual_seed(seed)</code></td><td>fail before anything is allocated</td></tr>
-  <tr><td>2</td><td><code>build_mesh</code></td><td>creates process groups; a collective call, identical on every rank</td></tr>
+  <tr><td>2</td><td>pick the device (<code>cuda:{local_rank}</code>, or <code>cpu</code>), <code>build_mesh</code></td><td>creates process groups; a collective call, identical on every rank. <code>sync_axis</code> is <code>dp_cp</code> under context parallel, else <code>dp</code></td></tr>
   <tr><td>3</td><td>tokenizer</td><td>needed for the EOS id and by the loader</td></tr>
-  <tr><td>4</td><td><code>_build_model</code>: build, shard, init, attach DDP / FSDP</td><td>see 4.2</td></tr>
-  <tr><td>5</td><td>doc-mask setup; reseed with <code>seed + 1 + dp coordinate</code></td><td>each data rank gets its own random stream (masking noise); TP peers share a dp coordinate and so a stream</td></tr>
+  <tr><td>4</td><td><code>_build_model</code>: build, cut into stages, shard, init, attach DDP / FSDP</td><td>see 4.2</td></tr>
+  <tr><td>5</td><td>doc-mask setup; reseed with <code>seed + 1 + dp coordinate</code></td><td>under CP the EOS id goes to <code>cp.doc_eos</code> (the ring masks by document) instead of the model. Each data rank gets its own random stream (masking noise); TP, CP and PP peers share a dp coordinate and so a stream</td></tr>
   <tr><td>6</td><td><code>_compile</code></td><td><em>after</em> the parallelism hooks exist, so they stay outside compiled code</td></tr>
-  <tr><td>7</td><td>objective (and <code>objective.tp = self.tp</code>), optimizer, scheduler</td><td>the optimizer must see the final (sharded) parameters</td></tr>
-  <tr><td>8</td><td><code>MixtureLoader</code></td><td>needs the dp coordinate and a VLM's image spec</td></tr>
-  <tr><td>9</td><td><code>Checkpointer</code>, then <code>_resume()</code></td><td>restores model, optimizer, scheduler, loader position, RNG</td></tr>
+  <tr><td>7</td><td>objective (and <code>objective.tp</code>, <code>objective.cp</code>), optimizer, scheduler</td><td>the optimizer must see the final (sharded) parameters</td></tr>
+  <tr><td>8</td><td><code>MixtureLoader</code>; the held-out eval batches if <code>eval.every</code> is set</td><td>needs the dp coordinate and a VLM's image spec. Eval batches are read once, here, so a bad <code>eval.source</code> fails at startup</td></tr>
+  <tr><td>9</td><td><code>Checkpointer</code> (with <code>part="pp{stage}_"</code> under PP), then <code>_resume()</code></td><td>restores model, optimizer, scheduler, loader position, RNG</td></tr>
   <tr><td>10</td><td>wandb (rank 0 only, not in benchmark mode)</td><td>after resume, so it can reattach to the saved run id</td></tr>
   <tr><td>11</td><td><code>CUDAPrefetcher</code></td><td>after resume: it pulls a batch immediately, which must come from the restored position</td></tr>
 </table>
 
 <h3 id="trainer-build">4.2 Building the model: two paths</h3>
 <div class="cols">
-<div class="card"><h4>Plain DDP (no FSDP, TP or EP)</h4>
+<div class="card"><h4>Plain DDP (no FSDP, TP, EP or PP)</h4>
 <pre><code>model = build_model(...)
 model.to(device)
 model.init_weights()
-DDP(model, mesh, ...)   <span class="c"># broadcast from dp 0</span></code></pre>
-<p>Every rank holds the whole model anyway, so build it whole.</p></div>
+cp = CP(...)            <span class="c"># holds no weights</span>
+DDP(model, mesh, ...)   <span class="c"># broadcast from coordinate 0</span></code></pre>
+<p>Every rank holds the whole model anyway, so build it whole. Context parallel alone stays
+on this path: it splits sequences, not weights.</p></div>
 <div class="card"><h4>Anything sharded</h4>
 <pre><code>with torch.device("meta"):
     model = build_model(...)   <span class="c"># shapes only</span>
+pp = PP(...)   <span class="c"># other stages' layers → nn.Identity</span>
 tp = TP(...)   <span class="c"># rewrites shapes</span>
+cp = CP(...)   <span class="c"># hooks attention</span>
 ep = EP(...)   <span class="c"># rewrites shapes</span>
 <span class="c"># fsdp:</span> FSDP(model)  → allocates this rank's shards
         init_shards(model)
 <span class="c"># ddp: </span> materialize(model) → init_shards → DDP(model)</code></pre>
-<p>No rank ever holds the full weights.</p></div>
+<p>No rank ever holds the full weights. Under PP the other stages' layers never get storage
+at all.</p></div>
 </div>
+<p>The order is fixed, and each engine works on what the ones before it left on this rank:
+<b>PP keeps this stage's layers → TP cuts features → CP hooks attention → EP cuts expert banks
+→ FSDP shards the rest (or DDP replicates it) → compile.</b> Because a stage holds only some
+modules, the trainer filters <code>nn.Identity</code> out of the TP plan, out of FSDP's unit
+list and out of the blocks it compiles.</p>
 <div class="box bg"><b class="t">Background: the meta device</b>
 <p>A tensor on <code>device="meta"</code> has a shape and dtype but no storage. Building a
 model under <code>torch.device("meta")</code> costs no memory, which makes it a cheap way to
@@ -441,11 +575,11 @@ before a single activation existed. With meta init the full model never exists.<
 in its module's <code>_parameters</code> dict, once per distinct parameter, which keeps a tied
 weight tied.</p>
 <p><code>_init_shards</code> seeds each rank with <code>seed + cell</code>, where
-<code>cell</code> is the rank's flattened <code>(dp_shard, tp, ep)</code> coordinate, so
+<code>cell</code> is the rank's flattened <code>(pp, dp_shard, tp, ep)</code> coordinate, so
 different shards get different random values, then runs <code>model.init_weights()</code>.
-The <code>finish_init</code> calls on FSDP, TP and EP then broadcast everything that is
-supposed to be <em>replicated</em> (HSDP replicas, parameters TP did not cut, buffers) from one
-rank. This is why the model contract says <code>init_weights</code> must be
+The <code>finish_init</code> calls on FSDP, TP, EP and PP then copy everything that is
+supposed to be <em>replicated</em> (HSDP replicas, parameters TP did not cut, buffers, the tied
+embedding / head weight that the first and last pipeline stage both hold) from one rank. This is why the model contract says <code>init_weights</code> must be
 <b>elementwise</b> (<code>normal_</code>, <code>zeros_</code>, <code>ones_</code>): it is
 handed shards, so anything derived from a weight's shape (fan-in scaling) would be wrong.</p>
 
@@ -453,16 +587,23 @@ handed shards, so anything derived from a weight's shape (fan-in scaling) would 
 <pre><code>def train_step(self):
     loss = torch.zeros((), device=self.device)
     self.parallel.requires_sync = False
-    for _ in range(self.microbatches_per_step - 1):
+    if self.pp is not None:                  <span class="c"># the schedule interleaves forwards and backwards</span>
+        loss += self.pp.step(lambda: next(self.prefetcher), self._stage_forward,
+                             self.microbatches_per_step,
+                             before_last_backward=self._sync_on_last,   <span class="c"># requires_sync = True</span>
+                             before_backward=getattr(self.parallel, "prepare_backward", None))
+    else:
+        for _ in range(self.microbatches_per_step - 1):
+            loss += self.micro_train_step()
+        self.parallel.requires_sync = True   <span class="c"># only the last microbatch syncs (fsdp ignores this)</span>
         loss += self.micro_train_step()
-
-    self.parallel.requires_sync = True       <span class="c"># only the last microbatch syncs (fsdp ignores this)</span>
-    loss += self.micro_train_step()
     self.parallel.sync()                     <span class="c"># wait for every reduce</span>
+    if self.pp is not None: self.pp.sync()   <span class="c"># tied weight: swap and add the two end stages' grads</span>
     if self.tp is not None: self.tp.sync()   <span class="c"># after parallel.sync(): same grad tensors</span>
     if self.ep is not None: self.ep.sync()
     grad_norm = clip_grad_norm(self.model.parameters(), self.mesh, self.max_norm,
-                               shard_dims_of=self._grad_shard_dims)
+                               shard_dims_of=self._grad_shard_dims,
+                               counts=self.pp.counts if self.pp is not None else None)
     self.optimizer.step()
     self.optimizer.zero_grad()
     self.scheduler.step()
@@ -470,31 +611,40 @@ handed shards, so anything derived from a weight's shape (fan-in scaling) would 
 <p><code>micro_train_step</code> pulls a batch from the prefetcher, runs
 <code>objective.compute_loss(model, batch) / microbatches_per_step</code> under
 <code>autocast(bfloat16)</code>, calls <code>backward()</code>, and returns the detached loss
-(a GPU scalar; no sync).</p>
+(a GPU scalar; no sync). Under pipeline parallel the per-microbatch work is
+<code>_stage_forward</code> instead: the last stage returns the scaled loss, every other
+stage calls <code>model(ids, return_final_hidden=True)</code>, whose result is that stage's
+output activations because its final norm is an <code>Identity</code>. The backward calls are
+made by <code>PP.step</code> (<a href="#par-pp">section 9.6</a>).</p>
 <p><b>Gradient accumulation</b> falls out of the batch sizes:
 <code>microbatches_per_step = global_batch_size / (micro_batch_size × dp)</code>. Under DDP the
 first K−1 microbatches just accumulate into <code>.grad</code> locally; only the last one
 launches the all-reduces. Under FSDP every microbatch is reduce-scattered, because holding
 full-size gradients across an accumulation step would give back the memory FSDP exists to
 save.</p>
-<p>The order of the three <code>sync()</code> calls matters. <code>tp.sync()</code> all-reduces
+<p>The order of the <code>sync()</code> calls matters. <code>tp.sync()</code> all-reduces
 some of the same gradient tensors that DDP may still be reducing in the background, so it must
-come after <code>parallel.sync()</code> has waited.</p>
+come after <code>parallel.sync()</code> has waited; <code>pp.sync()</code> adds into the tied
+weight's gradient and waits for the same reason. Context parallel has no <code>sync()</code>
+of its own: its ranks are data parallel over tokens, so DDP / FSDP simply sync over a wider
+axis (<a href="#par-cp">section 9.5</a>).</p>
 
 <h3 id="trainer-loop">4.4 The step loop</h3>
 <p><code>_run_steps(start, end, checkpoint)</code> serves both real training and the
 benchmark. Per step it adds the loss and grad norm into GPU accumulators. At a log point, a
 save point, or a stop it:</p>
 <ol>
-  <li>all-reduces the loss sum over <code>dp</code> with <code>"avg"</code> (each rank only
-      knows its own);</li>
+  <li>under PP, all-reduces the loss sum over <code>pp</code> with <code>"sum"</code> (only
+      the last stage has a loss; the others hold zero);</li>
+  <li>all-reduces it over the sync axis (<code>dp</code>, or <code>dp_cp</code> under CP) with
+      <code>"avg"</code> (each rank only knows its own);</li>
   <li>calls <code>.item()</code>, which is the host sync;</li>
   <li>on rank 0, prints <code>step || loss || gnorm || lr || tps</code> and logs to wandb;</li>
   <li>checkpoints if this is a save point.</li>
 </ol>
 <p>Step time is averaged over the log window and excludes checkpoint time (the clock restarts
-after a save). <code>tps</code> is <em>global</em>:
-<code>seq_len × global_batch_size / step_time</code>.</p>
+after a save) and eval time (the window's start is pushed forward by the eval's duration).
+<code>tps</code> is <em>global</em>: <code>seq_len × global_batch_size / step_time</code>.</p>
 
 <h3 id="trainer-sigterm">4.5 SIGTERM</h3>
 <div class="box bg"><b class="t">Background</b>
@@ -504,7 +654,8 @@ could be in the middle of anything.</p></div>
 <p>So <code>_on_sigterm</code> only sets a flag and a timestamp. The loop calls
 <code>_stop_requested()</code> every <code>stop_check_every</code> steps (default: the log
 points). That function is itself a collective: each rank puts its flag in a GPU scalar and
-all-reduces it with <code>"max"</code> over <code>dp</code> and <code>tp</code>. Ranks receive
+all-reduces it with <code>"max"</code> over <code>pp</code>, <code>dp</code>, <code>cp</code>
+and <code>tp</code> in turn, so the maximum reaches every rank of the mesh. Ranks receive
 the signal at different times; voting makes them all stop on the same step, checkpoint it, and
 exit 0. Without the vote, one rank would leave and the rest would hang in their next
 collective.</p>
@@ -515,6 +666,10 @@ and forwarded by <code>torchrun</code>).</p>
 <p>SIGTERM sent to one worker of four at step 150: all ranks agreed at the next check,
 checkpointed step 160, exited 0. Relaunch with <code>resume: "auto"</code> continued from 161
 with a continuous loss (5.70 → 5.72).</p></div>
+<p>The path now has a committed test. <code>tests/sigterm.py</code> launches two ranks through
+<code>train.py</code>, signals rank 1 only, and checks that both ranks stop on the same step
+with a complete checkpoint and exit code 0, and that a <code>resume: "auto"</code> run logs
+the uninterrupted run's losses from there on. It runs on CPU in CI.</p>
 
 <h3 id="trainer-bench">4.6 Benchmark mode</h3>
 <p><code>--steps N</code> runs exactly N steps with no checkpointing and no wandb, then prints
@@ -522,7 +677,45 @@ peak memory and <code>steady tps</code>: the mean over the log windows that <em>
 after <code>--warmup-steps</code> (default <code>min(20, N // 2)</code>). Warm-up covers
 compilation, allocator growth and the GPU's clock settling. The methodology section of
 <code>notes/CHANGES.md</code> explains why short and long runs are not comparable and why A/B
-runs must be interleaved (<a href="#perf-method">section 16.1</a>).</p>
+runs must be interleaved (<a href="#perf-method">section 16.1</a>). Benchmark mode also turns
+the eval loop off.</p>
+
+<h3 id="trainer-eval">4.7 Held-out eval</h3>
+<p><code>"eval": {"every": 500, "source": ...}</code> reports the objective's loss on a
+held-out dataset during training. It is off by default.</p>
+<ul>
+  <li><b>The batches are fixed.</b> <code>_load_eval_batches</code> builds a second loader
+      over <code>eval.source</code> with the training data's row format, takes the first
+      <code>eval.batches</code> (8) microbatches for this dp rank, keeps them on CPU and
+      closes the loader. Every eval scores the same rows.</li>
+  <li><b>It is a collective.</b> Every rank runs <code>evaluate()</code> on the same step:
+      under <code>no_grad</code>, mean loss over its batches, then an
+      <code>all_reduce("avg")</code> over the sync axis. Rank 0 prints
+      <code>eval step=N || val_loss=...</code> and logs <code>eval/loss</code> to wandb.</li>
+  <li><b>It leaves training's random stream alone.</b> The CPU and CUDA RNG states are saved,
+      the generator is seeded with <code>seed + 1 + dp coordinate</code> for the pass, and the
+      states are put back. An objective that draws noise (masked diffusion) therefore sees
+      the same noise at every eval, and training is bit-for-bit what it would have been
+      without the eval. <code>tests/trainer.py</code> checks both for AR and for masked
+      diffusion.</li>
+  <li><b>Under FSDP</b> the pass ends with <code>parallel.reshard()</code>: no backward came
+      to free the root unit.</li>
+  <li><b>Under PP</b> it goes through <code>PP.evaluate</code>, a forward-only pass stage by
+      stage, and the last stage's loss is summed over <code>pp</code> first.</li>
+</ul>
+<p>For masked diffusion the number is the objective's NLL bound at one noise level per row, so
+it is a noisy estimate rather than an average over noise levels.</p>
+
+<h3 id="trainer-cpu">4.8 The CPU path</h3>
+<p>When <code>torch.cuda.is_available()</code> is false the trainer runs the whole job on CPU:
+fp32, autocast disabled, gloo, a prefetcher that only holds one batch ahead (no stream, no
+copy), and no CUDA RNG state in checkpoints. The comment in the code is direct about its
+purpose: far too slow to train anything real; it is how the tests run a mesh through the real
+entry point without GPUs. <code>tests/trainer.py</code> and <code>tests/sigterm.py</code> use
+it. Two small things came with it: <code>data.tokenizer</code> may be the path of a local
+<code>tokenizer.json</code> (<code>utils.load_tokenizer</code>), so a test needs no network,
+and the dense fused loss has a CPU fallback for its CUDA-only <code>addmm</code>
+(<a href="#loss-how">section 8.2</a>).</p>
 
 <h2 id="core">5. Core: mesh, collectives, placements</h2>
 <p class="files">torchure/core/{mesh,collective,placement,dtensor,grad_helper,meta}.py</p>
@@ -578,9 +771,15 @@ axes as one. <code>build_mesh</code> always adds:</p>
   <tr><td><code>dp</code></td><td><code>dp_replicate × dp_shard</code> (<code>× ep</code> under expert parallel)</td><td>every rank that reads its own data. The loader split, loss averaging and dense grad sync run over it.</td></tr>
   <tr><td><code>dp_expert</code></td><td><code>dp_replicate × dp_shard</code> (only with ep)</td><td>ranks holding a replica of the same experts</td></tr>
   <tr><td><code>dp_replicate_ep</code></td><td><code>dp_replicate × ep</code> (only with ep)</td><td>ranks holding a whole replica of a dense FSDP shard</td></tr>
+  <tr><td><code>dp_cp</code></td><td><code>dp_replicate × dp_shard × cp</code> (only with cp)</td><td>the gradient sync and loss averaging axis: CP ranks share a batch but are data parallel over its tokens</td></tr>
+  <tr><td><code>dp_replicate_cp</code></td><td><code>dp_replicate × cp</code> (only with cp)</td><td>ranks holding a replica of the same FSDP shard</td></tr>
 </table>
-<p>In a config, <code>"dp": N</code> is shorthand for <code>"dp_shard": N</code>. TP peers share
-a <code>dp</code> coordinate, so they read the same batch.</p>
+<p>In a config, <code>"dp": N</code> is shorthand for <code>"dp_shard": N</code>. TP, CP and PP
+peers share a <code>dp</code> coordinate, so they read the same batch: the loader is keyed by
+the dp coordinate and nothing else. <code>build_mesh</code> asserts that <code>cp</code> and
+<code>ep</code> are not both present.</p>
+<p><code>pp</code> is the outermost axis, so a stage is a contiguous run of ranks and every
+other axis lives inside one stage: each stage has its own dp, cp and tp groups.</p>
 
 <h3 id="core-coll">5.2 <code>collective.py</code></h3>
 <p>Thin wrappers over <code>torch.distributed</code> with a fixed contract:</p>
@@ -607,9 +806,19 @@ then sums: the same mean, and nothing to do afterwards. NCCL uses its native ave
 <p><b>Uneven <code>all_to_all</code></b> takes <code>input_splits</code> and
 <code>output_splits</code>: how many rows this rank sends to, and receives from, each
 coordinate. Every pair of ranks must agree, so callers exchange counts first.</p>
-<p><b><code>ring_send_recv</code></b> sends to coordinate+1 and receives from coordinate−1 in
-one <code>batch_isend_irecv</code>. Batched, because a blocking send-then-receive on every
-rank would deadlock.</p>
+<p><b><code>ring_send_recv</code></b> sends to coordinate+<code>shift</code> and receives
+from coordinate−<code>shift</code> in one <code>batch_isend_irecv</code>. Batched, because a
+blocking send-then-receive on every rank would deadlock. <code>shift=-1</code> turns the ring
+the other way, which is the backward of a <code>shift=1</code> pass (context parallel).</p>
+<p><b><code>send_recv</code></b> is directed point-to-point along an axis: send one tensor to
+coordinate <code>dst</code> and / or receive into a buffer from coordinate <code>src</code>, as
+<em>one</em> batched operation that returns when both halves are done. The peer must issue
+the matching halves. When two neighbours each have something for the other (pipeline
+parallel's 1F1B steady state: an activation going up, a gradient coming down), both must put
+the send and the receive in the same call; two separate blocking calls would deadlock.</p>
+<p>Both go through a host copy when the backend is gloo and the tensor is on CUDA
+(<code>_host_p2p</code>): gloo's collectives copy CUDA tensors themselves, its send / recv do
+not. That combination only occurs when smoke-testing several ranks on one GPU.</p>
 
 <h3 id="core-place">5.3 Placements and the bookkeeping DTensor</h3>
 <p>A <b>placement</b> says how one tensor is laid out along <em>one</em> mesh axis:</p>
@@ -656,8 +865,14 @@ total = total ** 0.5
 torch._foreach_mul_(grads, clamp(max_norm / (total + 1e-6), max=1.0))</code></pre>
 <p>The trainer's <code>_grad_shard_dims(param)</code> concatenates the axes from the
 data-parallel engine (<code>("dp_shard",)</code> under FSDP, <code>()</code> under DDP), from
-TP (<code>("tp",)</code> if TP cut this parameter) and from EP. Under HSDP gradients are
-already averaged across <code>dp_replicate</code>, so only <code>dp_shard</code> counts.</p>
+TP (<code>("tp",)</code> if TP cut this parameter), from EP, and from PP
+(<code>("pp",)</code> for every parameter: each one lives on one stage, so the global norm
+sums over stages). Under HSDP gradients are already averaged across
+<code>dp_replicate</code>, so only <code>dp_shard</code> counts.</p>
+<p>One case fits neither "sharded over an axis" nor "replicated over all of it": under PP a
+tied embedding / head weight sits on exactly two of the stages. <code>clip_grad_norm</code>
+takes <code>counts(param) -> bool</code> for that; <code>PP.counts</code> returns False for
+the last stage's copy, whose norm is multiplied by zero (it is still clipped).</p>
 <div class="box m"><b class="t">Measured (notes/CHANGES.md, RTX A6000, 0.6B)</b>
 <p>The clip costs about 10.3 ms of a 570 ms step (1.8%): 3.4 ms to read 2.14 GiB of fp32
 gradients for the norm and 6.9 ms to scale them. Both run at the card's memory-bandwidth
@@ -823,7 +1038,8 @@ allocator does not reuse their memory while the compute stream still reads them)
 the next copy. No Python thread is involved.</p>
 <p>Because the prefetcher is one batch ahead of training, a checkpoint saves the held batch
 (<code>prefetcher_dp{r}.pt</code>) and resume hands it back as <code>first_batch</code>. The
-resumed run then sees every batch exactly once.</p>
+resumed run then sees every batch exactly once. On a CPU device there is no stream and no
+copy; the prefetcher still holds one batch ahead so checkpoints look the same.</p>
 
 <h3 id="data-shards">6.7 Token shards</h3>
 <p><code>python -m torchure.dataloader.tokenize_shards</code> turns a raw source into
@@ -842,12 +1058,12 @@ written last, so a half-written source is unreadable.</p>
 <p>Training at that shape needs about 240k tok/s, so the loader has roughly 40× headroom.</p></div>
 
 <h2 id="models">7. Models</h2>
-<p class="files">torchure/models/{layers,builder,moe}.py, models/{qwen3,olmo3,kimi_k31,looped,vlm}/</p>
+<p class="files">torchure/models/{layers,builder,moe}.py, models/{qwen3,llama3,olmo3,kimi_k31,looped,vlm}/</p>
 
 <h3 id="models-contract">7.1 The contract</h3>
 <p>Models subclass <code>layers.LanguageModel</code> and are registered in
 <code>models/builder.py</code> (<code>qwen3_dense</code>, <code>olmo3</code>,
-<code>kimi_k31</code>, <code>looped_qwen3</code>, <code>qwen3_vl</code>). What the trainer, the
+<code>llama3</code>, <code>kimi_k31</code>, <code>looped_qwen3</code>, <code>qwen3_vl</code>). What the trainer, the
 parallelism engines and the objectives need:</p>
 <table>
   <tr><th>member</th><th>who uses it</th></tr>
@@ -856,10 +1072,25 @@ parallelism engines and the objectives need:</p>
   <tr><td><code>lm_head</code> (<code>nn.Linear</code>)</td><td>the fused loss reads <code>lm_head.weight</code> directly</td></tr>
   <tr><td><code>init_weights()</code></td><td>sets <em>all</em> state, buffers included, elementwise; works on meta-built or sharded models</td></tr>
   <tr><td><code>tp_plan(tp_size, vocab_parallel)</code></td><td>which modules tensor parallel splits and how</td></tr>
+  <tr><td><code>cp_plan()</code></td><td>what context parallel hooks: <code>attention</code> (modules with a <code>scaled_self_attention(Q, K, V, mask)</code> method), <code>positions</code> (the RoPE modules), <code>causal</code>, optional per-module <code>windows</code></td></tr>
+  <tr><td><code>pp_plan()</code></td><td>how pipeline parallel cuts the model: <code>blocks</code>, <code>first</code> / <code>last</code> (attribute names only stage 0 / the last stage runs), <code>hidden_dim</code>, optional per-block <code>costs</code></td></tr>
   <tr><td><code>ep_plan()</code></td><td>expert banks for expert parallel (empty for dense models)</td></tr>
   <tr><td><code>balance_step(reduce)</code></td><td>MoE load balancing once per optimizer step (no-op for dense)</td></tr>
   <tr><td><code>forward(ids, ..., return_final_hidden=True)</code></td><td>returns the final norm's output, skipping the head</td></tr>
+  <tr><td><code>forward(ids, ..., inputs_embeds=x)</code></td><td>needed for PP: <code>x</code> stands in for the embedding lookup (the previous stage's output); the ids still set positions</td></tr>
   <tr><td><code>activation_checkpointing</code>, <code>supports_doc_mask</code>, <code>doc_mask_eos</code>, <code>image_size</code>, <code>num_image_tokens</code></td><td>optional features, off by default</td></tr>
+</table>
+<p>The base class's <code>tp_plan</code>, <code>cp_plan</code> and <code>pp_plan</code> raise
+<code>NotImplementedError</code>; a model that cannot support an axis overrides the method to
+raise with the reason. Which model has which plan:</p>
+<table>
+  <tr><th>model</th><th>tp</th><th>cp</th><th>pp</th><th>ep</th></tr>
+  <tr><td>Qwen3</td><td>yes</td><td>yes</td><td>yes (tied weight on both end stages)</td><td></td></tr>
+  <tr><td>Llama 3</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+  <tr><td>OLMo 3</td><td>yes</td><td>yes (ring applies the sliding windows)</td><td>yes</td><td></td></tr>
+  <tr><td>looped Qwen3</td><td>yes</td><td>yes</td><td>yes (stages cut by cost)</td><td></td></tr>
+  <tr><td>Qwen3 VL</td><td>no</td><td>no</td><td>yes (vision tower on stage 0)</td><td></td></tr>
+  <tr><td>Kimi K3.1</td><td>vocab only</td><td>no</td><td>no</td><td>yes</td></tr>
 </table>
 <p>A warning in <code>layers.py</code>: attribute names inside these modules are part of every
 model's <code>state_dict</code> keys, so renaming one breaks existing checkpoints.</p>
@@ -951,7 +1182,14 @@ d = 1024).</p>
       <code>torch.utils.checkpoint.checkpoint(..., use_reentrant=False)</code> when
       activation checkpointing is on and grad is enabled.</li>
   <li><b><code>inputs_embeds</code></b> replaces the embedding lookup (the VLM splices image
-      features in); the ids still set positions.</li>
+      features in; a pipeline stage passes the previous stage's output); the ids still set
+      positions.</li>
+  <li><b><code>scaled_self_attention(Q, K, V, mask)</code></b> is its own method: everything
+      between RoPE and <code>o_proj</code>. That is the seam context parallel replaces with
+      ring attention.</li>
+  <li><b><code>transformer_blocks()</code></b> returns the blocks this rank really holds; under
+      pipeline parallel the rest of <code>blocks</code> are <code>nn.Identity</code>, and
+      init, the TP plan and activation checkpointing all skip them.</li>
 </ul>
 <p><b><code>tp_plan</code>:</b> two regions per block. Attention: <code>q/k/v_proj</code> are
 column linears, <code>o_proj</code> the row linear. MLP: <code>gate/up_proj</code> column,
@@ -959,8 +1197,32 @@ column linears, <code>o_proj</code> the row linear. MLP: <code>gate/up_proj</cod
 query heads that share it, so <code>tp</code> must divide <code>num_kv_heads</code>.
 <code>q_norm</code> / <code>k_norm</code> are "shared" (one weight, each rank sees only its
 heads); the block norms and final norm are "seq_local".</p>
+<p><b><code>cp_plan</code>:</b> every block's <code>gqa</code>, the one <code>rope</code>
+module, and <code>causal</code> as configured. <b><code>pp_plan</code>:</b> cut
+<code>blocks</code>; <code>token_emb</code> runs on stage 0 only, <code>norm</code> and
+<code>lm_head</code> on the last. Because the head weight is the embedding weight, both end
+stages keep it.</p>
 
-<h3 id="models-olmo">7.4 OLMo 3</h3>
+<h3 id="models-llama">7.4 Llama 3</h3>
+<p><code>models/llama3/llama3.py</code> is self-contained and exists partly to prove the model
+contract is not Qwen-shaped: the trainer and the engines needed no change for it
+(<code>notes/ROADMAP.md</code>, M2). It is a pre-norm decoder with RoPE, GQA, SwiGLU and
+RMSNorm, and differs from Qwen3 in exactly the places that exercise the contract:</p>
+<ul>
+  <li><b>No QK-norm</b>, so its TP plan has no "shared" modules.</li>
+  <li><b>Untied embedding and head by default</b> (the 8B / 70B and 3.1 shapes);
+      <code>tie_embeddings: true</code> ties them (the 3.2 1B / 3B shapes). Pipeline parallel
+      therefore sees both the nothing-shared and the tied case from one model class.</li>
+  <li><b><code>head_dim = emb_dim / num_heads</code></b>, RoPE base 500k, norm eps 1e-5, and
+      the MLP width is given rather than derived (14,336 at 8B).</li>
+</ul>
+<p>Defaults are the 8B shape: 32 layers, 32 heads, 8 KV heads, width 4096, vocab 128,256,
+8.03B parameters. Attribute names follow the other models (<code>token_emb</code>,
+<code>blocks</code>, <code>attn</code>, <code>ffn</code>), not the Hugging Face checkpoint's,
+and there is no pretrained-weight import. It has TP, CP and PP plans and document masking,
+and is tested on CPU only.</p>
+
+<h3 id="models-olmo">7.5 OLMo 3</h3>
 <p>Follows <code>allenai/olmo-3-7b</code>; defaults are the real 7B shape (32 layers, 32
 heads, width 4096, FFN 11,008, vocab 100,278). Differences from Qwen3:</p>
 <ul>
@@ -977,8 +1239,11 @@ that stays correct when heads are sharded over TP. And the sliding window is an 
 boolean mask over SDPA rather than a flash-attention window argument: same math, more memory
 at long sequence lengths. Under doc masking, one <code>BlockMask</code> is built per window
 size and each block picks its own.</p>
+<p>Its <code>cp_plan</code> adds <code>windows</code>, one per attention module: under context
+parallel the ring applies each layer's sliding window on global positions. Its
+<code>pp_plan</code> is Qwen3's, and with an untied head nothing is shared between stages.</p>
 
-<h3 id="models-kimi">7.5 Kimi K3.1 (scaled to about 4B)</h3>
+<h3 id="models-kimi">7.6 Kimi K3.1 (scaled to about 4B)</h3>
 <p>A scaled-down reimplementation of a much larger architecture; the file's docstring lists
 what was kept. Defaults: 28 layers at width 2048, of which 21 use KDA and 7 use MLA (1-based
 layers 4, 8, …, 28); the first layer has a dense MLP, the other 27 a latent MoE with 56
@@ -1085,18 +1350,26 @@ current partial, weighted by a learned per-sublayer query against the RMS-normed
 Queries start at zero, so the mix starts uniform.</p>
 <p><b>Parallelism for Kimi:</b> <code>tp_plan</code> is vocab-only (neither the KDA scan, MLA's
 bottleneck nor expert dispatch fits the column/row region shape), so scaling is FSDP over
-<code>blocks</code> plus expert parallel. The config turns block compile off and activation
+<code>blocks</code> plus expert parallel; TP with EP is allowed now that the validator no
+longer refuses it. <code>cp_plan</code> and <code>pp_plan</code> raise with their reasons. KDA
+is a recurrence along the sequence (each chunk needs the state the previous one left), not
+attention over a set of keys a ring can visit in any order. And with block attention
+residuals a block reads every earlier group's output, so a stage boundary would have to
+carry a list of activations where PP passes one tensor per microbatch. The config turns block compile off and activation
 checkpointing on; without checkpointing even micro batch 4 ran out of memory in the notes'
 sweep.</p>
 
-<h3 id="models-exp">7.6 Experimental: looped, VLM, masked diffusion</h3>
+<h3 id="models-exp">7.7 Experimental: looped, VLM, masked diffusion</h3>
 <h4>Looped transformer (<code>models/looped/looped.py</code>)</h4>
 <p><code>tokens → prelude → [core] × num_loops → coda → head</code>. The core is <b>one module
 in <code>blocks</code></b>, so FSDP gathers its weights once and keeps them for every
 iteration, and compile traces the unrolled loop as one graph. It is reachable only through
 <code>blocks[core_index]</code>: a second attribute would put every core weight in the
 <code>state_dict</code> twice. Activation checkpointing is applied per block application
-inside the core. The init scale uses the unrolled depth.</p>
+inside the core. The init scale uses the unrolled depth. Under context parallel the ring
+runs once per loop of the shared core. Its <code>pp_plan</code> adds <code>costs</code>
+(<code>layers × num_loops</code> for the core, 1 for every other block), so pipeline stages
+are cut to even out cost rather than block count.</p>
 
 <h4>Qwen3 + SigLIP VLM (<code>models/vlm/</code>)</h4>
 <p>LLaVA-style: a SigLIP vision tower (module names match Hugging Face's, so pretrained
@@ -1105,7 +1378,11 @@ weights would be a key rename), a two-layer MLP projector with optional pixel sh
 image features into the <code>&lt;|image_pad|&gt;</code> placeholder positions. The tower and
 projector sit in FSDP's root unit and are not compiled. Tensor parallel is not supported
 (<code>tp_plan</code> raises): TP's embedding hooks shard the sequence before the image
-features land.</p>
+features land. Context parallel is refused too: a CP rank sees only its tokens of a row, so it
+cannot tell which image features its placeholders take. (Before 12-04 the VLM inherited
+Qwen3's <code>cp_plan</code> and would have spliced the wrong features in silently.) Pipeline
+parallel works: the vision tower and projector go on stage 0, and later stages receive
+embeddings with the image features already spliced in.</p>
 
 <h4>Masked diffusion (<code>objectives/masked_diffusion.py</code>)</h4>
 <p>MDLM / LLaDA. Each sequence draws a noise level <code>t ~ U(eps, 1)</code>; each token is
@@ -1115,7 +1392,10 @@ replaced by <code>[MASK]</code> with probability <code>t</code>; the model, with
 no next-token shift. It reuses the fused loss through per-token <code>weights</code>. The
 trainer rejects <code>doc_mask</code> with <code>causal: false</code>: the doc mask is causal
 and finds documents by EOS in ids the objective may have masked.
-<code>inference/diffusion_generate.py</code> samples with low-confidence remasking.</p>
+<code>inference/diffusion_generate.py</code> samples with low-confidence remasking. Under
+context parallel the noise is drawn on the full row (CP peers share an RNG stream, so they
+draw the same) and each rank then keeps its tokens; the ring uses the contiguous layout.
+Pipeline parallel refuses this objective.</p>
 <div class="box m"><b class="t">Measured (notes/EXPERIMENTAL_ARCHS.md, 4× H100 NVL, DDP)</b>
 <p>AR baseline 238k tok/s; diffusion 199k (−16%: bidirectional attention cannot skip the
 upper triangle); looped at the same depth 249k (+4.5%: it all-reduces 48% of the gradients);
@@ -1128,7 +1408,11 @@ check, not a quality claim.</p></div>
 <p>An <b>objective</b> owns the loss, so models stay decoupled from loss functions. The trainer
 calls <code>objective.compute_loss(model, batch)</code> and nothing else. Two are registered:
 <code>AR</code> (next-token) and <code>masked_diffusion</code>. Extra batch keys
-(<code>pixel_values</code>) are forwarded to the model.</p>
+(<code>pixel_values</code>) are forwarded to the model. The objective is also where a batch
+is cut down for context parallel: with <code>objective.cp</code> set it shifts the labels on
+the full row, keeps this rank's tokens of ids and labels (<code>cp.local</code>), and scales
+the resulting loss (<a href="#par-cp">section 9.5</a>). That path requires
+<code>fused_linear_ce</code>.</p>
 
 <h3 id="loss-why">8.1 Why the head and the loss are fused</h3>
 <p>With a 151,936-token vocabulary, <code>logits = lm_head(hidden)</code> is the largest
@@ -1144,7 +1428,7 @@ processed in <b>chunks</b>: compute a chunk's logits, take its loss and its cont
 both gradients, discard the logits. Nothing logits-sized outlives a chunk.</p>
 
 <h3 id="loss-how">8.2 <code>_FusedLinearCE</code></h3>
-<pre><code><span class="c"># forward, per chunk of ce_chunk_size rows (the compiled kernel _chunk_fwd):</span>
+<pre><code><span class="c"># forward, per chunk of ce_chunk_size rows (the kernel _chunk_fwd, compiled on CUDA):</span>
 logits = (hidden @ weight.t()).float()                     <span class="c"># bf16 GEMM, fp32 result</span>
 lse    = torch.logsumexp(logits, dim=-1)
 target = logits.gather(1, safe).squeeze(1)
@@ -1166,7 +1450,10 @@ grad_hidden.mul_(grad_out / n_valid);  grad_weight.mul_(grad_out / n_valid)</cod
       row is computed in fp32 and scattered over the bf16 value.</li>
   <li><b>The <code>addmm</code></b> is a bf16 GEMM accumulating straight into an fp32
       <code>(V, D)</code> buffer: no per-chunk temporary. This overload has only a CUDA
-      kernel, which is why <code>tests/fused_linear_ce.py</code> needs a GPU.</li>
+      kernel. On CPU the loss now falls back to <code>grad_weight.addmm_</code> on fp32
+      casts, and <code>_chunk_fwd</code> runs uncompiled, which is what lets the trainer's
+      CPU path use the fused loss. <code>tests/fused_linear_ce.py</code> itself still builds
+      bf16 CUDA tensors and needs a GPU.</li>
   <li><b>Backward scales in place</b> and drops its references. The gradients are plain
       <code>ctx</code> attributes, not <code>save_for_backward</code>, which is what makes the
       in-place multiply legal. Consequence: backward runs once; a second call raises a clear
@@ -1196,6 +1483,10 @@ sum, all-reduced once after the loop.</p>
       code, outside <code>model.forward</code>, is still reading the head weight.</li>
   <li><code>grad_weight</code> reaches <code>lm_head.weight</code> as an ordinary autograd
       gradient, so the tied embedding and the DDP / FSDP grad hooks behave as usual.</li>
+  <li><b>Under context parallel</b> the loss is a mean over this rank's tokens only, so the
+      objective multiplies it by <code>cp.loss_scale(count)</code>.</li>
+  <li><b>Under pipeline parallel</b> only the last stage has a head and labels to score, so
+      only it calls the objective; the other stages never touch the loss.</li>
 </ul>
 <div class="box m"><b class="t">Measured (notes/CHANGES.md round 2, A40, 0.6B, batch 2)</b>
 <p>Unfused: ~12,730 tok/s, 29.7 GiB peak. Fused at chunk 4096 (adopted): ~13,180 tok/s
@@ -1204,9 +1495,9 @@ writes the softmax directly in bf16 is recorded as expected to save about 2.3 Gi
 yet measured.</p></div>
 
 <h2 id="par">9. Parallelism</h2>
-<p class="files">torchure/parallelism/{data_parallel,fsdp2,tensor_parallel,tp_overlap,expert_parallel}.py</p>
+<p class="files">torchure/parallelism/{data_parallel,fsdp2,tensor_parallel,tp_overlap,context_parallel,expert_parallel,pipeline_parallel}.py</p>
 
-<p>Four engines. The first two decide how the <b>data-parallel</b> axes hold the model, and
+<p>Six engines. The first two decide how the <b>data-parallel</b> axes hold the model, and
 exactly one of them is always attached as <code>trainer.parallel</code>. They expose the same
 surface (<code>requires_sync</code>, <code>sync()</code>, <code>shard_dims</code>,
 <code>shard_dim_of</code>, <code>full_shape_of</code>) so <code>train_step</code> and the
@@ -1216,8 +1507,15 @@ checkpointer never branch on which one is in use.</p>
   <tr><td>DDP</td><td>nothing; every rank holds a replica</td><td>none</td><td>all-reduce of every gradient</td><td>throughput (more data per step)</td></tr>
   <tr><td>FSDP</td><td>every parameter, along dim 0</td><td>all-gather each unit's weights</td><td>all-gather again, reduce-scatter gradients</td><td>memory: weights, grads and optimizer state ÷ N</td></tr>
   <tr><td>TP (+SP)</td><td>linears, by output or input features</td><td>one collective per region</td><td>one per region</td><td>splits one sequence's activations and compute</td></tr>
+  <tr><td>CP</td><td>each sequence, along its length</td><td><code>cp − 1</code> ring hops of K/V per attention layer</td><td>the same hops, reversed</td><td>activation memory for long sequences</td></tr>
   <tr><td>EP</td><td>MoE experts</td><td>two all-to-alls per MoE layer</td><td>two per MoE layer</td><td>expert memory; tokens travel instead of weights</td></tr>
+  <tr><td>PP</td><td>the layers, into contiguous stages</td><td>one activation per microbatch per stage boundary</td><td>one gradient per microbatch per boundary</td><td>model state ÷ stages, with little communication; costs idle time (the bubble)</td></tr>
 </table>
+<div class="box w"><b class="t">Status of CP and PP</b>
+<p>Context parallel and pipeline parallel landed on 2026-12-04 and are verified on CPU over
+gloo only. <code>notes/CHANGES.md</code> (round 4) is explicit: nothing there has run on a GPU,
+so there is no throughput, memory or bubble number yet. Everything in sections 9.5 and 9.6
+describes what the code does, not how fast it does it.</p></div>
 
 <h3 id="par-ddp">9.1 DDP</h3>
 <p>Every rank along <code>dp</code> holds a full replica and gets different data. After
@@ -1294,6 +1592,65 @@ would not free it: activations saved for backward keep the weight tensor alive.
 the memory while keeping the tensor object and its shape; <code>_alloc_storage</code> resizes
 it back before the next gather.</p>
 
+<figure>
+<svg viewBox="0 0 890 248" width="890" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-fsdp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<rect x="30" y="54" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="30" y="86" width="54" height="32" rx="0" fill="var(--accent)" fill-opacity="0.35" stroke="currentColor" stroke-width="1.2"/>
+<rect x="30" y="118" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="30" y="150" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="57" y="200" text-anchor="middle">param.data</text>
+<text x="57" y="215" text-anchor="middle" style="fill:var(--muted);font-size:11px">fp32 master</text>
+<text x="57" y="230" text-anchor="middle" style="fill:var(--muted);font-size:11px">1/4 of the rows</text>
+<rect x="220" y="54" width="54" height="32" rx="0" fill="var(--accent)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="220" y="86" width="54" height="32" rx="0" fill="var(--blue)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="220" y="118" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="220" y="150" width="54" height="32" rx="0" fill="var(--red)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="247" y="200" text-anchor="middle">param.data</text>
+<text x="247" y="215" text-anchor="middle" style="fill:var(--muted);font-size:11px">bf16 buffer</text>
+<text x="247" y="230" text-anchor="middle" style="fill:var(--muted);font-size:11px">all rows</text>
+<rect x="420" y="54" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="420" y="86" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="420" y="118" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<rect x="420" y="150" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="447" y="200" text-anchor="middle">full gradient</text>
+<text x="447" y="215" text-anchor="middle" style="fill:var(--muted);font-size:11px">this rank's</text>
+<text x="447" y="230" text-anchor="middle" style="fill:var(--muted);font-size:11px">batch only</text>
+<rect x="620" y="54" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="620" y="86" width="54" height="32" rx="0" fill="var(--green)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<rect x="620" y="118" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="620" y="150" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="647" y="200" text-anchor="middle">param.grad</text>
+<text x="647" y="215" text-anchor="middle" style="fill:var(--muted);font-size:11px">fp32, averaged</text>
+<text x="647" y="230" text-anchor="middle" style="fill:var(--muted);font-size:11px">1/4 of the rows</text>
+<rect x="800" y="54" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="800" y="86" width="54" height="32" rx="0" fill="var(--accent)" fill-opacity="0.35" stroke="currentColor" stroke-width="1.2"/>
+<rect x="800" y="118" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<rect x="800" y="150" width="54" height="32" rx="0" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="827" y="200" text-anchor="middle">param.data</text>
+<text x="827" y="215" text-anchor="middle" style="fill:var(--muted);font-size:11px">AdamW on</text>
+<text x="827" y="230" text-anchor="middle" style="fill:var(--muted);font-size:11px">the shard</text>
+<line x1="92" y1="118" x2="212" y2="118" stroke="var(--blue)" stroke-width="1.6" marker-end="url(#ar-fsdp)"/>
+<text x="152" y="108" text-anchor="middle" style="fill:var(--blue);font-weight:700">all_gather</text>
+<text x="152" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">forward-pre hook</text>
+<line x1="282" y1="118" x2="412" y2="118" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar-fsdp)"/>
+<text x="347" y="108" text-anchor="middle" style="fill:currentColor;font-weight:700">forward, backward</text>
+<text x="347" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">unit is whole</text>
+<line x1="482" y1="118" x2="612" y2="118" stroke="var(--blue)" stroke-width="1.6" marker-end="url(#ar-fsdp)"/>
+<text x="547" y="108" text-anchor="middle" style="fill:var(--blue);font-weight:700">reduce_scatter</text>
+<text x="547" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">last grad hook</text>
+<line x1="682" y1="118" x2="792" y2="118" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar-fsdp)"/>
+<text x="737" y="108" text-anchor="middle" style="fill:currentColor;font-weight:700">sync()</text>
+<text x="737" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">optimizer.step</text>
+<text x="57" y="22" text-anchor="middle" style="fill:var(--muted)">FREE</text>
+<text x="247" y="22" text-anchor="middle" style="fill:var(--muted)">UNSHARDED</text>
+<text x="647" y="22" text-anchor="middle" style="fill:var(--muted)">FREE again</text>
+<text x="247" y="38" text-anchor="middle" style="fill:var(--muted);font-size:11px">rows from ranks 0-3</text>
+<text x="57" y="38" text-anchor="middle" style="fill:var(--muted);font-size:11px">this rank: 1</text>
+</svg>
+<figcaption>One weight under FSDP with <code>dp_shard = 4</code>, seen from rank 1. Colours in the gathered buffer are the ranks the rows came from. The full-size tensors (middle) exist only while the unit computes; everything the optimizer and the checkpoint touch is a quarter.</figcaption>
+</figure>
+
 <h4>Units and their lifecycle</h4>
 <p>The caller passes the submodules to gather and free together; the trainer passes
 <code>model.blocks</code>. Everything <em>not</em> inside a passed unit (embedding, final norm,
@@ -1335,6 +1692,15 @@ head, a VLM's vision tower) forms <b>unit 0, the root</b>.</p>
   <li><b>Missing gradients.</b> A unit that ends its backward short of gradients is closed by
       the next unit's backward-pre hook (backward visits one unit at a time), contributing
       zeros, so every rank still issues the same collectives in the same order.</li>
+  <li><b>Pipeline parallel</b> runs several forwards of a stage before their backwards. That
+      is safe because weights do not change within a step: a re-gather restores exactly what
+      a saved graph expects. But the previous backward resharded every unit, and units with
+      no backward-pre hook of their own (the root, and every unit when
+      <code>reshard_after_forward</code> is off) rely on a <em>forward</em> to gather them
+      again. <code>prepare_backward()</code>, which the pipeline calls before every
+      backward, gathers those. Two smaller accommodations: the recorded unit order ignores
+      repeat visits, and backward does not prefetch a unit the running backward is already
+      done with (a stage whose root holds only the head sees its gradients first).</li>
   <li><b>Hooks are <code>@torch.compiler.disable</code>d.</b> They resize storages, which the
       compiler cannot trace. The graph break lands on a unit boundary, where there is one
       anyway.</li>
@@ -1376,6 +1742,63 @@ whose insides are sharded. Column linears first, then operations that never mix 
 across the split (elementwise, per-head attention), then one row linear. A region costs one
 collective in forward (its output) and one in backward (the gradient of its input). For
 Qwen3 the regions are the attention module and the MLP.</p>
+<figure>
+<svg viewBox="0 0 950 232" width="950" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-tp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="10" y="67" text-anchor="start" style="fill:var(--accent);font-weight:700">tp 0</text>
+<rect x="70" y="40" width="90" height="46" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="115" y="60" text-anchor="middle">x</text>
+<text x="115" y="76" text-anchor="middle" style="fill:var(--muted);font-size:11px">replicated</text>
+<line x1="166" y1="63" x2="194" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="200" y="40" width="130" height="46" rx="4" fill="var(--accent)" fill-opacity="0.25" stroke="currentColor" stroke-width="1.2"/>
+<text x="265" y="60" text-anchor="middle">column linears</text>
+<text x="265" y="76" text-anchor="middle" style="fill:var(--muted);font-size:11px">weight Shard(0)</text>
+<line x1="336" y1="63" x2="364" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="370" y="40" width="136" height="46" rx="4" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="438" y="60" text-anchor="middle">h</text>
+<text x="438" y="76" text-anchor="middle" style="fill:var(--muted);font-size:11px">half the features</text>
+<line x1="512" y1="63" x2="540" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="546" y="40" width="126" height="46" rx="4" fill="var(--accent)" fill-opacity="0.25" stroke="currentColor" stroke-width="1.2"/>
+<text x="609" y="60" text-anchor="middle">row linear</text>
+<text x="609" y="76" text-anchor="middle" style="fill:var(--muted);font-size:11px">weight Shard(1)</text>
+<line x1="678" y1="63" x2="706" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="712" y="40" width="80" height="46" rx="4" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="752" y="68" text-anchor="middle">partial y</text>
+<text x="10" y="177" text-anchor="start" style="fill:var(--blue);font-weight:700">tp 1</text>
+<rect x="70" y="150" width="90" height="46" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="115" y="170" text-anchor="middle">x</text>
+<text x="115" y="186" text-anchor="middle" style="fill:var(--muted);font-size:11px">replicated</text>
+<line x1="166" y1="173" x2="194" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="200" y="150" width="130" height="46" rx="4" fill="var(--blue)" fill-opacity="0.25" stroke="currentColor" stroke-width="1.2"/>
+<text x="265" y="170" text-anchor="middle">column linears</text>
+<text x="265" y="186" text-anchor="middle" style="fill:var(--muted);font-size:11px">weight Shard(0)</text>
+<line x1="336" y1="173" x2="364" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="370" y="150" width="136" height="46" rx="4" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="438" y="170" text-anchor="middle">h</text>
+<text x="438" y="186" text-anchor="middle" style="fill:var(--muted);font-size:11px">half the features</text>
+<line x1="512" y1="173" x2="540" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="546" y="150" width="126" height="46" rx="4" fill="var(--blue)" fill-opacity="0.25" stroke="currentColor" stroke-width="1.2"/>
+<text x="609" y="170" text-anchor="middle">row linear</text>
+<text x="609" y="186" text-anchor="middle" style="fill:var(--muted);font-size:11px">weight Shard(1)</text>
+<line x1="678" y1="173" x2="706" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="712" y="150" width="80" height="46" rx="4" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="752" y="178" text-anchor="middle">partial y</text>
+<rect x="826" y="40" width="34" height="156" rx="4" fill="var(--green)" fill-opacity="0.25" stroke="var(--green)" stroke-width="1.2"/>
+<text transform="translate(848,118) rotate(-90)" text-anchor="middle" style="fill:var(--green);font-weight:700">all_reduce</text>
+<line x1="798" y1="63" x2="822" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<line x1="864" y1="63" x2="886" y2="63" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="890" y="40" width="50" height="46" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="915" y="68" text-anchor="middle">y</text>
+<line x1="798" y1="173" x2="822" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<line x1="864" y1="173" x2="886" y2="173" stroke="currentColor" stroke-width="1.3" marker-end="url(#ar-tp)"/>
+<rect x="890" y="150" width="50" height="46" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="915" y="178" text-anchor="middle">y</text>
+<text x="436" y="22" text-anchor="middle" style="fill:var(--muted)">inside the region: sharded on the feature dim, no communication</text>
+<path d="M 200 30 L 200 26 L 672 26 L 672 30" fill="none" stroke="var(--muted)" stroke-width="1.3"/>
+<text x="465" y="222" text-anchor="middle" style="fill:var(--muted);font-size:11px">backward mirrors it: the one collective is an all_reduce of the gradient of x, at region entry</text>
+</svg>
+<figcaption>One tensor-parallel region with <code>tp = 2</code> (plain TP, no sequence parallel). Each rank computes its slice of the hidden features, the row linear turns the slices into partial sums of the output, and one <code>all_reduce</code> makes the output whole.</figcaption>
+</figure>
 <p>The collectives are small <code>autograd.Function</code>s
 (<code>_ReduceGrad</code>, <code>_ReduceOutput</code>, <code>_Gather</code>,
 <code>_Scatter</code>, <code>_Slice</code>) installed by forward hooks on the region:</p>
@@ -1405,9 +1828,14 @@ are one weight shared by all heads, but each rank only sees its own heads ("shar
 SP the block norms see 1/tp of the tokens ("seq_local"). Each rank's gradient for these is a
 partial sum, so <code>tp.sync()</code> concatenates them and does one
 <code>all_reduce(sum)</code>. Everything else replicated needs no communication: TP peers get
-the same batch, so they compute the same gradients. Nothing re-syncs those replicas, which
-relies on kernels being deterministic across peers (the docstring notes Megatron makes the
-same assumption).</p>
+the same batch, so they compute the same gradients. Between checkpoints nothing re-syncs
+those replicas, which relies on kernels being deterministic across peers (the docstring notes
+Megatron makes the same assumption). At every checkpoint the trainer calls
+<code>TP.resync(model, optimizer)</code>: parameters, buffers and the optimizer state of
+everything <em>not</em> sharded over TP are overwritten with TP coordinate 0's copy by
+broadcast, and the largest difference found is returned and printed if non-zero. Coordinate
+0's copy is the one a checkpoint keeps, so after the resync every peer already holds what a
+resume would load.</p>
 <p><b>Building.</b> <code>TP._shard</code> either slices real weights or, for a meta model,
 just creates a meta parameter of the local shape. Entries are kept by
 <code>(module, attribute)</code> rather than by parameter id, because materializing from meta
@@ -1474,10 +1902,530 @@ swapped, so gradients retrace the route.</p>
 <code>dp_shard 2 × ep 2</code> 13,016 at 36.9 GiB. The experts are small (56 of them, hidden
 512), and dense parameters are sharded only two ways under EP.</p></div>
 
-<h3 id="par-compose">9.5 How the axes compose</h3>
-<p>The order of operations in <code>_build_model</code> is the composition rule: <b>TP and EP
-cut first</b> (on the meta model, rewriting shapes), <b>then FSDP shards whatever is left on
-the rank</b> along dim 0, or DDP replicates it.</p>
+<h3 id="par-cp">9.5 Context parallel</h3>
+<p>Split each <b>sequence</b> across the <code>cp</code> axis, so every rank holds
+<code>1/cp</code> of the tokens of every row. Everything that works token by token (the
+embedding, norms, the MLP, the loss) then runs on local tokens with no communication.
+Attention is the one operation that mixes tokens, and it becomes <b>ring attention</b>.</p>
+<div class="box bg"><b class="t">Background: why partial attention results can be merged exactly</b>
+<p>Attention's output for a query is <code>Σ_j softmax(s)_j v_j</code> over all keys. Split
+the keys into blocks. Within block <i>i</i> let <code>Z_i = Σ_{j in i} exp(s_j)</code> and
+<code>out_i</code> be the output of attention normalized over that block alone. Then the
+full output is <code>Σ_i (Z_i / Z) out_i</code> with <code>Z = Σ_i Z_i</code>. So a rank that
+sees the key blocks one at a time only needs to keep, per block, the partial output and
+<code>log Z_i</code> (the <b>logsumexp</b> of the scores).</p></div>
+<div class="math">out = Σ<sub>i</sub> exp(lse<sub>i</sub> − lse) · out<sub>i</sub>, &emsp; lse = logsumexp<sub>i</sub>(lse<sub>i</sub>)</div>
+<p>Every rank keeps its queries and passes its keys and values around the ring. After
+<code>cp − 1</code> hops each rank has attended to every K/V block once.</p>
+<figure>
+<svg viewBox="0 0 840 318" width="840" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-ring" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="162" y="24" text-anchor="middle" style="fill:var(--muted)">rank 0</text>
+<text x="308" y="24" text-anchor="middle" style="fill:var(--muted)">rank 1</text>
+<text x="454" y="24" text-anchor="middle" style="fill:var(--muted)">rank 2</text>
+<text x="600" y="24" text-anchor="middle" style="fill:var(--muted)">rank 3</text>
+<text x="10" y="60" text-anchor="start" style="font-weight:700">step 0</text>
+<text x="10" y="75" text-anchor="start" style="fill:var(--muted);font-size:11px">0 hops</text>
+<rect x="96" y="40" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="129" y="67" text-anchor="middle">Q0</text>
+<rect x="162" y="40" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="195" y="67" text-anchor="middle">KV0</text>
+<line x1="203" y1="86" x2="333" y2="104" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="242" y="40" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="275" y="67" text-anchor="middle">Q1</text>
+<rect x="308" y="40" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="341" y="67" text-anchor="middle">KV1</text>
+<line x1="349" y1="86" x2="479" y2="104" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="388" y="40" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="421" y="67" text-anchor="middle">Q2</text>
+<rect x="454" y="40" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="487" y="67" text-anchor="middle">KV2</text>
+<line x1="495" y1="86" x2="625" y2="104" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="534" y="40" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="567" y="67" text-anchor="middle">Q3</text>
+<rect x="600" y="40" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="633" y="67" text-anchor="middle">KV3</text>
+<text x="674" y="99" text-anchor="start" style="fill:var(--muted);font-size:11px">and rank 3 → rank 0</text>
+<text x="10" y="126" text-anchor="start" style="font-weight:700">step 1</text>
+<text x="10" y="141" text-anchor="start" style="fill:var(--muted);font-size:11px">1 hop</text>
+<rect x="96" y="106" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="129" y="133" text-anchor="middle">Q0</text>
+<rect x="162" y="106" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="195" y="133" text-anchor="middle">KV3</text>
+<line x1="203" y1="152" x2="333" y2="170" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="242" y="106" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="275" y="133" text-anchor="middle">Q1</text>
+<rect x="308" y="106" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="341" y="133" text-anchor="middle">KV0</text>
+<line x1="349" y1="152" x2="479" y2="170" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="388" y="106" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="421" y="133" text-anchor="middle">Q2</text>
+<rect x="454" y="106" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="487" y="133" text-anchor="middle">KV1</text>
+<line x1="495" y1="152" x2="625" y2="170" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="534" y="106" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="567" y="133" text-anchor="middle">Q3</text>
+<rect x="600" y="106" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="633" y="133" text-anchor="middle">KV2</text>
+<text x="674" y="165" text-anchor="start" style="fill:var(--muted);font-size:11px">and rank 3 → rank 0</text>
+<text x="10" y="192" text-anchor="start" style="font-weight:700">step 2</text>
+<text x="10" y="207" text-anchor="start" style="fill:var(--muted);font-size:11px">2 hops</text>
+<rect x="96" y="172" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="129" y="199" text-anchor="middle">Q0</text>
+<rect x="162" y="172" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="195" y="199" text-anchor="middle">KV2</text>
+<line x1="203" y1="218" x2="333" y2="236" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="242" y="172" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="275" y="199" text-anchor="middle">Q1</text>
+<rect x="308" y="172" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="341" y="199" text-anchor="middle">KV3</text>
+<line x1="349" y1="218" x2="479" y2="236" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="388" y="172" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="421" y="199" text-anchor="middle">Q2</text>
+<rect x="454" y="172" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="487" y="199" text-anchor="middle">KV0</text>
+<line x1="495" y1="218" x2="625" y2="236" stroke="var(--muted)" stroke-width="1" marker-end="url(#ar-ring)"/>
+<rect x="534" y="172" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="567" y="199" text-anchor="middle">Q3</text>
+<rect x="600" y="172" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="633" y="199" text-anchor="middle">KV1</text>
+<text x="674" y="231" text-anchor="start" style="fill:var(--muted);font-size:11px">and rank 3 → rank 0</text>
+<text x="10" y="258" text-anchor="start" style="font-weight:700">step 3</text>
+<text x="10" y="273" text-anchor="start" style="fill:var(--muted);font-size:11px">3 hops</text>
+<rect x="96" y="238" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="129" y="265" text-anchor="middle">Q0</text>
+<rect x="162" y="238" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="195" y="265" text-anchor="middle">KV1</text>
+<rect x="242" y="238" width="66" height="44" rx="3" fill="var(--blue)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="275" y="265" text-anchor="middle">Q1</text>
+<rect x="308" y="238" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="341" y="265" text-anchor="middle">KV2</text>
+<rect x="388" y="238" width="66" height="44" rx="3" fill="var(--green)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="421" y="265" text-anchor="middle">Q2</text>
+<rect x="454" y="238" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="487" y="265" text-anchor="middle">KV3</text>
+<rect x="534" y="238" width="66" height="44" rx="3" fill="var(--red)" fill-opacity="0.12" stroke="currentColor" stroke-width="1.2"/>
+<text x="567" y="265" text-anchor="middle">Q3</text>
+<rect x="600" y="238" width="66" height="44" rx="3" fill="var(--accent)" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>
+<text x="633" y="265" text-anchor="middle">KV0</text>
+<text x="96" y="308" text-anchor="start" style="fill:var(--muted)">merge: out = Σ exp(lse_i − lse) · out_i  over the four blocks each rank saw</text>
+</svg>
+<figcaption>Ring attention with <code>cp = 4</code>. Queries (pale) never move. Each rank's K/V block (solid, coloured by owner) moves one rank to the right per hop, so after three hops every rank has attended to all four blocks. Backward sends each block's gradient back the other way.</figcaption>
+</figure>
+<pre><code>kv = stack(K, V)                                       <span class="c"># one tensor, one send per hop</span>
+for step in range(cp):
+    incoming = _RingShift.apply(kv, ...) if step &lt; cp - 1 else None   <span class="c"># launch the NEXT hop first (async)</span>
+    k_pos = index(coord - step)                        <span class="c"># whose block this rank now holds</span>
+    mask  = q_pos[:, None] &gt;= k_pos[None, :]           <span class="c"># causal, on GLOBAL positions</span>
+            (&amp; window) (&amp; same document)
+    out, lse = _block_attention(Q, kv[0], kv[1], mask) <span class="c"># matmul + softmax within the block, fp32 scores</span>
+    hop.work.wait();  kv = incoming
+merged = Σ out_i · exp(lse_i − logsumexp(lse))</code></pre>
+<ul>
+  <li><b>The hop overlaps the compute.</b> The next block's transfer is launched before the
+      current block's attention, so it is in flight while the matmuls run.</li>
+  <li><b><code>_RingShift</code></b> is the autograd Function around the hop. Its backward
+      calls <code>ring_send_recv(grad, shift=-1)</code>: the gradient of a received K/V
+      block belongs to the rank that owns it, so backward turns the ring the other way.</li>
+  <li><b>Masked scores are −1e30, not −inf.</b> A query row with no visible key in some
+      block then gets a finite lse and an exactly zero merge weight instead of NaNs.</li>
+  <li><b>Positions.</b> A forward pre-hook on the model's RoPE module rewrites the position
+      ids to the <em>global</em> positions of this rank's tokens. It requires the model's
+      plain <code>arange</code> positions (no padding mask).</li>
+  <li><b>How it is installed.</b> <code>CP.__init__</code> assigns
+      <code>module.scaled_self_attention = partial(self._ring_attention, window=...)</code>
+      on every attention module in the plan. The engine holds no weights, so it works on a
+      meta model too.</li>
+</ul>
+
+<h4>Layout: zigzag</h4>
+<p>Under causal attention a contiguous split is badly unbalanced: the last rank's tokens see
+everything, the first rank's almost nothing. <code>zigzag</code> (the default for causal
+models) cuts the sequence into <code>2 × cp</code> chunks and gives rank <i>i</i> chunks
+<i>i</i> and <code>2·cp − 1 − i</code>, so every rank holds an early and a late chunk and does
+the same work. Bidirectional attention uses the contiguous split.</p>
+<pre class="dia">
+ cp = 2, a 16-token row cut into 4 chunks:      rank 0: tokens 0-3, 12-15
+                                                rank 1: tokens 4-7,  8-11
+</pre>
+<figure>
+<svg viewBox="0 0 780 232" width="780" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-layout" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="164" y="24" text-anchor="middle" style="font-weight:700">contiguous</text>
+<text x="164" y="40" text-anchor="middle" style="fill:var(--muted);font-size:11px">keys (position) →</text>
+<path d="M 80 50 L 80 50 L 122 92 L 80 92 Z" fill="var(--accent)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="72" y="75" text-anchor="end" style="fill:var(--accent)">rank 0</text>
+<line x1="80" y1="50" x2="248" y2="50" stroke="var(--line)" stroke-width="1"/>
+<line x1="80" y1="50" x2="80" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 80 92 L 122 92 L 164 134 L 80 134 Z" fill="var(--accent)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="72" y="117" text-anchor="end" style="fill:var(--accent)">rank 0</text>
+<line x1="80" y1="92" x2="248" y2="92" stroke="var(--line)" stroke-width="1"/>
+<line x1="122" y1="50" x2="122" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 80 134 L 164 134 L 206 176 L 80 176 Z" fill="var(--blue)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="72" y="159" text-anchor="end" style="fill:var(--blue)">rank 1</text>
+<line x1="80" y1="134" x2="248" y2="134" stroke="var(--line)" stroke-width="1"/>
+<line x1="164" y1="50" x2="164" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 80 176 L 206 176 L 248 218 L 80 218 Z" fill="var(--blue)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="72" y="201" text-anchor="end" style="fill:var(--blue)">rank 1</text>
+<line x1="80" y1="176" x2="248" y2="176" stroke="var(--line)" stroke-width="1"/>
+<line x1="206" y1="50" x2="206" y2="218" stroke="var(--line)" stroke-width="1"/>
+<rect x="80" y="50" width="168" height="168" rx="0" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="262" y="90" text-anchor="start" style="fill:var(--muted);font-size:11px">attention work</text>
+<text x="262" y="112" text-anchor="start" style="fill:var(--accent);font-weight:700">rank 0: 25%</text>
+<text x="262" y="132" text-anchor="start" style="fill:var(--blue);font-weight:700">rank 1: 75%</text>
+<text x="554" y="24" text-anchor="middle" style="font-weight:700">zigzag</text>
+<text x="554" y="40" text-anchor="middle" style="fill:var(--muted);font-size:11px">keys (position) →</text>
+<path d="M 470 50 L 470 50 L 512 92 L 470 92 Z" fill="var(--accent)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="462" y="75" text-anchor="end" style="fill:var(--accent)">rank 0</text>
+<line x1="470" y1="50" x2="638" y2="50" stroke="var(--line)" stroke-width="1"/>
+<line x1="470" y1="50" x2="470" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 470 92 L 512 92 L 554 134 L 470 134 Z" fill="var(--blue)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="462" y="117" text-anchor="end" style="fill:var(--blue)">rank 1</text>
+<line x1="470" y1="92" x2="638" y2="92" stroke="var(--line)" stroke-width="1"/>
+<line x1="512" y1="50" x2="512" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 470 134 L 554 134 L 596 176 L 470 176 Z" fill="var(--blue)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="462" y="159" text-anchor="end" style="fill:var(--blue)">rank 1</text>
+<line x1="470" y1="134" x2="638" y2="134" stroke="var(--line)" stroke-width="1"/>
+<line x1="554" y1="50" x2="554" y2="218" stroke="var(--line)" stroke-width="1"/>
+<path d="M 470 176 L 596 176 L 638 218 L 470 218 Z" fill="var(--accent)" stroke="none" stroke-width="1.3" fill-opacity="0.4"/>
+<text x="462" y="201" text-anchor="end" style="fill:var(--accent)">rank 0</text>
+<line x1="470" y1="176" x2="638" y2="176" stroke="var(--line)" stroke-width="1"/>
+<line x1="596" y1="50" x2="596" y2="218" stroke="var(--line)" stroke-width="1"/>
+<rect x="470" y="50" width="168" height="168" rx="0" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="652" y="90" text-anchor="start" style="fill:var(--muted);font-size:11px">attention work</text>
+<text x="652" y="112" text-anchor="start" style="fill:var(--accent);font-weight:700">rank 0: 50%</text>
+<text x="652" y="132" text-anchor="start" style="fill:var(--blue);font-weight:700">rank 1: 50%</text>
+<text transform="translate(18,134) rotate(-90)" text-anchor="middle" style="fill:var(--muted);font-size:11px">queries ↓</text>
+</svg>
+<figcaption>The causal score matrix of one row, cut into <code>2 × cp = 4</code> chunks for <code>cp = 2</code>. A query row is coloured by the rank that owns it, and only the part it may attend to is filled. Contiguous gives the second rank three times the work; zigzag gives each rank one early and one late chunk.</figcaption>
+</figure>
+
+<h4>Loss and gradients: CP ranks are data parallel over tokens</h4>
+<p>All CP ranks of a dp cell read the <em>same</em> batch (the loader is keyed by the dp
+coordinate). Each keeps its own tokens with <code>cp.local(ids)</code>. Labels are shifted on
+the full row first and sliced afterwards, because a token's target may live on another
+rank.</p>
+<p>A rank's loss covers its own tokens, and its gradients are a partial sum of the row's
+gradients. That is exactly the situation of data-parallel ranks, with tokens in place of
+sequences. So nothing new is needed, only a wider axis:</p>
+<ul>
+  <li>DDP is built with <code>dim="dp_cp"</code>; FSDP's replicate axis becomes
+      <code>dp_replicate_cp</code>, so after each reduce-scatter over <code>dp_shard</code>
+      it all-reduces across the CP peers as it would across HSDP replicas.</li>
+  <li><code>cp.loss_scale(count)</code> returns <code>cp × count / total</code>, where
+      <code>total</code> is the row's scored tokens summed over CP (one scalar all-reduce).
+      Averaged over the sync axis, the scaled losses are the mean over all tokens.</li>
+  <li>The trainer's logged loss is averaged over <code>dp_cp</code> for the same reason.</li>
+</ul>
+
+<h4>Sliding windows and document masking</h4>
+<p>Both are applied by the ring, on global positions. A window (OLMo 3) adds
+<code>q_pos − k_pos &lt; window</code> to the block mask. For document masking the model's own
+mask must stay off, since it would only see this rank's tokens. Instead
+<code>cp.set_documents(ids)</code> is called with each batch's <b>full rows</b> (which every CP
+rank reads anyway), records each token's document number and its position within the
+document, and the ring adds "same document" to each block's mask while the position hook
+hands RoPE the per-document positions.</p>
+
+<h4>Composition and limits</h4>
+<ul>
+  <li><b>With TP:</b> each TP rank runs the ring over its own heads. With sequence parallel on
+      the sequence dim, SP shards what CP left.</li>
+  <li><b>With activation checkpointing:</b> the ring simply runs again inside backward.</li>
+  <li><b>With <code>torch.compile</code>:</b> <code>_ring_attention</code> is
+      <code>@torch.compiler.disable</code>d, so a compiled block splits into graphs around its
+      attention.</li>
+  <li><b>The kernel is not flash attention.</b> <code>_block_attention</code> is a plain
+      matmul and softmax that stores an <code>(S_local × S_local)</code> fp32 score matrix per
+      head per ring step for backward, where flash stores none. The docstring explains why:
+      the flash kernel does return the lse, but as a non-differentiable output, so using it
+      needs a hand-written backward, which is not built. The notes' own conclusion is that a
+      long-context run needs activation checkpointing and will not be fast.</li>
+  <li><b>Not supported:</b> CP with EP; Kimi and the VLM
+      (<a href="#models-contract">section 7.1</a>); attention or padding masks from the
+      model.</li>
+</ul>
+<div class="box w"><b class="t">Verified on CPU only (notes/ROADMAP.md, phase 5)</b>
+<p><code>tests/context_parallel.py</code> checks hidden states, loss, gradients, activation
+checkpointing and three clipped AdamW steps against one process, for DDP and FSDP (including
+padded shards) at cp 2 and 4, bidirectional, with TP, and for Qwen3, Llama 3, OLMo 3 and the
+looped model. The run that would demonstrate the point, sequence length 16,384 at 0.6B that
+runs out of memory without CP (<code>configs/qwen3_dense_climbmix_cp_h100.json</code>), has
+never been launched. The roadmap lists what to check first on a GPU: bf16 through the ring's
+fp32 score matrix, and the async ring hop over NCCL.</p></div>
+
+<h3 id="par-pp">9.6 Pipeline parallel</h3>
+<p>Split the model's <b>layers</b> across the <code>pp</code> axis. Rank <i>s</i> of the axis
+is <b>stage</b> <i>s</i>: it holds a contiguous run of blocks and nothing else, except that
+stage 0 also holds the embedding and the last stage the final norm and head. Activations flow
+stage to stage in forward, and their gradients flow back in backward.</p>
+<p><b>Cutting the model.</b> Whatever a stage does not own is replaced <em>in place</em> by
+<code>Absent</code>, an <code>nn.Identity</code> that returns its first input. Indices and
+names stay what they were, so <b>a stage's <code>state_dict</code> is a subset of the full
+model's under the same keys</b>, which is what later makes checkpoints portable across stage
+counts. The model's ordinary <code>forward</code> still runs on every stage: absent blocks
+pass the activation through, and with its norm an Identity,
+<code>return_final_hidden=True</code> returns the stage's output.</p>
+<figure>
+<svg viewBox="0 0 870 212" width="870" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-ppcut" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="10" y="65" text-anchor="start" style="fill:var(--accent);font-weight:700">stage 0</text>
+<text x="10" y="80" text-anchor="start" style="fill:var(--muted);font-size:11px">pp = 0</text>
+<rect x="86" y="50" width="76" height="34" rx="4" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="124" y="72" text-anchor="middle">token_emb</text>
+<rect x="170" y="50" width="76" height="34" rx="4" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="208" y="72" text-anchor="middle">block 0</text>
+<rect x="254" y="50" width="76" height="34" rx="4" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="292" y="72" text-anchor="middle">block 1</text>
+<rect x="338" y="50" width="76" height="34" rx="4" fill="var(--accent)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="376" y="72" text-anchor="middle">block 2</text>
+<rect x="422" y="50" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="460" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="506" y="50" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="544" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="590" y="50" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="628" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="674" y="50" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="712" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="758" y="50" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="796" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<text x="10" y="181" text-anchor="start" style="fill:var(--blue);font-weight:700">stage 1</text>
+<text x="10" y="196" text-anchor="start" style="fill:var(--muted);font-size:11px">pp = 1</text>
+<rect x="86" y="166" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="124" y="188" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="170" y="166" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="208" y="188" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="254" y="166" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="292" y="188" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="338" y="166" width="76" height="34" rx="4" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="376" y="188" text-anchor="middle" style="fill:var(--muted);font-size:11px">Identity</text>
+<rect x="422" y="166" width="76" height="34" rx="4" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="460" y="188" text-anchor="middle">block 3</text>
+<rect x="506" y="166" width="76" height="34" rx="4" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="544" y="188" text-anchor="middle">block 4</text>
+<rect x="590" y="166" width="76" height="34" rx="4" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="628" y="188" text-anchor="middle">block 5</text>
+<rect x="674" y="166" width="76" height="34" rx="4" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="712" y="188" text-anchor="middle">norm</text>
+<rect x="758" y="166" width="76" height="34" rx="4" fill="var(--blue)" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2"/>
+<text x="796" y="188" text-anchor="middle">lm_head</text>
+<path d="M 370 88 L 370 134 L 448 134 L 448 161" fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#ar-ppcut)"/>
+<path d="M 472 162 L 472 108 L 390 108 L 390 89" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#ar-ppcut)"/>
+<text x="358" y="138" text-anchor="end">activation (B, S, D)</text>
+<text x="484" y="112" text-anchor="start" style="fill:var(--accent)">its gradient</text>
+<path d="M 124 46 L 124 30 L 848 30 L 848 183 L 838 183" fill="none" stroke="var(--green)" stroke-width="1.4" stroke-dasharray="4 3"/>
+<text x="86" y="18" text-anchor="start" style="fill:var(--green);font-size:11px">Qwen3: token_emb.weight is lm_head.weight, so both end stages keep it (pp.sync() swaps and adds its two gradients)</text>
+</svg>
+<figcaption>A 6-block model cut for <code>pp = 2</code>. Modules a stage does not own become <code>nn.Identity</code> in place, so names and indices are unchanged and each stage's <code>state_dict</code> is a subset of the full model's. One tensor per microbatch crosses the boundary in each direction.</figcaption>
+</figure>
+<p><code>stage_blocks</code> deals blocks out evenly (sizes within one of each other). When
+the plan gives <code>costs</code>, <code>_balanced_cuts</code> instead finds, by dynamic
+programming, the contiguous split with the smallest maximum stage cost and, among those, the
+smallest sum of squared stage costs. It is deterministic, so every rank computes the same
+cut.</p>
+
+<h4>Schedules</h4>
+<p>A step is cut into microbatches so that stages can work on different ones at the same
+time. The microbatches are the step's accumulation microbatches
+(<code>global_batch_size / (micro_batch_size × dp)</code>); there is no separate knob. Two
+schedules, the same math, the same gradients:</p>
+<ul>
+  <li><b>GPipe:</b> every forward, then every backward. Each stage holds all <code>m</code>
+      microbatches' activations at the peak.</li>
+  <li><b>1F1B:</b> a stage starts running backwards as soon as the first gradient reaches it,
+      then alternates one forward and one backward. At most <code>stages − stage</code>
+      microbatches' activations are alive on a stage.</li>
+</ul>
+<figure>
+<svg viewBox="0 0 680 262" width="680" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-ppsched" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<text x="10" y="24" text-anchor="start" style="font-weight:700">GPipe</text>
+<text x="124" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">0</text>
+<text x="180" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">1</text>
+<text x="236" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">2</text>
+<text x="292" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">3</text>
+<text x="348" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">4</text>
+<text x="404" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">5</text>
+<text x="460" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">6</text>
+<text x="516" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">7</text>
+<text x="572" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">8</text>
+<text x="628" y="24" text-anchor="middle" style="fill:var(--muted);font-size:11px">9</text>
+<text x="40" y="54" text-anchor="start" style="fill:var(--muted)">stage 0</text>
+<rect x="98" y="34" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="124" y="54" text-anchor="middle">F0</text>
+<rect x="154" y="34" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="180" y="54" text-anchor="middle">F1</text>
+<rect x="210" y="34" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="236" y="54" text-anchor="middle">F2</text>
+<rect x="266" y="34" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="292" y="54" text-anchor="middle">F3</text>
+<rect x="322" y="34" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="348" y="54" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="378" y="34" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="404" y="54" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="434" y="34" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="460" y="54" text-anchor="middle">B0</text>
+<rect x="490" y="34" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="516" y="54" text-anchor="middle">B1</text>
+<rect x="546" y="34" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="572" y="54" text-anchor="middle">B2</text>
+<rect x="602" y="34" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="628" y="54" text-anchor="middle">B3</text>
+<text x="40" y="92" text-anchor="start" style="fill:var(--muted)">stage 1</text>
+<rect x="98" y="72" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="124" y="92" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="154" y="72" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="180" y="92" text-anchor="middle">F0</text>
+<rect x="210" y="72" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="236" y="92" text-anchor="middle">F1</text>
+<rect x="266" y="72" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="292" y="92" text-anchor="middle">F2</text>
+<rect x="322" y="72" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="348" y="92" text-anchor="middle">F3</text>
+<rect x="378" y="72" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="404" y="92" text-anchor="middle">B0</text>
+<rect x="434" y="72" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="460" y="92" text-anchor="middle">B1</text>
+<rect x="490" y="72" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="516" y="92" text-anchor="middle">B2</text>
+<rect x="546" y="72" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="572" y="92" text-anchor="middle">B3</text>
+<rect x="602" y="72" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="628" y="92" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<text x="10" y="136" text-anchor="start" style="font-weight:700">1F1B</text>
+<text x="124" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">0</text>
+<text x="180" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">1</text>
+<text x="236" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">2</text>
+<text x="292" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">3</text>
+<text x="348" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">4</text>
+<text x="404" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">5</text>
+<text x="460" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">6</text>
+<text x="516" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">7</text>
+<text x="572" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">8</text>
+<text x="628" y="136" text-anchor="middle" style="fill:var(--muted);font-size:11px">9</text>
+<text x="40" y="166" text-anchor="start" style="fill:var(--muted)">stage 0</text>
+<rect x="98" y="146" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="124" y="166" text-anchor="middle">F0</text>
+<rect x="154" y="146" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="180" y="166" text-anchor="middle">F1</text>
+<rect x="210" y="146" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="236" y="166" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="266" y="146" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="292" y="166" text-anchor="middle">B0</text>
+<rect x="322" y="146" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="348" y="166" text-anchor="middle">F2</text>
+<rect x="378" y="146" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="404" y="166" text-anchor="middle">B1</text>
+<rect x="434" y="146" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="460" y="166" text-anchor="middle">F3</text>
+<rect x="490" y="146" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="516" y="166" text-anchor="middle">B2</text>
+<rect x="546" y="146" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="572" y="166" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="602" y="146" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="628" y="166" text-anchor="middle">B3</text>
+<text x="40" y="204" text-anchor="start" style="fill:var(--muted)">stage 1</text>
+<rect x="98" y="184" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="124" y="204" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<rect x="154" y="184" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="180" y="204" text-anchor="middle">F0</text>
+<rect x="210" y="184" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.2"/>
+<text x="236" y="204" text-anchor="middle">B0</text>
+<rect x="266" y="184" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="292" y="204" text-anchor="middle">F1</text>
+<rect x="322" y="184" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.3" stroke="currentColor" stroke-width="1.2"/>
+<text x="348" y="204" text-anchor="middle">B1</text>
+<rect x="378" y="184" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="404" y="204" text-anchor="middle">F2</text>
+<rect x="434" y="184" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.42" stroke="currentColor" stroke-width="1.2"/>
+<text x="460" y="204" text-anchor="middle">B2</text>
+<rect x="490" y="184" width="52" height="30" rx="3" fill="var(--blue)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="516" y="204" text-anchor="middle">F3</text>
+<rect x="546" y="184" width="52" height="30" rx="3" fill="var(--accent)" fill-opacity="0.54" stroke="currentColor" stroke-width="1.2"/>
+<text x="572" y="204" text-anchor="middle">B3</text>
+<rect x="602" y="184" width="52" height="30" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 3"/>
+<text x="628" y="204" text-anchor="middle" style="fill:var(--muted);font-size:11px">idle</text>
+<text x="96" y="238" text-anchor="start" style="fill:var(--muted);font-size:11px">time slots →    F = forward of microbatch i, B = its backward</text>
+<text x="96" y="254" text-anchor="start" style="fill:var(--muted);font-size:11px">idle: 2 of 10 slots on each stage = (p − 1) / (m + p − 1) = 1/5</text>
+</svg>
+<figcaption>Both schedules for <code>p = 2</code> stages and <code>m = 4</code> microbatches, drawn from the loops in <code>PP.step</code> with a forward and a backward taken as one slot each. Same total time and same bubble; what differs is how many microbatches' activations a stage holds at once: GPipe's stage 0 holds all four before its first backward, 1F1B's never more than two.</figcaption>
+</figure>
+<div class="math">bubble = (<i>p</i> − 1) / (<i>m</i> + <i>p</i> − 1)</div>
+<p>Either way a stage idles <code>p − 1</code> of every <code>m + p − 1</code> slots. The
+repo's PP config (<code>pp 2 × dp 2</code>, global batch 32, micro batch 4) has 4 microbatches,
+so its theoretical bubble is 1/5.</p>
+
+<h4><code>PP.step</code></h4>
+<p>The trainer hands <code>step()</code> a function that draws the next microbatch, a function
+that runs this stage's forward, and the microbatch count. Each stage then runs its own side
+of the schedule:</p>
+<ul>
+  <li><b>Forward.</b> A received activation gets <code>requires_grad_(True)</code> and goes
+      in as <code>batch["inputs_embeds"]</code>. The (input, output) pair is appended to a
+      queue of live forwards, and the <em>detached</em> output is sent on.</li>
+  <li><b>Backward</b> takes the oldest live forward and calls
+      <code>out.backward(received_grad)</code> (the last stage calls
+      <code>loss.backward()</code>), then returns <code>x.grad</code> to send to the previous
+      stage. Parameter gradients accumulate in <code>.grad</code> across microbatches.</li>
+  <li><b>1F1B per stage:</b> <code>min(stages − stage − 1, m)</code> warm-up forwards; then a
+      steady state of forward, exchange, backward, exchange; then the warm-up's backwards.</li>
+  <li><b>Every stage draws the same batches.</b> PP peers share a dp coordinate. Stage 0 embeds
+      the ids, the last stage needs the labels, and every stage derives positions (and a
+      document mask) from the ids.</li>
+</ul>
+<p><b>The wire.</b> <code>_comm</code> does one batched <code>send_recv</code> per exchange with
+at most one send and one receive. In 1F1B's steady state a stage sends an activation up and
+receives a gradient down <em>in the same call</em>, and its neighbour issues the mirror image;
+two blocking calls would deadlock (the docstring credits Megatron for the pattern). Receive
+buffers are sized from the first batch: <code>(batch, seq, hidden_dim)</code> in
+<code>act_dtype</code> (bf16 on CUDA), and a send is asserted to match that protocol. When
+something else shards the residual stream, the trainer's <code>_wire_shape</code> shrinks
+it: <code>seq / cp</code> under context parallel, and a further <code>÷ tp</code> on the batch
+or sequence dim under sequence parallel.</p>
+
+<h4>The tied embedding / head</h4>
+<p>Qwen3's head weight <em>is</em> its embedding weight, and the embedding is on stage 0 while
+the head is on the last stage. PP keeps the weight on both. Each end then holds only its own
+part of the gradient (the embedding's on stage 0, the head's on the last stage), so
+<code>pp.sync()</code> swaps the two gradients and adds them, and the two copies receive
+identical updates. <code>finish_init()</code> copies stage 0's initial values to the last
+stage, and <code>pp.counts</code> keeps the weight from being counted twice in the global
+gradient norm (<a href="#core-clip">section 5.4</a>). With an untied head (OLMo 3, Llama 3 by
+default) nothing is shared and all of this is a no-op.</p>
+
+<h4>With the other engines</h4>
+<ul>
+  <li><b>DDP:</b> <code>before_last_backward</code> sets <code>requires_sync = True</code>, so
+      only the step's final backward on each stage launches the all-reduces.</li>
+  <li><b>FSDP:</b> <code>prepare_backward()</code> before every backward
+      (<a href="#par-fsdp">section 9.2</a>).</li>
+  <li><b>TP and CP:</b> each stage builds its own TP and CP over the modules it holds; the
+      wire carries the residual stream as they shard it.</li>
+  <li><b>Eval:</b> <code>PP.evaluate</code> pushes each held-out batch through the stages one
+      at a time, forward only.</li>
+  <li><b>Measuring the bubble:</b> <code>pp.stats</code> accumulates seconds spent computing
+      versus blocked on a neighbour. <code>tests/pipeline_parallel.py --bubble</code> prints
+      measured against theory on CPU.</li>
+</ul>
+<div class="box w"><b class="t">Verified on CPU only (notes/ROADMAP.md, phase 7)</b>
+<p><code>tests/pipeline_parallel.py</code> checks stage contents, the loss and gradients of one
+step, activation checkpointing, three clipped AdamW steps and meta init against one process,
+for both schedules, pp 2 / 3 / 4, fewer microbatches than stages, with DDP, with document
+masking, and for Qwen3, Llama 3, OLMo 3, the looped model and the VLM. At HEAD, PP together
+with FSDP, TP and CP has no gradient-by-gradient test: those compositions are covered through
+the trainer only, against the DDP loss curve to four decimals. (An uncommitted edit to
+<code>tests/pipeline_parallel.py</code> appeared in the working tree on 12-04 that adds
+exactly those scenarios, up to pp × fsdp × cp × tp on 16 ranks. It is not described further
+here, and I did not run it.) No bubble number is recorded for
+CPU and none exists for a GPU; <code>configs/qwen3_dense_climbmix_pp_h100.json</code> is the
+run that would produce one. Not built: PP with EP, any objective but AR, and interleaved
+(virtual) stages.</p></div>
+
+<h3 id="par-compose">9.7 How the axes compose</h3>
+<p>The order of operations in <code>_build_model</code> is the composition rule: <b>PP keeps
+this stage's layers, TP and EP cut what is left</b> (on the meta model, rewriting shapes), CP
+hooks attention, <b>then FSDP shards whatever remains on the rank</b> along dim 0, or DDP
+replicates it.</p>
 <table>
   <tr><th>mesh</th><th>a block's <code>q_proj</code> weight</th><th>gradient averaged over</th></tr>
   <tr><td><code>{dp: 8}</code>, ddp</td><td>whole on every rank</td><td><code>dp</code> (all-reduce)</td></tr>
@@ -1485,9 +2433,84 @@ the rank</b> along dim 0, or DDP replicates it.</p>
   <tr><td><code>{dp_replicate: 2, dp_shard: 4}</code>, fsdp</td><td>1/4 of the rows; two ranks hold each quarter</td><td>reduce-scatter over <code>dp_shard</code>, then all-reduce over <code>dp_replicate</code></td></tr>
   <tr><td><code>{dp_shard: 2, tp: 2}</code>, fsdp</td><td>TP keeps half the output rows; FSDP keeps half of those</td><td><code>dp_shard</code>; TP peers compute matching gradients for their own slices</td></tr>
   <tr><td><code>{dp_shard: 2, ep: 2}</code>, fsdp</td><td>dense: 1/2 of the rows (expert weight: 1/2 of the experts, then 1/2 of those)</td><td>dense: <code>dp_shard</code> then <code>dp_replicate_ep</code>. expert: <code>dp_shard</code> only, then the <code>1/ep</code> scale in <code>ep.sync()</code></td></tr>
+  <tr><td><code>{dp: 2, cp: 2}</code>, ddp</td><td>whole on every rank</td><td><code>dp_cp</code> (all-reduce over all four ranks)</td></tr>
+  <tr><td><code>{dp_shard: 2, cp: 2}</code>, fsdp</td><td>1/2 of the rows; the two CP peers hold the same half</td><td>reduce-scatter over <code>dp_shard</code>, then all-reduce over <code>dp_replicate_cp</code></td></tr>
+  <tr><td><code>{pp: 2, dp: 2}</code>, ddp</td><td>whole, on the two ranks of the stage that holds the block; absent on the other stage</td><td><code>dp</code> within the stage</td></tr>
 </table>
-<p>TP together with EP is rejected by <code>validate</code>. Pipeline and context parallel
-(<code>pp</code>, <code>cp</code>) are named in <code>AXIS_ORDER</code> but not implemented.</p>
+<p>What composes: DDP or FSDP with <code>tp</code>, <code>cp</code> and <code>pp</code> in any
+mix, up to <code>pp × dp_shard × cp × tp</code>; and DDP or FSDP with <code>ep</code>, plus
+<code>tp</code>, for the MoE model. What <code>validate</code> refuses: <code>cp</code> or
+<code>pp</code> with <code>ep</code> (Kimi, the only MoE model, has neither plan), and
+<code>pp</code> with a non-AR objective.</p>
+<p>The roadmap's "golden" composition test is FSDP <code>dp_shard 2 × cp 2 × tp 2</code> on 8
+ranks reproducing a reference loss curve, and it passes on CPU at both levels: against one
+process in <code>tests/context_parallel.py</code>, and through the real entry point in
+<code>tests/trainer.py</code>, which also runs the full 4-D mesh
+(<code>pp 2 × dp_shard 2 × cp 2 × tp 2</code> with document masking, 16 gloo ranks). None of
+it has run on GPUs.</p>
+<figure>
+<svg viewBox="0 0 800 302" width="800" style="max-width:100%;color:var(--fg)">
+<defs><marker id="ar-mesh4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<rect x="110" y="24" width="618" height="94" rx="10" fill="none" stroke="var(--accent)" stroke-width="1.6"/>
+<text x="98" y="80" text-anchor="end" style="fill:var(--accent);font-weight:700">pp = 0</text>
+<text x="98" y="96" text-anchor="end" style="fill:var(--muted);font-size:11px">stage 0</text>
+<rect x="138" y="46" width="284" height="66" rx="8" fill="none" stroke="var(--blue)" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="280" y="39" text-anchor="middle" style="fill:var(--blue);font-size:11px">dp_shard = 0</text>
+<rect x="145" y="61" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="283" y="61" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="436" y="46" width="284" height="66" rx="8" fill="none" stroke="var(--blue)" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="578" y="39" text-anchor="middle" style="fill:var(--blue);font-size:11px">dp_shard = 1</text>
+<rect x="443" y="61" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="581" y="61" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="150" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="179" y="87" text-anchor="middle" style="font-size:11px">rank 0</text>
+<rect x="214" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="243" y="87" text-anchor="middle" style="font-size:11px">rank 1</text>
+<rect x="288" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="317" y="87" text-anchor="middle" style="font-size:11px">rank 2</text>
+<rect x="352" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="381" y="87" text-anchor="middle" style="font-size:11px">rank 3</text>
+<rect x="448" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="477" y="87" text-anchor="middle" style="font-size:11px">rank 4</text>
+<rect x="512" y="66" width="58" height="34" rx="4" fill="currentColor" fill-opacity="0.12" stroke="currentColor" stroke-width="2.4"/>
+<text x="541" y="87" text-anchor="middle" style="font-size:11px">rank 5</text>
+<rect x="586" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="615" y="87" text-anchor="middle" style="font-size:11px">rank 6</text>
+<rect x="650" y="66" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="679" y="87" text-anchor="middle" style="font-size:11px">rank 7</text>
+<rect x="110" y="130" width="618" height="94" rx="10" fill="none" stroke="var(--accent)" stroke-width="1.6"/>
+<text x="98" y="186" text-anchor="end" style="fill:var(--accent);font-weight:700">pp = 1</text>
+<text x="98" y="202" text-anchor="end" style="fill:var(--muted);font-size:11px">stage 1</text>
+<rect x="138" y="152" width="284" height="66" rx="8" fill="none" stroke="var(--blue)" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="280" y="145" text-anchor="middle" style="fill:var(--blue);font-size:11px">dp_shard = 0</text>
+<rect x="145" y="167" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="283" y="167" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="436" y="152" width="284" height="66" rx="8" fill="none" stroke="var(--blue)" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="578" y="145" text-anchor="middle" style="fill:var(--blue);font-size:11px">dp_shard = 1</text>
+<rect x="443" y="167" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="581" y="167" width="132" height="44" rx="6" fill="none" stroke="var(--green)" stroke-width="1.2" stroke-dasharray="2 3"/>
+<rect x="150" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="179" y="193" text-anchor="middle" style="font-size:11px">rank 8</text>
+<rect x="214" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="243" y="193" text-anchor="middle" style="font-size:11px">rank 9</text>
+<rect x="288" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="317" y="193" text-anchor="middle" style="font-size:11px">rank 10</text>
+<rect x="352" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="381" y="193" text-anchor="middle" style="font-size:11px">rank 11</text>
+<rect x="448" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="477" y="193" text-anchor="middle" style="font-size:11px">rank 12</text>
+<rect x="512" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="541" y="193" text-anchor="middle" style="font-size:11px">rank 13</text>
+<rect x="586" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="615" y="193" text-anchor="middle" style="font-size:11px">rank 14</text>
+<rect x="650" y="172" width="58" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<text x="679" y="193" text-anchor="middle" style="font-size:11px">rank 15</text>
+<text x="110" y="250" text-anchor="start" style="fill:var(--green);font-size:11px">green: one cp coordinate, a pair of tp peers</text>
+<text x="110" y="274" text-anchor="start">rank 5 = (pp 0, dp_shard 1, cp 0, tp 1). Its groups, one per axis:</text>
+<text x="110" y="292" text-anchor="start" style="fill:var(--muted)">tp [4, 5]    cp [5, 7]    dp_shard [1, 5]    pp [5, 13]    dp_cp [1, 3, 5, 7]</text>
+</svg>
+<figcaption>The 16-rank mesh <code>{pp: 2, dp_shard: 2, cp: 2, tp: 2}</code> that <code>tests/trainer.py</code> runs. Boxes nest in <code>AXIS_ORDER</code>: a stage (orange) contains FSDP shard cells (blue), each containing CP cells (green), each a pair of TP peers. A rank's group along an axis is the set of ranks that differ from it in that coordinate only.</figcaption>
+</figure>
 
 <h2 id="optim">10. Optimizer and schedule</h2>
 <p class="files">torchure/optimizer/{builder,scheduler}.py</p>
@@ -1529,13 +2552,19 @@ is handled by <code>clip_grad_norm</code> before the optimizer runs.</p></div>
    dataloader_dp{r}.pt           the loader's integers, one per dp coordinate
    prefetcher_dp{r}.pt           the one batch pulled but not yet trained on
    .done{rank}of{world}          this rank's completion marker
+
+ under pipeline parallel each stage writes its own model / optimizer set:
+   pp0_model.pt, pp0_optimizer.pt, pp1_model.pt, ...      (or pp0_model_shard{k}.pt + pp0_model_shards.json)
 </pre>
 <table>
   <tr><th>state</th><th>written by</th></tr>
-  <tr><td>model, optimizer</td><td>one rank per <em>distinct shard</em>: the rank at coordinate 0 on every axis the state is replicated over (<code>_writes_model_state</code>). Under DDP that is rank 0 alone.</td></tr>
+  <tr><td>model, optimizer</td><td>one rank per <em>distinct shard</em>: the rank at coordinate 0 on every axis the state is replicated over (<code>_writes_model_state</code>), <code>cp</code> included. Under DDP that is rank 0 alone. <code>pp</code> is not one of those axes: every stage holds different parameters and writes its own files.</td></tr>
   <tr><td>scheduler, trainer</td><td>rank 0</td></tr>
-  <tr><td>rng, dataloader, prefetcher</td><td>one file per dp coordinate; among TP peers (identical copies) only tp coordinate 0 writes</td></tr>
+  <tr><td>rng, dataloader, prefetcher</td><td>one file per dp coordinate; among PP, CP and TP peers (identical copies) only coordinate 0 of those axes writes</td></tr>
 </table>
+<p>Just before saving, under TP, <code>TP.resync</code> makes the peers' replicated state
+equal to TP coordinate 0's (<a href="#par-tp">section 9.3</a>), since that is the only copy
+that gets written.</p>
 
 <h3 id="ckpt-layout">11.2 Shard layouts and resharding on load</h3>
 <p><code>ShardLayout.of(model, parallel, mesh, tp, ep)</code> describes how <em>this run</em>
@@ -1575,6 +2604,21 @@ the ground truth.</p>
 <p><b>Optimizer state follows its parameter.</b> A state tensor with the parameter's shape
 (Adam's <code>exp_avg</code>, <code>exp_avg_sq</code>) is sharded the same way; anything else
 (the <code>step</code> counter) is replicated.</p>
+<h4>Pipeline stages: parts</h4>
+<p>Stages are not a shard axis of the grid, because they do not cut tensors; they hold
+different ones. Each stage is instead its own checkpoint inside the step directory, a
+<b>part</b> whose model and optimizer files carry the prefix <code>pp{stage}_</code>. Since a
+stage's <code>state_dict</code> is a subset of the full model's under the same names, changing
+the stage count on resume is a lookup: when the saved <code>pp</code> differs from the current
+one, <code>_resume</code> passes <code>load_model</code> the list of saved parts, and each
+tensor this rank needs is read from whichever part holds it (and then resharded as usual).
+A checkpoint saved with any stage count loads onto any other, or onto none.</p>
+<p>Optimizer state needed one more thing. <code>optimizer.state_dict()</code> keys
+per-parameter state by <em>position</em>, and positions differ between stages. So
+<code>save_optimizer</code> now also records every parameter's <code>state_dict</code> names
+(<code>param_names</code>; a tied weight has two), and a cross-part load finds each
+parameter's state by name. A checkpoint written before this change has no names and resumes
+only onto the stage count it was saved with; the assertion says so.</p>
 
 <h3 id="ckpt-done">11.3 Completion without a barrier</h3>
 <p>A step directory exists from the moment its first file lands, so the directory proves
@@ -1613,21 +2657,29 @@ complete step) or an integer step (must exist and be complete). Then:</p>
       applied immediately.</li>
   <li>The loader position and the prefetcher's held batch are restored, or with
       <code>resume_dataloader: false</code> the loader is reseeded with
-      <code>seed + step</code>. A mesh change requires the latter: per-rank streams do not
-      remap.</li>
+      <code>seed + step</code>. The loader files are one per dp coordinate, so restoring them
+      needs the same number of <em>data ranks</em> as the checkpoint
+      (<code>dp_replicate × dp_shard × ep</code>). The other axes may change freely: DDP ↔
+      FSDP, adding or dropping TP, CP or PP. A different number of data ranks requires
+      <code>resume_dataloader: false</code>: per-rank streams do not remap.</li>
   <li>Each dp rank's RNG state is restored; the wandb run id is read so logging reattaches to
       the same run.</li>
 </ol>
+<p><code>tests/trainer.py</code> is built on this: every layout resumes a 2-rank DDP run's
+step-2 checkpoint on its own mesh and must log that run's losses for the remaining steps. A
+PP layout is also resumed from its own checkpoint onto the same stages, and onto plain DDP
+with no stages.</p>
 
 <h2 id="infer">12. Inference, profiling, scripts</h2>
 <table>
   <tr><th>module</th><th>what it does</th></tr>
   <tr><td><code>inference/common.py</code></td><td>Builds the model in one process and loads a checkpoint through the default (unsharded) layout, which reassembles any sharded checkpoint into full weights.</td></tr>
   <tr><td><code>inference/export.py</code></td><td>Writes one plain <code>state_dict</code> file from any checkpoint. CPU; needs host memory for the full weights.</td></tr>
-  <tr><td><code>inference/eval_ppl.py</code></td><td>Perplexity over freshly streamed batches with the data seed bumped by one. There is no held-out split, so this is in-distribution: a sanity signal, not a benchmark.</td></tr>
+  <tr><td><code>inference/eval_ppl.py</code></td><td>Perplexity over freshly streamed batches. With <code>eval.source</code> in the config it reads that held-out set; without, the training set with the data seed bumped by one, which is in-distribution: a sanity signal, not a benchmark. The loss is the config's objective, so a masked-diffusion checkpoint reports its NLL bound (printed as <code>perplexity &lt;=</code>) instead of a meaningless causal perplexity. Autocast is enabled only on CUDA.</td></tr>
   <tr><td><code>inference/chat.py</code></td><td>A text-continuation REPL: temperature and top-k sampling, no KV cache (every token recomputes the full prefix), no chat template.</td></tr>
   <tr><td><code>inference/diffusion_generate.py</code></td><td>Sampling for the masked-diffusion model: start from the prompt plus <code>gen_len</code> masks; at each step predict every masked position and commit only the most confident.</td></tr>
   <tr><td><code>profiling/overlap.py</code></td><td>Runs warm-up steps, profiles a few with <code>torch.profiler</code>, splits GPU kernels into NCCL and compute, unions each set's time intervals and intersects them. "Exposed" communication is NCCL time with no compute kernel running: what distributed training actually costs. Intervals are unioned, not summed, because kernels on different streams overlap.</td></tr>
+  <tr><td colspan="2" class="muted">The three <code>scripts/</code> entries below describe files that were present, uncommitted, on 12-02. They have never been in git and were not in the working tree on 12-04; the README still refers to them.</td></tr>
   <tr><td><code>scripts/modal_launch.py</code></td><td>Runs torchure on Modal (one container, N GPUs, <code>torchrun</code> inside): single runs, a benchmark sweep from <code>scripts/sweeps/*.json</code>, a torchtitan comparison, and a preflight that runs the CUDA-only test.</td></tr>
   <tr><td><code>scripts/torchtitan_recipe.py</code></td><td>A torchtitan recipe matched to the 4B FSDP sweep entries, for comparison.</td></tr>
   <tr><td><code>scripts/gmn.py</code></td><td>A stdlib client for a GPU-node rental service's MCP endpoint (untracked in git).</td></tr>
@@ -1668,9 +2720,9 @@ recompiles whenever a guard fails.</p>
 <h3 id="compile-where">13.2 Every place it is used</h3>
 <table>
   <tr><th>where</th><th>what</th><th>why this granularity</th></tr>
-  <tr><td><code>Trainer._compile</code></td><td><code>block.forward = torch.compile(block.forward, mode=...)</code> for each block</td><td>see below</td></tr>
+  <tr><td><code>Trainer._compile</code></td><td><code>block.forward = torch.compile(block.forward, mode=...)</code> for each block this rank holds (not the <code>Identity</code> placeholders of other pipeline stages)</td><td>see below</td></tr>
   <tr><td><code>Trainer._compile</code></td><td><code>model.norm.compile(mode=...)</code></td><td>the final norm sees a bf16 input and an fp32 weight; compiled, it becomes one fused kernel that reads the fp32 weight directly</td></tr>
-  <tr><td><code>loss/fused_linear_ce.py</code></td><td><code>_chunk_fwd</code> with <code>dynamic=False</code>; the three vocab-parallel pieces, on CUDA only</td><td>the per-chunk softmax math is elementwise passes over a (chunk, vocab) tensor; every chunk has the same shape, so one graph</td></tr>
+  <tr><td><code>loss/fused_linear_ce.py</code></td><td><code>_chunk_fwd</code> and the three vocab-parallel pieces with <code>dynamic=False</code>, compiled lazily on first use and on CUDA only (<code>_compiled</code>); on CPU they run as plain Python</td><td>the per-chunk softmax math is elementwise passes over a (chunk, vocab) tensor; every chunk has the same shape, so one graph</td></tr>
   <tr><td><code>models/layers.py</code></td><td><code>_flex_attention = torch.compile(flex_attention, dynamic=False)</code></td><td>eager flex attention materializes the full score matrix</td></tr>
   <tr><td><code>models/kimi_k31</code></td><td><code>_kda_intra_compiled</code></td><td>the pairwise-decay elementwise ops dominate eagerly</td></tr>
 </table>
@@ -1706,6 +2758,7 @@ it, and a compiled caller breaks its graph around the call.</p>
   <tr><td>FSDP's four hooks</td><td>they resize tensor storages, which the compiler cannot express</td></tr>
   <tr><td>TP's collectives (<code>_enter_region</code>, <code>_exit_region</code>, <code>_gather</code>, <code>_slice</code>, <code>_reduce_grad</code>)</td><td>they launch collectives. A compiled block under TP therefore splits into several graphs with the collectives running eagerly between them.</td></tr>
   <tr><td>TP's fused-region pre-hook and replaced column / row forwards</td><td>see the story below</td></tr>
+  <tr><td><code>CP._ring_attention</code></td><td>launches the ring hops and waits on them. A compiled block under CP splits into graphs around its attention.</td></tr>
   <tr><td><code>EP._remote</code>, <code>LatentMoE.forward</code></td><td>data-dependent sizes (<code>.tolist()</code>, sort, counts) and collectives</td></tr>
   <tr><td><code>_kda_scan</code></td><td>a Python loop over chunks; only its inner <code>_kda_intra</code> is compiled</td></tr>
 </table>
@@ -1837,10 +2890,15 @@ thread.</p>
 <p>Per-GPU memory has three parts, and each parallelism attacks a different one.</p>
 <table>
   <tr><th>part</th><th>size</th><th>reduced by</th></tr>
-  <tr><td><b>Model state</b>: fp32 master weight + fp32 gradient + two fp32 Adam moments</td><td>16 bytes per parameter</td><td>FSDP (÷ <code>dp_shard</code>), TP / EP for the parameters they cut</td></tr>
+  <tr><td><b>Model state</b>: fp32 master weight + fp32 gradient + two fp32 Adam moments</td><td>16 bytes per parameter</td><td>FSDP (÷ <code>dp_shard</code>), TP / EP for the parameters they cut, PP (a stage holds only its own layers)</td></tr>
   <tr><td><b>Transient weights</b>: FSDP's gathered bf16 units</td><td>2 bytes per parameter of the units gathered at once</td><td>resharding after forward; prefetch depth</td></tr>
-  <tr><td><b>Activations</b> saved for backward, plus the loss chunk</td><td>grows with micro batch × sequence length × depth</td><td>bf16 residual stream, activation checkpointing, the fused loss, smaller micro batch, TP / SP</td></tr>
+  <tr><td><b>Activations</b> saved for backward, plus the loss chunk</td><td>grows with micro batch × sequence length × depth</td><td>bf16 residual stream, activation checkpointing, the fused loss, smaller micro batch, TP / SP, CP (each rank holds <code>1/cp</code> of every row), PP (a stage saves activations for its own layers only)</td></tr>
 </table>
+<p>Two caveats on the new entries, neither measured. Context parallel's current attention
+kernel keeps an <code>(S/cp × S/cp)</code> fp32 score matrix per head per ring step for
+backward, which works against the saving it is there for; the notes pair it with activation
+checkpointing. And under pipeline parallel a stage holds several microbatches' activations
+at once: all <code>m</code> under GPipe, at most <code>stages − stage</code> under 1F1B.</p>
 <div class="box m"><b class="t">Measured (notes/FSDP2_H100.md, 4× H100 NVL at 93 GiB, micro batch 1)</b>
 <ul>
   <li>Steady-state model state under FSDP with <code>dp_shard = 4</code> is exactly 4 bytes
@@ -1950,19 +3008,34 @@ gathered for the comparison.</p>
   <tr><td><code>data_parallel.py</code></td><td>N ranks × batch 1 under DDP gives the gradients of 1 process × batch N; same with accumulation</td><td>yes</td></tr>
   <tr><td><code>fsdp2.py</code></td><td>gradient parity on a tiny real Qwen3 (tied embedding), plus memory invariants</td><td>yes</td></tr>
   <tr><td><code>tensor_parallel.py</code></td><td>TP changes where the math runs, never the math: same logits, sliced gradients and trained weights, across dp × tp, vocab / SP / overlap scenarios</td><td>yes</td></tr>
+  <tr><td><code>context_parallel.py</code></td><td>CP changes where the math runs, never the math: hidden states at this rank's tokens, loss, gradients and trained weights match one process on full sequences; windows, doc mask, bidirectional; up to fsdp × cp × tp on 8 ranks</td><td>yes</td></tr>
+  <tr><td><code>pipeline_parallel.py</code></td><td>GPipe and 1F1B match one process: stage contents, loss, each stage's gradients and trained weights, the tied weight on both ends, meta init; pp × ddp. <code>--bubble</code> prints measured vs theoretical idle time</td><td>yes</td></tr>
   <tr><td><code>expert_parallel.py</code></td><td>dispatch, the 1/ep scale, which axis each kind of parameter averages over</td><td>yes</td></tr>
   <tr><td><code>missing_grads.py</code></td><td>grad sync neither hangs nor mis-pairs when ranks disagree on which parameters got gradients</td><td>yes</td></tr>
   <tr><td><code>grad_helper.py</code></td><td>global clip matches <code>torch.nn.utils.clip_grad_norm_</code>; sharded path counts each element once</td><td>yes</td></tr>
   <tr><td><code>checkpointer.py</code>, <code>sharded_checkpoint.py</code></td><td>round trip; torn checkpoints are skipped; save on one mesh, resume on another, bitwise</td><td>yes</td></tr>
   <tr><td><code>mixture_loader.py</code>, <code>data_sources.py</code></td><td>schedule, rank split covers every row once, resume gives identical batches; byte-range JSONL, parquet, captions, HTTP against a local range server</td><td>yes</td></tr>
   <tr><td><code>doc_mask.py</code></td><td>a packed row under doc mask gives the same logits as each document alone</td><td>yes</td></tr>
-  <tr><td><code>models.py</code>, <code>experimental_archs.py</code></td><td>the model contract; <code>_kda_scan</code> matches <code>_kda_reference</code>; causality; looped / VLM / diffusion specifics</td><td>yes</td></tr>
+  <tr><td><code>models.py</code>, <code>experimental_archs.py</code></td><td>the model contract (OLMo 3, Kimi, Llama 3); <code>_kda_scan</code> matches <code>_kda_reference</code>; causality; looped / VLM / diffusion specifics</td><td>yes</td></tr>
+  <tr><td><code>trainer.py</code></td><td>the real <code>torchure.train.train</code> entry point on CPU, one process per rank: every layout (up to pp × fsdp × cp × tp on 16 ranks, and ep × tp) resumes a 2-rank DDP checkpoint on its own mesh and must log the reference's training and eval losses; layouts also train from their own meta init; PP checkpoints resume onto the same stages and onto none; an eval leaves the training stream untouched</td><td>yes</td></tr>
+  <tr><td><code>sigterm.py</code></td><td>SIGTERM to one rank of two: both stop on the same step with a complete checkpoint and exit 0; the resumed run logs the uninterrupted run's losses</td><td>yes</td></tr>
   <tr><td><code>fused_linear_ce.py</code></td><td>fused loss and both gradients match <code>lm_head</code> + <code>F.cross_entropy</code></td><td>no (needs CUDA)</td></tr>
   <tr><td><code>bench_dataloader.py</code></td><td>loader-only throughput; reads real data</td><td>no</td></tr>
+  <tr><td><code>bench_compare.py</code></td><td>loader-only comparison of <code>MixtureLoader</code> against a torch <code>DataLoader</code>, grain and zephon on the same local files: throughput and resume. A benchmark, not a test</td><td>no</td></tr>
 </table>
-<p>CI (<code>.github/workflows/ci.yml</code>) has two jobs: <code>uvx ruff@0.14.0 check .</code>
-and the CPU suites. It installs CPU torch from <code>pyproject.toml</code> rather than the
-lockfile, to avoid downloading CUDA wheels.</p>
+<p>What the engine-level suites cannot see is the trainer's own wiring: build order, meta
+init, which axis gradients sync and losses average over, the objective's CP / TP hooks, the
+loader keyed by dp coordinate, and checkpoints resharding from one layout onto another.
+<code>tests/trainer.py</code> exists for that, and it is why meta init, activation
+checkpointing and the SIGTERM path, which the notes used to list as having no committed
+tests, now have them.</p>
+<p>CI (<code>.github/workflows/ci.yml</code>) has four jobs: <code>uvx ruff@0.14.0 check .</code>;
+the original CPU suites; <code>test-composition</code> (context parallel, pipeline parallel,
+SIGTERM); and <code>test-trainer</code>. The last two are separate jobs so they run side by
+side: the workflow's comment puts <code>tests/trainer.py</code> at about 15 minutes on four
+cores. It installs CPU torch from <code>pyproject.toml</code> rather than the lockfile, to
+avoid downloading CUDA wheels. On a machine with GPUs the README says to prefix a test with
+<code>CUDA_VISIBLE_DEVICES=</code> to keep its worker processes off them.</p>
 
 <div class="part">Part V: putting it together</div>
 
@@ -2028,22 +3101,34 @@ hooks during backward.</p>
 <h2 id="gaps">19. Known gaps and loose ends</h2>
 <h4>Recorded in the repo's own notes</h4>
 <ul>
+  <li><b>Context and pipeline parallel have never run on a GPU</b> (<code>CHANGES.md</code>
+      round 4, <code>ROADMAP.md</code>). No throughput, memory or bubble number exists. Owed:
+      a sequence length ≥ 16k CP run that runs out of memory without CP, and PP's measured
+      bubble against <code>(p−1)/(m+p−1)</code>. CP's kernel is a plain matmul + softmax with
+      a stored score matrix, not flash attention.</li>
+  <li><b>Still refused or unbuilt:</b> CP or PP with EP; PP with an objective other than AR;
+      Kimi under CP or PP; the VLM under CP or TP; interleaved pipeline stages; at HEAD, an
+      engine-level (gradient by gradient) test of PP with TP, CP or FSDP (one is in progress,
+      uncommitted, in <code>tests/pipeline_parallel.py</code>).</li>
   <li><b>"Round 3" is unmeasured</b> (<code>CHANGES.md</code>): the bf16 residual stream under
       DDP, the bf16 softmax in the fused loss, <code>reshard_after_forward: false</code> and
-      <code>checkpoint_kda</code> passed the CPU suite but have no GPU numbers. The same entry
-      says the CPU suite and the CUDA-only test had not yet been run on the torch 2.14.1
-      pin.</li>
+      <code>checkpoint_kda</code> passed the CPU suite but have no GPU numbers. The CPU suite
+      has since passed on the torch 2.14.1 pin (12-04); the CUDA-only
+      <code>tests/fused_linear_ce.py</code> has not been run on it.</li>
   <li><code>collective_matmul</code> hangs at 4B under fsdp 2 × tp 2 with
       <code>sp_dim seq</code>; the overlap ops are correctness-tested only in fp32 on CPU.</li>
   <li>Resume without loader state reseeds, so it can repeat data the run already saw. A dp
       size change cannot resume the loader exactly.</li>
-  <li>No held-out eval split. <code>eval_ppl.py</code> is AR-only and meaningless on a
-      diffusion checkpoint.</li>
+  <li>Held-out eval exists now (<code>eval</code>), but for masked diffusion it is one noise
+      level per row per pass: a noisy estimate of the bound, not an average over noise
+      levels. There is still no KV cache and no sampler beyond <code>inference/chat.py</code>.</li>
+  <li>TP replicas are re-synced only at checkpoints; between them they stay equal only if
+      peers' kernels are deterministic.</li>
+  <li>A PP checkpoint written before optimizer files recorded <code>param_names</code>
+      resumes only onto its own stage count.</li>
   <li>VLM: no tensor parallel, no pretrained weight loading, one padded image per row.</li>
   <li>FSDP's docstring lists a dedicated communication stream and flat per-unit buffers as not
       done.</li>
-  <li><code>pp</code> and <code>cp</code> axes are named but not implemented; TP with EP is
-      rejected.</li>
 </ul>
 <h4>Things I noticed while reading</h4>
 <ul>
@@ -2056,27 +3141,55 @@ hooks during backward.</p>
       pin_memory=True on the dataloader" (the loader pins by itself),
       <code>Checkpointer.load_dataloader</code>'s note about hf dataset state, and the last
       line of <code>profiling/overlap.py</code>.</li>
-  <li><code>inference/chat.py</code> and <code>eval_ppl.py</code> pick
-      <code>device = "cpu"</code> when CUDA is absent but still call
-      <code>torch.autocast(device_type="cuda", ...)</code>.</li>
+  <li><code>inference/chat.py</code> picks <code>device = "cpu"</code> when CUDA is absent but
+      still calls <code>torch.autocast(device_type="cuda", ...)</code>.
+      <code>eval_ppl.py</code> had the same problem and was fixed on 12-04.</li>
   <li><code>configs/qwen3_vl_coco.json</code> sets <code>"workers": 8</code>, which is now the
       default for image sources.</li>
-  <li>The only uncommitted change to source is a trailing-whitespace line in
-      <code>qwen3.py</code>.</li>
+  <li><code>notes/CHANGES.md</code> round 4 contradicts itself on eval under pipeline
+      parallel: the <code>eval</code> entry ends "Not under pp", and a later entry in the same
+      list says "eval under pp (a forward-only pass, <code>PP.evaluate</code>)".
+      <code>ROADMAP.md</code> M5 also says "every layout but pp". The code supports it:
+      <code>Trainer.evaluate</code> has a PP branch.</li>
+  <li>The <code>pipeline_parallel.py</code> docstring says each end's gradient of a tied
+      weight is "half of the true one". Each end holds one of the two <em>terms</em> (the
+      embedding's or the head's), which are not equal halves; the swap-and-add in
+      <code>sync()</code> is right either way.</li>
+  <li>The schedule sketch in the <code>pipeline_parallel.py</code> docstring does not match
+      <code>PP.step</code>'s loops: it shows stage 0 running F2 before B0 under 1F1B and four
+      idle slots under GPipe. Followed literally, the code gives the timeline in the figure in
+      section 9.6 (B0 before F2; two idle slots per stage in both schedules).</li>
+  <li><code>scripts/</code> and <code>AGENTS.md</code> are referenced by the README and by
+      <code>notes/DEEP_DIVE.md</code> but have never been committed and were not in the
+      working tree on 12-04.</li>
+  <li>The trainer row of the status table in <code>ROADMAP.md</code> still contains "no eval
+      loop" next to a dated note saying that is out of date, and
+      <code>notes/DEEP_DIVE.md</code> does not cover context or pipeline parallel.</li>
+  <li>The trailing-whitespace line in <code>qwen3.py</code> noted earlier has been committed.
+      The only uncommitted source change on 12-04 is the in-progress extension of
+      <code>tests/pipeline_parallel.py</code> mentioned in section 9.6.</li>
 </ul>
 
 <h2 id="glossary">20. Glossary</h2>
 <table>
   <tr><th>term</th><th>meaning here</th></tr>
   <tr><td>rank</td><td>one training process, one GPU</td></tr>
-  <tr><td>mesh axis</td><td>a named dimension of the rank grid: <code>dp_replicate</code>, <code>dp_shard</code>, <code>tp</code>, <code>ep</code></td></tr>
+  <tr><td>mesh axis</td><td>a named dimension of the rank grid: <code>pp</code>, <code>dp_replicate</code>, <code>dp_shard</code>, <code>cp</code>, <code>tp</code>, <code>ep</code></td></tr>
   <tr><td>collective</td><td>a communication call every rank in a group makes together</td></tr>
   <tr><td>DDP</td><td>data parallel: full replicas, gradients all-reduced</td></tr>
   <tr><td>FSDP / HSDP</td><td>fully sharded data parallel; hybrid = sharded within a group, replicated across groups</td></tr>
   <tr><td>unit</td><td>a submodule whose weights FSDP gathers and frees together (a block); the root unit is everything else</td></tr>
   <tr><td>TP / SP</td><td>tensor parallel (split a layer's features); sequence parallel (shard activations between TP regions)</td></tr>
   <tr><td>region</td><td>a module with replicated input and output and sharded insides: column linears, then one row linear</td></tr>
+  <tr><td>CP</td><td>context parallel: each sequence split across ranks along its length</td></tr>
+  <tr><td>ring attention</td><td>CP's attention: queries stay, K/V blocks travel around the ring, partial outputs merge by their logsumexps</td></tr>
+  <tr><td>zigzag</td><td>the CP layout that gives each rank one early and one late chunk, so causal attention work is balanced</td></tr>
   <tr><td>EP</td><td>expert parallel: experts split across ranks, tokens routed to them</td></tr>
+  <tr><td>PP / stage</td><td>pipeline parallel: the layers split into contiguous stages, one per rank of the <code>pp</code> axis</td></tr>
+  <tr><td>GPipe / 1F1B</td><td>pipeline schedules: all forwards then all backwards; or one forward, one backward, alternating</td></tr>
+  <tr><td>bubble</td><td>the fraction of a pipeline step a stage sits idle: <code>(p − 1) / (m + p − 1)</code></td></tr>
+  <tr><td>part</td><td>one pipeline stage's set of checkpoint files (<code>pp{stage}_…</code>)</td></tr>
+  <tr><td>sync axis</td><td>the axis gradients sync and losses average over: <code>dp</code>, or <code>dp_cp</code> under CP</td></tr>
   <tr><td>micro / global batch</td><td>sequences per rank per backward; sequences per optimizer step across all ranks</td></tr>
   <tr><td>block (data)</td><td>one range request's worth of a dataset; unrelated to a transformer block</td></tr>
   <tr><td>window</td><td>a few data blocks whose rows are shuffled together</td></tr>
