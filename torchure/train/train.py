@@ -44,6 +44,13 @@ def parse_args() -> argparse.Namespace:
         help="with --steps: steps left out of the steady-state tps "
              "(default min(20, steps // 2))",
     )
+    parser.add_argument(
+        "--backend",
+        default=None,
+        help="process group backend (default: nccl). 'gloo' lets several ranks share "
+             "one gpu, for smoke-testing a mesh on a single-gpu box: launch each rank "
+             "by hand with RANK=i LOCAL_RANK=0 WORLD_SIZE=n",
+    )
     return parser.parse_args()
 
 
@@ -66,7 +73,7 @@ def main() -> None:
 
     # before init, or every rank's nccl context lands on gpu 0
     torch.cuda.set_device(local_rank)
-    dist.init_process_group(timeout=timedelta(minutes=10))
+    dist.init_process_group(args.backend, timeout=timedelta(minutes=10))
 
     try:
         trainer = Trainer(

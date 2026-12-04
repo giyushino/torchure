@@ -38,6 +38,7 @@ class MaskedDiffusionObjective:
         self.ce_chunk_size = ce_chunk_size
         # set by the trainer, as for ARObjective
         self.tp = None
+        self.cp = None
 
     def noise(
         self, ids: torch.Tensor, labels: torch.Tensor
@@ -53,8 +54,15 @@ class MaskedDiffusionObjective:
     def compute_loss(self, model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         labels = batch["labels"]
         noised, targets, t = self.noise(batch["input_ids"], labels)
-        num_tokens = (labels != self.ignore_index).sum().clamp_min(1)
         weights = (1 / t).expand_as(targets)
+        if self.cp is not None:
+            # noise is drawn on the full row (cp peers share the rng stream,
+            # so they draw the same), then each rank keeps its tokens
+            assert self.fused_linear_ce, "context parallel needs objective fused_linear_ce"
+            noised, targets, weights, labels = (
+                self.cp.local(x) for x in (noised, targets, weights, labels)
+            )
+        num_tokens = (labels != self.ignore_index).sum().clamp_min(1)
 
         if self.fused_linear_ce:
             hidden = model(noised, return_final_hidden=True, **model_inputs(batch))
@@ -63,7 +71,7 @@ class MaskedDiffusionObjective:
             # the fused loss averages over the masked tokens; rescale so the
             # result averages over all tokens instead
             num_masked = (targets != self.ignore_index).sum().clamp_min(1)
-            return fused_linear_cross_entropy(
+            loss = fused_linear_cross_entropy(
                 hidden,
                 model.lm_head.weight,
                 targets,
@@ -72,6 +80,9 @@ class MaskedDiffusionObjective:
                 vocab_axis=self.tp.vocab_axis if self.tp is not None else None,
                 weights=weights * (num_masked / num_tokens),
             )
+            if self.cp is not None:
+                loss = loss * self.cp.loss_scale(num_tokens)
+            return loss
 
         logits = model(noised, **model_inputs(batch))
         nll = F.cross_entropy(

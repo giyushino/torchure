@@ -26,6 +26,10 @@ optimizer state follows its param: a state tensor shaped like the param
 (adam's exp_avg / exp_avg_sq) is sharded the same way; anything else (the
 `step` counter) is replicated.
 
+pipeline parallel: the stages hold different params, so each is its own
+checkpoint in the same step dir (`part="pp{stage}_"` prefixes its model and
+optimizer files) and resumes only onto the same stage count.
+
 completion: `commit(step)` writes this rank's `.done{rank}of{world}` marker
 after its last file. a step is complete once every rank's marker is there,
 so the save needs no collective (a legacy `.complete` file still counts).
@@ -246,7 +250,12 @@ class Checkpointer:
         rank: int = 0,
         world_size: int = 1,
         async_save: bool = False,
+        part: str = "",
     ):
+        # prefix of this rank's model / optimizer files. pipeline parallel:
+        # each stage holds different params, so each writes its own set
+        # ("pp1_model.pt", ...); a stage only ever loads its own
+        self.part = part
         self.checkpoint_save_path = checkpoint_save_path
         self.rank = rank
         self.world_size = world_size
@@ -401,7 +410,7 @@ class Checkpointer:
             "splits": {name: layout.splits[id(p)] for name, p in named},
             "shapes": {name: layout.shapes[id(p)] for name, p in named},
         }
-        self._save_shard(model.state_dict(), step, "model", layout, meta)
+        self._save_shard(model.state_dict(), step, f"{self.part}model", layout, meta)
 
     def save_optimizer(
         self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED
@@ -423,7 +432,7 @@ class Checkpointer:
                 meta["splits"][str(idx)] = layout.splits[id(param)]
                 meta["shapes"][str(idx)] = layout.shapes[id(param)]
                 meta["followers"][str(idx)] = followers
-        self._save_shard(state, step, "optimizer", layout, meta)
+        self._save_shard(state, step, f"{self.part}optimizer", layout, meta)
 
     def save_scheduler(self, scheduler: torch.optim.lr_scheduler.LRScheduler, step: int) -> None:
         self._save(scheduler, step, "scheduler.pt")
@@ -459,7 +468,7 @@ class Checkpointer:
 
     def load_model(self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED) -> None:
         shards, meta = self._load_shards(
-            step, "model", lambda name, key: (lambda shard: shard[name])
+            step, f"{self.part}model", lambda name, key: (lambda shard: shard[name])
         )
         want = {
             name: layout.splits[id(p)]
@@ -483,7 +492,7 @@ class Checkpointer:
         self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED
     ) -> None:
         shards, meta = self._load_shards(
-            step, "optimizer",
+            step, f"{self.part}optimizer",
             lambda idx, key: (lambda shard: shard["state"][int(idx)][key]),
         )
         params = [p for group in optimizer.param_groups for p in group["params"]]

@@ -30,16 +30,23 @@ class ARObjective:
         # path reads the head weight directly, so it has to do what the head's
         # tp hooks would have done
         self.tp = None
+        # the run's context parallel, if any (set by the trainer): the model
+        # then sees only this rank's tokens of each row
+        self.cp = None
 
     def compute_loss(self, model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         if self.fused_linear_ce:
-            hidden = model(batch["input_ids"], return_final_hidden=True, **model_inputs(batch))
+            ids = batch["input_ids"]
             # next-token shift; the last position has no target
             labels = torch.full_like(batch["labels"], self.ignore_index)
             labels[:, :-1] = batch["labels"][:, 1:]
+            if self.cp is not None:
+                # after the shift: a token's target may be on another rank
+                ids, labels = self.cp.local(ids), self.cp.local(labels)
+            hidden = model(ids, return_final_hidden=True, **model_inputs(batch))
             if self.tp is not None:
                 hidden = self.tp.head_input(hidden)
-            return fused_linear_cross_entropy(
+            loss = fused_linear_cross_entropy(
                 hidden,
                 model.lm_head.weight,
                 labels,
@@ -47,6 +54,11 @@ class ARObjective:
                 self.ce_chunk_size,
                 vocab_axis=self.tp.vocab_axis if self.tp is not None else None,
             )
+            if self.cp is not None:
+                # this rank's share of the mean over the whole row
+                loss = loss * self.cp.loss_scale((labels != self.ignore_index).sum())
+            return loss
 
+        assert self.cp is None, "context parallel needs objective fused_linear_ce"
         logits = model(batch["input_ids"], **model_inputs(batch))
         return cross_entropy_loss(batch["labels"], logits, self.ignore_index)

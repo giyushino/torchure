@@ -7,7 +7,9 @@ import torch
 from torchure.core.collective import all_reduce
 
 
-def clip_grad_norm(params, mesh, max_norm, shard_dims=(), shard_dims_of=None) -> torch.Tensor:
+def clip_grad_norm(
+    params, mesh, max_norm, shard_dims=(), shard_dims_of=None, counts=None
+) -> torch.Tensor:
     """
     clips grads in place and returns the pre-clip global grad norm.
     max_norm=None measures without clipping.
@@ -16,12 +18,19 @@ def clip_grad_norm(params, mesh, max_norm, shard_dims=(), shard_dims_of=None) ->
     replicated one must be counted once. `shard_dims` are the axes EVERY grad
     is sharded over (fsdp). when params differ (tensor parallel shards some
     and replicates others), pass `shard_dims_of(param) -> axes` instead.
+
+    `counts(param) -> bool`: False leaves this rank's copy of a grad out of
+    the norm (it is still clipped). for a grad that is neither sharded over
+    an axis nor replicated over all of it: pipeline parallel's shared weight
+    sits on two of the pp stages, and one of them must not count it.
     """
     norm_type = 2.0
     params = [p for p in params if p.grad is not None]
     grads = [p.grad for p in params]
     assert grads, "clip_grad_norm got no grads; backward didn't run, or all params are frozen"
     norms = torch._foreach_norm(grads, norm_type)
+    if counts is not None:
+        norms = [norm if counts(p) else norm * 0 for p, norm in zip(params, norms, strict=True)]
 
     if shard_dims_of is None:
         groups = {tuple(shard_dims): norms}

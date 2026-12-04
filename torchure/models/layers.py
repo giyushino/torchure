@@ -28,6 +28,8 @@ class LanguageModel(nn.Module):
         init_weights()  sets ALL state (buffers too) elementwise, so it also
                         fills a model built on the meta device or sharded
         tp_plan()       which modules tensor parallel splits and how
+        cp_plan()       what context parallel hooks (attention, positions)
+        pp_plan()       how pipeline parallel cuts the model into stages
         forward(ids, ..., return_final_hidden=True) -> the final norm's output
 
     the attributes below are optional features, off unless a model turns
@@ -50,6 +52,12 @@ class LanguageModel(nn.Module):
 
     def tp_plan(self, tp_size: int, vocab_parallel: bool = True) -> dict[str, list[nn.Module]]:
         raise NotImplementedError(f"{type(self).__name__} doesn't support tensor parallel")
+
+    def cp_plan(self) -> dict:
+        raise NotImplementedError(f"{type(self).__name__} doesn't support context parallel")
+
+    def pp_plan(self) -> dict:
+        raise NotImplementedError(f"{type(self).__name__} doesn't support pipeline parallel")
 
     def ep_plan(self) -> list[nn.Module]:
         """the expert banks expert parallel shards; none for a dense model."""

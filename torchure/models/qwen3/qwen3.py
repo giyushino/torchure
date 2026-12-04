@@ -54,7 +54,7 @@ class Qwen3GroupQueryAttention(nn.Module):
 
         q_out = num_heads * self.head_dim
         kv_out = num_kv_heads * self.head_dim
-
+        
         self.q_proj = nn.Linear(emb_dim, q_out, bias=False)
         self.k_proj = nn.Linear(emb_dim, kv_out, bias=False)
         self.v_proj = nn.Linear(emb_dim, kv_out, bias=False)
@@ -246,12 +246,36 @@ class Qwen3(LanguageModel):
             plan["seq_local"] += [block.norm1, block.norm2]
         return plan
 
+    def cp_plan(self) -> dict:
+        """what context parallel hooks (parallelism/context_parallel.py)."""
+        return {
+            "attention": [block.gqa for block in self.transformer_blocks()],
+            "positions": [self.rope],
+            "causal": self.causal,
+        }
+
+    def pp_plan(self) -> dict:
+        """how pipeline parallel cuts the model (parallelism/pipeline_parallel.py)."""
+        return {
+            "blocks": self.blocks,
+            "first": ["token_emb"],
+            "last": ["norm", "lm_head"],
+            "hidden_dim": self.emb_dim,
+        }
+
     def transformer_blocks(self) -> list[Qwen3TransformerBlock]:
-        """every distinct transformer block (what init and tp touch)."""
-        return list(self.blocks)
+        """
+        every distinct transformer block (what init and tp touch). under
+        pipeline parallel only this stage's: the rest are nn.Identity.
+        """
+        return [block for block in self.blocks if not isinstance(block, nn.Identity)]
 
     def run_block(self, block: nn.Module, x: torch.Tensor, *args) -> torch.Tensor:
-        if self.activation_checkpointing and torch.is_grad_enabled():
+        # an Identity is a block another pipeline stage holds
+        if (
+            self.activation_checkpointing and torch.is_grad_enabled()
+            and not isinstance(block, nn.Identity)
+        ):
             return checkpoint(block, x, *args, use_reentrant=False)
         return block(x, *args)
 

@@ -26,9 +26,11 @@ from torchure.dataloader.prefetcher import CUDAPrefetcher
 from torchure.models.builder import build_model
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
+from torchure.parallelism.context_parallel import CP
 from torchure.parallelism.data_parallel import DDP
 from torchure.parallelism.expert_parallel import EP
 from torchure.parallelism.fsdp2 import FSDP
+from torchure.parallelism.pipeline_parallel import PP
 from torchure.parallelism.tensor_parallel import TP
 from torchure.utils import checkpoint_dir, debug_time
 
@@ -79,6 +81,11 @@ class Trainer:
         # the mesh drops size-1 axes, default to 1
         self.tp_size = self.mesh.sizes.get("tp", 1)
         self.ep_size = self.mesh.sizes.get("ep", 1)
+        self.cp_size = self.mesh.sizes.get("cp", 1)
+        self.pp_size = self.mesh.sizes.get("pp", 1)
+        # the axis grads sync and losses average over. cp ranks share a batch
+        # but are data parallel over its tokens, so it includes them
+        self.sync_axis = "dp_cp" if self.cp_size > 1 else "dp"
 
         # "ddp" | "fsdp"
         self.parallelism = self.config["parallelism"]
@@ -86,6 +93,8 @@ class Trainer:
         self.parallel: DDP | FSDP
         self.tp: TP | None = None
         self.ep: EP | None = None
+        self.cp: CP | None = None
+        self.pp: PP | None = None
 
         self.ignore_index = self.config["objective"]["config"]["ignore_index"]
         self.tokenizer = Tokenizer.from_pretrained(self.config["data"]["tokenizer"])
@@ -112,6 +121,8 @@ class Trainer:
         self.objective = build_objective(obj_cfg["name"], obj_cfg["config"])
         # the fused loss reads the head weight directly, bypassing tp's hooks
         self.objective.tp = self.tp
+        # under cp the objective keeps this rank's tokens of each row
+        self.objective.cp = self.cp
         optim_cfg = self.config["optimizer"]
         self.optimizer = build_optimizer(self.model, optim_cfg["name"], optim_cfg["config"])
         self.scheduler = build_scheduler(self.optimizer, optim_cfg["scheduler"])
@@ -144,6 +155,8 @@ class Trainer:
             self.checkpointer_path,
             rank=rank,
             world_size=world_size,
+            # each pipeline stage holds different params: its own files
+            part=f"pp{self.mesh.coordinate('pp')}_" if self.pp_size > 1 else "",
             # snapshot to cpu, write in a background thread while training runs
             async_save=self.config["checkpointing"]["async_save"],
         )
@@ -230,26 +243,35 @@ class Trainer:
     def _build_model(self) -> nn.Module:
         """
         build, initialize and parallelize the model. sets self.parallel,
-        self.tp and self.ep.
+        self.tp, self.ep, self.cp and self.pp.
 
-        plain ddp: build -> init -> replicate.
-        anything sharded (fsdp, tp, ep): build on the meta device (shapes only)
-        -> shard -> init the shards, so no rank ever holds the full weights. tp
-        and ep cut first; then fsdp shards what's left on the rank, or ddp
-        replicates it (bad for heterogeneous).
+        plain ddp (with or without cp, which holds no weights): build -> init
+        -> replicate.
+        anything sharded (fsdp, tp, ep, pp): build on the meta device (shapes
+        only) -> shard -> init the shards, so no rank ever holds the full
+        weights.
+
+        the order is fixed, each step working on what the ones before left on
+        this rank: pp keeps this stage's layers -> tp cuts features -> cp
+        hooks attention -> ep cuts expert banks -> fsdp shards the rest (or
+        ddp replicates it) -> compile.
         """
         model_cfg = self.config["model"]
         # plain ddp
-        if self.parallelism != "fsdp" and self.tp_size == 1 and self.ep_size == 1:
+        sharded = self.parallelism == "fsdp" or self.tp_size > 1 or self.ep_size > 1
+        if not sharded and self.pp_size == 1:
             model = build_model(model_cfg["name"], model_cfg["config"])
             model.to(self.device)
             model.init_weights()
+            self.cp = self._context_parallelize(model)
             self._parallelize(model)
             return model
 
         with torch.device("meta"):
             model = build_model(model_cfg["name"], model_cfg["config"])
+        self.pp = self._pipeline_parallelize(model)
         self.tp = self._tensor_parallelize(model)
+        self.cp = self._context_parallelize(model)
         self.ep = self._expert_parallelize(model)
         if self.parallelism == "fsdp":
             self._parallelize(model)  # allocates this rank's shards
@@ -271,7 +293,7 @@ class Trainer:
             self.parallel = DDP(
                 model,
                 self.mesh,
-                dim="dp",
+                dim=self.sync_axis,
                 bucket_mb=self.config["ddp"]["bucket_mb"],
                 reduce_dtype=_DTYPES[self.config["ddp"]["reduce_dtype"]],
                 # under ep, `dp` includes ep; expert weights average over
@@ -288,7 +310,10 @@ class Trainer:
             fsdp_cfg = self.config["fsdp"]
             # the axis holding copies of the same shard: dp_replicate, plus ep
             # for dense params (ep ranks each hold a full copy of those)
+            # or cp (cp ranks hold a full copy of everything)
             replicate_dim = "dp_replicate_ep" if self.ep is not None else "dp_replicate"
+            if self.cp is not None:
+                replicate_dim = "dp_replicate_cp"
             self.parallel = FSDP(
                 model,
                 self.mesh,
@@ -335,6 +360,31 @@ class Trainer:
         )
         return EP(self.mesh, banks, dim="ep")
 
+    def _context_parallelize(self, model: nn.Module) -> CP | None:
+        """
+        split every sequence along the mesh's cp axis: the model's attention
+        becomes ring attention and its positions global. holds no weights, so
+        it works on a meta model too.
+        """
+        if self.cp_size == 1:
+            return None
+        return CP(self.mesh, **model.cp_plan(), dim="cp", layout=self.config["cp"]["layout"])
+
+    def _pipeline_parallelize(self, model: nn.Module) -> PP | None:
+        """
+        keep this stage's layers of the model along the mesh's pp axis. the
+        model is still on meta here, so the other stages' layers never get
+        storage.
+        """
+        if self.pp_size == 1:
+            return None
+        return PP(
+            self.mesh, model, **model.pp_plan(), dim="pp",
+            schedule=self.config["pp"]["schedule"],
+            # what micro_train_step's autocast makes the residual stream
+            act_dtype=torch.bfloat16,
+        )
+
     def _tensor_parallelize(self, model: nn.Module) -> TP | None:
         """
         split the model's weights along the mesh's tp axis. the model says
@@ -374,18 +424,25 @@ class Trainer:
         # `forward`, not the module: module.compile() would also trace fsdp's
         # hooks, which must stay eager
         for block in model.blocks:
-            block.forward = torch.compile(block.forward, mode=mode)
+            # an Identity is a layer another pipeline stage holds
+            if not isinstance(block, nn.Identity):
+                block.forward = torch.compile(block.forward, mode=mode)
         # a fused kernel for the norm's bf16 input x fp32 weight
-        model.norm.compile(mode=mode)
+        if not isinstance(model.norm, nn.Identity):
+            model.norm.compile(mode=mode)
 
     def _init_shards(self, model: nn.Module) -> None:
         """
         init a model materialized from meta. each rank fills its own shards,
-        seeded per (dp_shard, tp, ep) cell so different shards get different
+        seeded per (pp, dp_shard, tp, ep) cell so different shards get different
         values. the finish_init calls then copy everything meant to be
-        replicated (hsdp replicas, uncut params, buffers) from one rank.
+        replicated (hsdp replicas, uncut params, buffers, the weight the two
+        end pipeline stages share) from one rank.
         """
-        cell = self.mesh.coordinate("dp_shard") if self.parallelism == "fsdp" else 0
+        cell = self.mesh.coordinate("pp") if self.pp else 0
+        cell = cell * self.mesh.size("dp_shard") + (
+            self.mesh.coordinate("dp_shard") if self.parallelism == "fsdp" else 0
+        )
         cell = cell * self.tp_size + (self.mesh.coordinate("tp") if self.tp else 0)
         cell = cell * self.ep_size + (self.mesh.coordinate("ep") if self.ep else 0)
         torch.manual_seed(self.seed + cell)
@@ -396,6 +453,8 @@ class Trainer:
             self.tp.finish_init(model)
         if self.ep is not None:
             self.ep.finish_init(model)
+        if self.pp is not None:
+            self.pp.finish_init()
 
     @debug_time
     def _build_dataloader(self) -> MixtureLoader:
@@ -431,19 +490,23 @@ class Trainer:
             + (self.tp.shard_dims if self.tp else ())
             + (self.ep.shard_dims if self.ep else ())
         )
+        # (pp isn't here: every stage writes its own files)
         return all(
             self.mesh.coordinate(axis) == 0
-            for axis in ("dp_replicate", "dp_shard", "tp", "ep")
+            for axis in ("dp_replicate", "dp_shard", "cp", "tp", "ep")
             if axis in self.mesh.sizes and axis not in shard_dims
         )
 
     def _writes_dp_state(self) -> bool:
         """
         whether this rank writes rng, dataloader and prefetcher state, which is
-        one file per dp coordinate. tp peers hold identical copies, so only tp
-        coordinate 0 writes.
+        one file per dp coordinate. tp, cp and pp peers hold identical copies,
+        so only coordinate 0 of those axes writes.
         """
-        return self.tp_size == 1 or self.mesh.coordinate("tp") == 0
+        return all(
+            self.mesh.coordinate(axis) == 0
+            for axis in ("pp", "cp", "tp") if axis in self.mesh.sizes
+        )
 
     @debug_time
     def checkpoint(self, step: int) -> None:
@@ -505,10 +568,10 @@ class Trainer:
         costs a host sync, so it runs every `stop_check_every` steps.
         """
         flag = torch.tensor(float(self._sigterm), device=self.device)
-        if self.dp_size > 1:
-            all_reduce(flag, self.mesh, "dp", "max")
-        if self.tp_size > 1:
-            all_reduce(flag, self.mesh, "tp", "max")
+        # axis by axis, the max reaches every rank of the mesh
+        for axis in ("pp", "dp", "cp", "tp"):
+            if self.mesh.sizes.get(axis, 1) > 1:
+                all_reduce(flag, self.mesh, axis, "max")
         return flag.item() > 0
 
     def _resume_step(self) -> int | None:
@@ -544,6 +607,11 @@ class Trainer:
             f"resume across a mesh change (checkpoint {state['config']['mesh']}, "
             f"config {self.config['mesh']}) can't restore the per-rank dataloader "
             "state; set checkpointing.resume_dataloader to false to reshuffle"
+        )
+        saved_pp = state["config"]["mesh"].get("pp", 1)
+        assert saved_pp == self.pp_size, (
+            f"checkpoint was saved with mesh.pp={saved_pp}: each pipeline stage has its "
+            f"own files, so it resumes onto pp={saved_pp} only (this run: {self.pp_size})"
         )
         layout = self._shard_layout()
         self.checkpointer.load_model(self.model, step, layout)
@@ -607,6 +675,8 @@ class Trainer:
             dims = dims + self.tp.shard_dims_of(param)
         if self.ep is not None:
             dims = dims + self.ep.shard_dims_of(param)
+        if self.pp is not None:
+            dims = dims + self.pp.shard_dims_of(param)
         return dims
 
     def micro_train_step(self) -> torch.Tensor:
@@ -617,16 +687,43 @@ class Trainer:
         loss.backward()
         return loss.detach()
 
+    def _stage_forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """
+        pipeline parallel: this stage's forward of one microbatch. the last
+        stage returns the loss; the others their output activations (their
+        final norm is an Identity). the previous stage's output arrives as
+        batch["inputs_embeds"].
+        """
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            if self.pp.is_last:
+                return self.objective.compute_loss(self.model, batch) / self.microbatches_per_step
+            inputs = {k: v for k, v in batch.items() if k not in ("input_ids", "labels")}
+            return self.model(batch["input_ids"], return_final_hidden=True, **inputs)
+
+    def _sync_on_last(self) -> None:
+        self.parallel.requires_sync = True
+
     def train_step(self) -> dict[str, torch.Tensor]:
         loss = torch.zeros((), device=self.device)
         self.parallel.requires_sync = False
-        for _ in range(self.microbatches_per_step - 1):
-            loss += self.micro_train_step()
+        if self.pp is not None:
+            # the schedule interleaves the microbatches' forwards and
+            # backwards; only the step's last backward syncs grads
+            loss += self.pp.step(
+                lambda: next(self.prefetcher), self._stage_forward,
+                self.microbatches_per_step, before_last_backward=self._sync_on_last,
+            )
+        else:
+            for _ in range(self.microbatches_per_step - 1):
+                loss += self.micro_train_step()
 
-        # only the last microbatch syncs grads (fsdp ignores this flag)
-        self.parallel.requires_sync = True
-        loss += self.micro_train_step()
+            # only the last microbatch syncs grads (fsdp ignores this flag)
+            self.parallel.requires_sync = True
+            loss += self.micro_train_step()
         self.parallel.sync()
+        if self.pp is not None:
+            # after parallel.sync(), as for tp
+            self.pp.sync()
         if self.tp is not None:
             # after parallel.sync(): ddp may still be all-reducing these grads
             self.tp.sync()
@@ -635,12 +732,13 @@ class Trainer:
         grad_norm = clip_grad_norm(
             self.model.parameters(), self.mesh, self.max_norm,
             shard_dims_of=self._grad_shard_dims,
+            counts=self.pp.counts if self.pp is not None else None,
         )
         self.optimizer.step()
         self.optimizer.zero_grad()
         self.scheduler.step()
 
-        # loss is this rank's; _run_steps averages it over dp at log points
+        # loss is this rank's; _run_steps averages it over the sync axis at log points
         return {"loss": loss, "grad_norm": grad_norm, **self._balance_experts()}
 
     def _balance_experts(self) -> dict[str, torch.Tensor]:
@@ -690,8 +788,11 @@ class Trainer:
                 stop = self._stop_requested()
             if save or log or stop:
                 save = save or stop
-                if self.dp_size > 1:
-                    all_reduce(loss_sum, self.mesh, "dp", "avg")
+                if self.pp is not None:
+                    # only the last stage has the loss
+                    all_reduce(loss_sum, self.mesh, "pp", "sum")
+                if self.mesh.size(self.sync_axis) > 1:
+                    all_reduce(loss_sum, self.mesh, self.sync_axis, "avg")
                 loss = loss_sum.item() / window
                 gnorm = gnorm_sum.item() / window
                 extra = {name: total.item() / window for name, total in extra_sums.items()}

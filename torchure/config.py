@@ -50,6 +50,12 @@ SCHEMA = {
         "sp_dim": "seq",
         "overlap": "none",
     },
+    # layout: "zigzag" | "contiguous"; null = zigzag for causal attention,
+    # contiguous for bidirectional (parallelism/context_parallel.py)
+    "cp": {"layout": None},
+    # schedule: "1f1b" | "gpipe" (parallelism/pipeline_parallel.py). the
+    # microbatches are the step's: global_batch_size / (micro_batch_size x dp)
+    "pp": {"schedule": "1f1b"},
     "compile": True,
     "compile_mode": "default",
     "activation_checkpointing": False,
@@ -237,6 +243,10 @@ def _check_values(config: dict) -> None:
            f"parallelism {config['parallelism']!r}: expected 'ddp' or 'fsdp'")
     expect(config["tp"]["sp_dim"] in ("seq", "batch"),
            f"tp.sp_dim {config['tp']['sp_dim']!r}: expected 'seq' or 'batch'")
+    expect(config["cp"]["layout"] in (None, "zigzag", "contiguous"),
+           f"cp.layout {config['cp']['layout']!r}: expected null, 'zigzag' or 'contiguous'")
+    expect(config["pp"]["schedule"] in ("1f1b", "gpipe"),
+           f"pp.schedule {config['pp']['schedule']!r}: expected '1f1b' or 'gpipe'")
     ckpt = config["checkpointing"]
     expect(ckpt["resume"] in (None, "auto") or isinstance(ckpt["resume"], int),
            f"checkpointing.resume {ckpt['resume']!r}: expected null, 'auto' or a step")
@@ -277,11 +287,39 @@ def validate(config: dict, world_size: int) -> None:
            f"mesh {config['mesh']} needs {ranks} ranks, but {world_size} were launched")
 
     tp, ep = mesh.get("tp", 1), mesh.get("ep", 1)
-    for axis in ("pp", "cp"):
-        expect(mesh.get(axis, 1) == 1, f"mesh.{axis} > 1: {axis} is not implemented yet")
+    cp, pp = mesh.get("cp", 1), mesh.get("pp", 1)
     expect(config["parallelism"] != "fsdp" or mesh.get("dp_shard", 1) > 1,
            "parallelism 'fsdp' needs mesh.dp_shard > 1; use 'ddp' for pure replication")
     expect(tp == 1 or ep == 1, "tensor parallel together with expert parallel is not supported yet")
+    expect(cp == 1 or ep == 1, "context parallel together with expert parallel is not supported yet")
+    model_cfg = config["model"]["config"]
+    if cp > 1:
+        expect(not config["doc_mask"], "context parallel doesn't support doc_mask")
+        layout = config["cp"]["layout"] or ("zigzag" if model_cfg.get("causal", True) else "contiguous")
+        chunks = 2 * cp if layout == "zigzag" else cp
+        seq_len = config["data"]["seq_len"]
+        expect(seq_len % chunks == 0,
+               f"cp.layout {layout!r} at mesh.cp {cp} needs data.seq_len {seq_len} "
+               f"divisible by {chunks}")
+        if tp > 1 and config["tp"]["sequence_parallel"] and config["tp"]["sp_dim"] == "seq":
+            expect((seq_len // cp) % tp == 0,
+                   f"sequence parallel under cp needs data.seq_len / cp = {seq_len // cp} "
+                   f"divisible by tp {tp}")
+    if pp > 1:
+        # the pipeline is built for the dense ddp path first; each of these
+        # is a composition nobody has run
+        expect(tp == 1 and cp == 1 and ep == 1,
+               "pipeline parallel together with tp / cp / ep is not supported yet")
+        expect(config["parallelism"] == "ddp",
+               "pipeline parallel needs parallelism 'ddp': fsdp assumes each backward "
+               "follows its own forward, and a pipeline stage runs several forwards first")
+        expect(config["objective"]["name"] == "AR",
+               "pipeline parallel supports the AR objective only (the first and last stage "
+               "would each need the same noised inputs)")
+        expect(not config["doc_mask"], "pipeline parallel doesn't support doc_mask")
+        layers = model_cfg.get("num_layers")
+        expect(layers is None or layers >= pp,
+               f"mesh.pp {pp} needs at least {pp} model layers, got {layers}")
 
     data = config["data"]
     data_ranks = mesh.get("dp_replicate", 1) * mesh.get("dp_shard", 1) * ep
@@ -290,7 +328,7 @@ def validate(config: dict, world_size: int) -> None:
            f"data.global_batch_size {data['global_batch_size']} must be divisible by "
            f"micro_batch_size {data['micro_batch_size']} x {data_ranks} data ranks = {per_backward}")
     if tp > 1:
-        if config["tp"]["sequence_parallel"]:
+        if config["tp"]["sequence_parallel"] and cp == 1:
             expect(data["seq_len"] % tp == 0,
                    f"sequence parallel needs data.seq_len {data['seq_len']} divisible by tp {tp}")
         if config["tp"]["sp_dim"] == "batch":

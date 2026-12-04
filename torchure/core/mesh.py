@@ -131,6 +131,14 @@ def build_mesh(spec: dict[str, int]) -> Mesh:
                           replica of the same experts
         dp_replicate_ep   dp_replicate x ep: the ranks holding a whole
                           replica of a dense fsdp shard
+
+    and, only with cp > 1 (cp ranks share a batch but are data parallel over
+    its tokens, so grads sync over them; parallelism/context_parallel.py):
+
+        dp_cp             dp_replicate x dp_shard x cp: the grad sync and
+                          loss averaging axis
+        dp_replicate_cp   dp_replicate x cp: the ranks holding a replica of
+                          the same fsdp shard
     """
     spec = dict(spec)
     assert not ("dp" in spec and ("dp_replicate" in spec or "dp_shard" in spec)), (
@@ -149,8 +157,15 @@ def build_mesh(spec: dict[str, int]) -> Mesh:
         if size > 1 or axis in ("dp_replicate", "dp_shard"):
             ordered[axis] = size
 
+    assert not ("ep" in ordered and "cp" in ordered), (
+        "context parallel together with expert parallel is not supported"
+    )
     mesh = Mesh(ordered)
-    if "ep" in ordered:
+    if "cp" in ordered:
+        mesh.flatten(("dp_replicate", "dp_shard"), "dp")
+        mesh.flatten(("dp_replicate", "dp_shard", "cp"), "dp_cp")
+        mesh.flatten(("dp_replicate", "cp"), "dp_replicate_cp")
+    elif "ep" in ordered:
         mesh.flatten(("dp_replicate", "dp_shard", "ep"), "dp")
         mesh.flatten(("dp_replicate", "dp_shard"), "dp_expert")
         mesh.flatten(("dp_replicate", "ep"), "dp_replicate_ep")

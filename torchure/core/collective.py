@@ -30,6 +30,8 @@ tests: uv run tests/collective.py  (gloo/cpu, no gpus needed)
 │ all_to_all     │ same (new tensor) │ trade, row-for-row — a transpose        │
 ├────────────────┼───────────────────┼─────────────────────────────────────────┤
 │ ring_send_recv │ same (new tensor) │ one chunk out, one chunk in             │
+├────────────────┼───────────────────┼─────────────────────────────────────────┤
+│ send_recv      │ same (in place)   │ directed p2p: one out and/or one in     │
 └────────────────┴───────────────────┴─────────────────────────────────────────┘
 """
 
@@ -256,12 +258,27 @@ def all_to_all(
 class _P2PWork:
     """the requests of one batched send/recv, waited together like a dist.Work."""
 
-    def __init__(self, reqs):
+    def __init__(self, reqs, after=None):
         self._reqs = reqs
+        # run once the requests are done (see _host_p2p)
+        self._after = after
 
     def wait(self) -> None:
         for req in self._reqs:
             req.wait()
+        if self._after is not None:
+            self._after()
+            self._after = None
+
+
+def _host_p2p(group, tensor: torch.Tensor) -> bool:
+    """
+    gloo's send / recv take host memory only (its collectives copy cuda
+    tensors themselves, its p2p ops don't). so on gloo a cuda tensor goes
+    through a cpu copy: slow, but gloo + cuda is only ever a smoke test of
+    several ranks on one gpu.
+    """
+    return tensor.is_cuda and dist.get_backend(group) != "nccl"
 
 
 def ring_send_recv(
@@ -271,12 +288,14 @@ def ring_send_recv(
     *,
     async_op: bool = False,
     output_tensor: torch.Tensor | None = None,
+    shift: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, "dist.Work | _P2PWork"]:
     """
-    simultaneously send `tensor` to coordinate+1 and receive from
-    coordinate-1 (mod size) along `dim`. returns the received tensor (same
+    simultaneously send `tensor` to coordinate+shift and receive from
+    coordinate-shift (mod size) along `dim`. returns the received tensor (same
     shape/dtype as the input): `output_tensor` if given (must be contiguous),
-    else newly allocated.
+    else newly allocated. shift=-1 turns the ring the other way (the backward
+    of a shift=1 pass: context parallel).
 
     async_op=True returns (recv, work). until work.wait() the recv tensor is
     garbage and the sent tensor must stay alive and unmodified.
@@ -290,8 +309,8 @@ def ring_send_recv(
         return (out, _P2PWork([])) if async_op else out
 
     # P2POp wants global ranks
-    dst = dist.get_global_rank(group, (coord + 1) % group_size)
-    src = dist.get_global_rank(group, (coord - 1) % group_size)
+    dst = dist.get_global_rank(group, (coord + shift) % group_size)
+    src = dist.get_global_rank(group, (coord - shift) % group_size)
 
     send_tensor = tensor.contiguous()
     if output_tensor is None:
@@ -300,18 +319,64 @@ def ring_send_recv(
         assert output_tensor.shape == send_tensor.shape and output_tensor.dtype == send_tensor.dtype
         assert output_tensor.is_contiguous(), "output_tensor must be contiguous"
         recv_tensor = output_tensor
+    wire_send, wire_recv, after = send_tensor, recv_tensor, None
+    if _host_p2p(group, send_tensor):
+        wire_send, wire_recv = send_tensor.cpu(), torch.empty_like(recv_tensor, device="cpu")
+        after = lambda: recv_tensor.copy_(wire_recv)  # noqa: E731
     # batched: blocking send-then-recv on every rank would deadlock
     reqs = dist.batch_isend_irecv(
         [
-            dist.P2POp(dist.isend, send_tensor, dst, group=group),
-            dist.P2POp(dist.irecv, recv_tensor, src, group=group),
+            dist.P2POp(dist.isend, wire_send, dst, group=group),
+            dist.P2POp(dist.irecv, wire_recv, src, group=group),
         ]
     )
-    work = _P2PWork(reqs)
+    work = _P2PWork(reqs, after)
     if async_op:
         return recv_tensor, work
     work.wait()
     return recv_tensor
+
+
+def send_recv(
+    mesh: MeshLike,
+    dim: str,
+    *,
+    send: torch.Tensor | None = None,
+    dst: int | None = None,
+    recv: torch.Tensor | None = None,
+    src: int | None = None,
+) -> None:
+    """
+    directed p2p along `dim`: send `send` to coordinate `dst` and/or receive
+    into `recv` (in place, must be contiguous) from coordinate `src`, as ONE
+    batched op that returns when both are done. coordinates, not global ranks.
+
+    the peer must issue the matching halves: a send here needs a recv of the
+    same shape and dtype there. when two neighbours each have something for
+    the other, both must pass send and recv in the same call -- two separate
+    blocking calls deadlock (pipeline parallel's send-forward/recv-backward).
+    """
+    group = mesh.get_group(dim)
+    coord = mesh.coordinate(dim)
+    ops = []
+    wire_recv = recv
+    if send is not None:
+        assert dst is not None and dst != coord, f"send needs a peer coordinate, got {dst}"
+        send = send.contiguous()
+        if _host_p2p(group, send):
+            send = send.cpu()
+        ops.append(dist.P2POp(dist.isend, send, dist.get_global_rank(group, dst), group=group))
+    if recv is not None:
+        assert src is not None and src != coord, f"recv needs a peer coordinate, got {src}"
+        assert recv.is_contiguous(), "recv buffer must be contiguous"
+        if _host_p2p(group, recv):
+            wire_recv = torch.empty_like(recv, device="cpu")
+        ops.append(dist.P2POp(dist.irecv, wire_recv, dist.get_global_rank(group, src), group=group))
+    assert ops, "send_recv needs a send, a recv or both"
+    for req in dist.batch_isend_irecv(ops):
+        req.wait()
+    if wire_recv is not recv:
+        recv.copy_(wire_recv)
 
 
 def barrier(mesh: MeshLike | None = None, dim: str | None = None) -> None:
