@@ -1,0 +1,32 @@
+{
+  "base": "qwen3_dense_climbmix.json",
+  "mesh": {
+    "dp_shard": 2,
+    "cp": 2
+  },
+  "parallelism": "fsdp",
+  "activation_checkpointing": true,
+  "optimizer": {
+    "scheduler": {
+      "warmup_ratio": 0.01,
+      "total_steps": 10000
+    }
+  },
+  "data": {
+    "global_batch_size": 8,
+    "micro_batch_size": 1,
+    "seq_len": 16384
+  },
+  "fsdp": {
+    "param_dtype": "bfloat16",
+    "reduce_dtype": "float32",
+    "prefetch": 1
+  },
+  "cp": {
+    "layout": "zigzag"
+  },
+  "checkpointing": {
+    "save_steps": 2000
+  },
+  "run_name": "climbmix_fsdp_cp_16k_h100"
+}
