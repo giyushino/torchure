@@ -461,6 +461,40 @@ def check_meta_init(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     compare_one_step(ref, model, tp, par, mesh, checks, "meta ")
 
 
+def check_resync(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
+    """
+    tp.resync: a tp-replicated param (and its adam state) that drifted on one
+    peer comes back to coordinate 0's; what tp shards is left alone.
+    """
+    model, tp, par = build_tp(mesh, sc)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    train(model, optimizer, sc.rep * sc.dp, mesh, sc, tp, par)
+    coord = mesh.coordinate("tp")
+    checks.true("resync: in-sync replicas report drift", tp.resync(model, optimizer) == 0.0)
+
+    replicated = [p for p in model.parameters() if tp.shard_dim_of(p) is None]
+    sharded = [p for p in model.parameters() if tp.shard_dim_of(p) is not None]
+    assert replicated and sharded
+    before = [p.detach().clone() for p in model.parameters()]
+    moments = [optimizer.state[p]["exp_avg"].clone() for p in replicated]
+    with torch.no_grad():
+        # every peer but coordinate 0 drifts, by a different amount
+        for p in replicated:
+            p.add_(0.25 * coord)
+            optimizer.state[p]["exp_avg"].add_(0.5 * coord)
+        for p in sharded:
+            p.add_(1.0)
+    drift = tp.resync(model, optimizer)
+    checks.true(f"resync: drift {drift} on tp coordinate {coord}", abs(drift - 0.5 * coord) < 1e-6)
+    for p, was in zip(model.parameters(), before, strict=True):
+        if tp.shard_dim_of(p) is None:
+            checks.close("resync: replicated param", p.data, was, rtol=0, atol=1e-6)
+        else:
+            checks.close("resync: sharded param touched", p.data, was + 1.0, rtol=0, atol=1e-6)
+    for p, was in zip(replicated, moments, strict=True):
+        checks.close("resync: adam state", optimizer.state[p]["exp_avg"], was, rtol=0, atol=1e-6)
+
+
 def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
     global DOC_EOS
     DOC_EOS = 0 if sc.doc_mask else None
@@ -478,6 +512,7 @@ def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
         check_forward_and_grads(mesh, sc, checks, act_ckpt=True)
         check_training_and_checkpoint(mesh, sc, checks, tmp)
         check_meta_init(mesh, sc, checks)
+        check_resync(mesh, sc, checks)
         msg = "PASS"
         if checks.errors:
             msg = f"{len(checks.errors)} mismatch(es): " + " | ".join(checks.errors[:4])

@@ -1,5 +1,5 @@
 """
-cpu tests for the olmo3 and kimi-k3.1 model files.
+cpu tests for the olmo3, kimi-k3.1 and llama3 model files.
 
 run: uv run tests/models.py
 
@@ -28,6 +28,7 @@ from torchure.models.kimi_k31.kimi_k31 import (
     _kda_scan,
     situ_glu,
 )
+from torchure.models.llama3.llama3 import Llama3
 from torchure.models.olmo3.olmo3 import Olmo3
 
 OLMO_CFG = {
@@ -41,6 +42,10 @@ KIMI_CFG = {
     "latent_dim": 32, "moe_dim": 32, "num_experts": 8,
     "experts_per_token": 2, "num_shared_experts": 1, "shared_dim": 32,
     "dense_dim": 128, "attn_res_block_size": 3,
+}
+LLAMA_CFG = {
+    "num_layers": 4, "num_heads": 4, "num_kv_heads": 2, "emb_dim": 64,
+    "vocab_size": 128, "ffn_dim": 128,
 }
 SEQ = 12
 
@@ -131,6 +136,43 @@ def test_olmo():
     print("olmo3: 3:1 sliding:full, untied head, yarn, tp_plan, sliding locality ok")
 
 
+def test_llama():
+    model = build(Llama3, LLAMA_CFG)
+    check_trainer_contract(model, LLAMA_CFG["vocab_size"], "llama3")
+    check_meta_init(Llama3, LLAMA_CFG, "llama3")
+
+    # what makes it not qwen3: no qk-norm, untied head unless asked
+    assert not any("q_norm" in n or "k_norm" in n for n, _ in model.named_parameters())
+    assert model.lm_head.weight is not model.token_emb.weight
+    assert model.blocks[0].attn.head_dim == LLAMA_CFG["emb_dim"] // LLAMA_CFG["num_heads"]
+    plan = model.tp_plan(2)
+    assert plan["shared"] == [] and len(plan["regions"]) == 2 * len(model.blocks)
+    assert len(plan["column"]) == 5 * len(model.blocks)
+    assert plan["vocab"] == [model.token_emb, model.lm_head]
+    assert len(model.cp_plan()["attention"]) == len(model.blocks)
+    assert model.pp_plan()["blocks"] is model.blocks
+
+    tied = build(Llama3, {**LLAMA_CFG, "tie_embeddings": True})
+    assert tied.lm_head.weight is tied.token_emb.weight
+    check_trainer_contract(tied, LLAMA_CFG["vocab_size"], "llama3 (tied)")
+    check_meta_init(Llama3, {**LLAMA_CFG, "tie_embeddings": True}, "llama3 (tied)")
+    untied_params = sum(p.numel() for p in model.parameters())
+    tied_params = sum(p.numel() for p in tied.parameters())
+    assert untied_params - tied_params == LLAMA_CFG["vocab_size"] * LLAMA_CFG["emb_dim"]
+
+    # causality: tokens after t cannot change outputs at or before t
+    ids = torch.randint(0, LLAMA_CFG["vocab_size"], (1, SEQ))
+    changed = ids.clone()
+    changed[0, 8:] = (changed[0, 8:] + 1) % LLAMA_CFG["vocab_size"]
+    out_a, out_b = model(ids), model(changed)
+    assert torch.allclose(out_a[0, :8], out_b[0, :8], atol=1e-5), "llama3 future leak"
+    assert not torch.allclose(out_a[0, 8:], out_b[0, 8:]), "llama3 change inert"
+    # the padding-mask path agrees with the flash path on a full mask
+    full = torch.ones_like(ids, dtype=torch.bool)
+    assert torch.allclose(model(ids, attention_mask=full), out_a, rtol=1e-4, atol=1e-5)
+    print("llama3: no qk-norm, untied / tied head, plans, causality ok")
+
+
 def test_kimi():
     model = build(KimiK31, KIMI_CFG)
     check_trainer_contract(model, KIMI_CFG["vocab_size"], "kimi_k31")
@@ -178,6 +220,14 @@ def test_kimi():
     out_b = block(changed, cos, sin, None, (x,), True)
     assert torch.allclose(out_a[0, :8], out_b[0, :8], atol=1e-5), "kda future leak"
     assert not torch.allclose(out_a[0, 8:], out_b[0, 8:]), "kda change inert"
+    # no context / pipeline parallel plan: a kimi config asking for cp or pp
+    # must fail at build, not train something else
+    for plan in (model.cp_plan, model.pp_plan):
+        try:
+            plan()
+        except NotImplementedError:
+            continue
+        raise AssertionError(f"kimi_k31.{plan.__name__} should not exist yet")
     print("kimi_k31: hybrid kda/mla, latent moe, situ bound, attn-res, dsa, kda causality ok")
 
 
@@ -266,22 +316,28 @@ def test_moe_dispatch():
 
 
 def test_registry_and_counts():
-    for name, cfg in (("olmo3", OLMO_CFG), ("kimi_k31", KIMI_CFG)):
+    for name, cfg in (("olmo3", OLMO_CFG), ("kimi_k31", KIMI_CFG), ("llama3", LLAMA_CFG)):
         model = build_model(name, cfg)
         assert len(model.blocks) == cfg["num_layers"], name
     with torch.device("meta"):
         olmo = Olmo3()
         kimi = KimiK31()
+        llama = Llama3()
+    # llama 3 8B
+    llama_total = sum(p.numel() for p in llama.parameters()) / 1e9
+    assert 8.0 < llama_total < 8.06, llama_total
     olmo_total = sum(p.numel() for p in olmo.parameters()) / 1e9
     assert 7.0 < olmo_total < 7.6, olmo_total
     assert sum(b.attn.sliding_window is not None for b in olmo.blocks) == 24
     kimi_total = sum(p.numel() for p in kimi.parameters()) / 1e9
     assert 3.5 < kimi_total < 4.5, kimi_total
-    print(f"registry ok; defaults: olmo3 {olmo_total:.2f}B, kimi_k31 {kimi_total:.2f}B")
+    print(f"registry ok; defaults: olmo3 {olmo_total:.2f}B, kimi_k31 {kimi_total:.2f}B, "
+          f"llama3 {llama_total:.2f}B")
 
 
 if __name__ == "__main__":
     test_olmo()
+    test_llama()
     test_kimi()
     test_kda_chunkwise()
     test_moe_dispatch()

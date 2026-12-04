@@ -1,7 +1,7 @@
 """
 document masking (models/layers.py doc_mask): a packed row under doc_mask
 must give the same logits as running each of its documents on its own,
-for qwen3 and for olmo3 (sliding windows shorter than the row).
+for qwen3, llama3 and olmo3 (sliding windows shorter than the row).
 
     uv run tests/doc_mask.py          # cuda if available, else cpu
 
@@ -12,6 +12,7 @@ the flex kernel itself is only exercised on cuda.
 import torch
 
 from torchure.models.layers import doc_mask
+from torchure.models.llama3.llama3 import Llama3
 from torchure.models.olmo3.olmo3 import Olmo3
 from torchure.models.qwen3.qwen3 import Qwen3
 
@@ -81,6 +82,10 @@ def main() -> None:
                  vocab_size=512)
     qwen.init_weights()
     check_model("qwen3", qwen, tol)
+    llama = Llama3(num_layers=2, num_heads=4, num_kv_heads=2, emb_dim=128, vocab_size=512,
+                   ffn_dim=256)
+    llama.init_weights()
+    check_model("llama3", llama, tol)
     olmo = Olmo3(num_layers=4, num_heads=4, num_kv_heads=2, emb_dim=128, head_dim=32,
                  vocab_size=512, ffn_dim=256, sliding_window=128)
     olmo.init_weights()

@@ -321,14 +321,14 @@ def check_inference_load(tmp: str) -> None:
 
     fresh = build_model(seed=1)
     # stand in for the tokenizer download and the model registry
-    real = common.Tokenizer.from_pretrained, common.build_model
-    common.Tokenizer.from_pretrained = lambda name: None
+    real = common.load_tokenizer, common.build_model
+    common.load_tokenizer = lambda name: None
     common.build_model = lambda name, cfg: fresh
     try:
         config |= {"data": {"tokenizer": "x"}, "model": {"name": "x", "config": {}}}
         loaded, _ = common.load_model_and_tokenizer(config, 7, "cpu")
     finally:
-        common.Tokenizer.from_pretrained, common.build_model = real
+        common.load_tokenizer, common.build_model = real
     for (name, p), (_, q) in zip(
         model.named_parameters(), loaded.named_parameters(), strict=True
     ):

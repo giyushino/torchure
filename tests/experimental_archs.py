@@ -221,6 +221,16 @@ def test_vlm_image_tokens():
     assert not missing, missing
 
 
+def test_vlm_no_context_parallel():
+    """a cp rank can't tell which image features its placeholders take: the plan must refuse."""
+    model = build(Qwen3VL, VLM)
+    try:
+        model.cp_plan()
+    except NotImplementedError:
+        return
+    raise AssertionError("Qwen3VL.cp_plan should refuse")
+
+
 def test_vlm_text_only():
     """no pixel_values: plain qwen3 forward."""
     model = build(Qwen3VL, VLM)

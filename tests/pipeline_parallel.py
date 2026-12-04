@@ -14,9 +14,15 @@ params it holds. every rank rebuilds the single-process reference locally
 comparison.
 
 a scenario is a mesh (pp x dp), the schedule (gpipe / 1f1b), the number of
-microbatches per step and ddp on the dp axis. (fsdp doesn't compose with pp
-yet: it assumes each backward follows its own forward, and a pipeline stage
-runs several forwards first.)
+microbatches per step, ddp on the dp axis and the model. pp together with
+fsdp, tp and cp is tested through the trainer instead (tests/trainer.py).
+
+models: qwen3 (tied embedding / head, shared by the two end stages), olmo3
+and llama3 (untied: nothing shared; llama3 also tied), the looped qwen3 (the core is one block that costs
+several, so stages are cut by cost) and the vlm (vision tower and projector
+on stage 0; later stages get the spliced embeddings from the wire).
+`doc` turns document masking on: every stage reads the ids, so each builds
+the same mask and per-document positions for its own blocks.
 
 checks, per scenario:
     stages        every block is on exactly one stage; the tied embedding /
@@ -47,7 +53,11 @@ from torchure.core import collective as C
 from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh, build_mesh
 from torchure.core.meta import materialize
+from torchure.models.llama3.llama3 import Llama3
+from torchure.models.looped.looped import LoopedCore, LoopedQwen3
+from torchure.models.olmo3.olmo3 import Olmo3
 from torchure.models.qwen3.qwen3 import Qwen3
+from torchure.models.vlm.vlm import Qwen3VL
 from torchure.parallelism.data_parallel import DDP
 from torchure.parallelism.pipeline_parallel import PP, stage_blocks
 
@@ -60,11 +70,27 @@ CFG = {
     "ffn_dim": 64,
     "vocab_size": 64,
 }
+# blocks [prelude, core, coda, coda] costing [1, 4, 1, 1]
+LOOPED_CFG = {
+    **{k: v for k, v in CFG.items() if k != "num_layers"},
+    "prelude_layers": 1, "core_layers": 2, "num_loops": 2, "coda_layers": 2,
+}
+# the sliding layers see 4 of the 12 positions; untied head
+OLMO_CFG = {**CFG, "sliding_window": 4}
+LLAMA_CFG = {k: v for k, v in CFG.items() if k != "head_dim"}
+VISION = {
+    "image_size": 16, "patch_size": 4, "emb_dim": 24, "num_layers": 2,
+    "num_heads": 2, "ffn_dim": 48,
+}
+IMAGE_TOKEN = CFG["vocab_size"] - 1
+VLM_CFG = {**CFG, "image_token_id": IMAGE_TOKEN, "vision": VISION, "pixel_shuffle": 2}
+IMAGE_TOKENS = (VISION["image_size"] // VISION["patch_size"] // VLM_CFG["pixel_shuffle"]) ** 2
 SEQ = 12
 MICRO = 2          # sequences per dp rank per microbatch
 STEPS = 3
 MAX_NORM = 0.5     # small enough that clipping is active
 IGNORE = -100
+EOS = 0            # ends a document (doc scenarios)
 
 
 @dataclass(frozen=True)
@@ -73,6 +99,8 @@ class Scenario:
     schedule: str = "1f1b"
     m: int = 4
     dp: int = 1
+    model: str = "qwen3"
+    doc: bool = False
 
     @property
     def world(self) -> int:
@@ -81,7 +109,13 @@ class Scenario:
     @property
     def name(self) -> str:
         dp = f" x ddp dp={self.dp}" if self.dp > 1 else ""
-        return f"{self.schedule} pp={self.pp} m={self.m}{dp}"
+        model = "" if self.model == "qwen3" else f"{self.model} "
+        return f"{model}{self.schedule} pp={self.pp} m={self.m}{dp}{' + doc mask' if self.doc else ''}"
+
+    @property
+    def tied(self) -> bool:
+        """whether the embedding and the head are one weight."""
+        return self.model not in ("olmo3", "llama3")
 
 
 SCENARIOS = [
@@ -94,12 +128,38 @@ SCENARIOS = [
     Scenario(4, "1f1b", m=6),
     Scenario(2, "1f1b", dp=2),
     Scenario(2, "gpipe", dp=2),
+    Scenario(2, "1f1b", model="olmo3"),
+    Scenario(3, "gpipe", m=3, model="olmo3"),
+    Scenario(2, "1f1b", model="llama3"),
+    Scenario(3, "1f1b", m=2, model="llama3 tied"),
+    Scenario(2, "1f1b", model="looped"),
+    Scenario(3, "1f1b", m=2, model="looped"),
+    Scenario(2, "1f1b", doc=True),
+    Scenario(3, "gpipe", m=3, doc=True, model="olmo3"),
+    Scenario(2, "1f1b", model="vlm"),
+    Scenario(2, "gpipe", dp=2, model="vlm"),
 ]
 
 
-def build_full(seed: int = 0) -> Qwen3:
+def new_model(sc: Scenario) -> nn.Module:
+    if sc.model == "olmo3":
+        return Olmo3(**OLMO_CFG)
+    if sc.model == "llama3":
+        return Llama3(**LLAMA_CFG)
+    if sc.model == "llama3 tied":
+        return Llama3(**LLAMA_CFG, tie_embeddings=True)
+    if sc.model == "looped":
+        return LoopedQwen3(**LOOPED_CFG)
+    if sc.model == "vlm":
+        return Qwen3VL(**VLM_CFG)
+    return Qwen3(**CFG)
+
+
+def build_full(sc: Scenario, seed: int = 0) -> nn.Module:
     torch.manual_seed(seed)
-    model = Qwen3(**CFG)
+    model = new_model(sc)
+    if sc.doc:
+        model.doc_mask_eos = EOS
     model.init_weights()
     # init leaves norm weights at exactly 1; move them so their grads matter
     with torch.no_grad():
@@ -109,10 +169,18 @@ def build_full(seed: int = 0) -> Qwen3:
     return model
 
 
-def batch(step: int, micro: int, dp: int) -> torch.Tensor:
-    """the global batch of one microbatch: (dp * MICRO, SEQ)."""
+def batch(step: int, micro: int, sc: Scenario) -> dict[str, torch.Tensor]:
+    """the global batch of one microbatch: ids (dp * MICRO, SEQ), and a vlm's one image per row."""
     g = torch.Generator().manual_seed(1000 + 10 * step + micro)
-    return torch.randint(0, CFG["vocab_size"], (dp * MICRO, SEQ), generator=g)
+    rows = sc.dp * MICRO
+    if sc.model != "vlm":
+        ids = torch.randint(1, CFG["vocab_size"], (rows, SEQ), generator=g)
+        ids[torch.rand(ids.shape, generator=g) < 0.2] = EOS
+        return {"input_ids": ids}
+    ids = torch.randint(0, IMAGE_TOKEN, (rows, SEQ), generator=g)
+    ids[:, 1:1 + IMAGE_TOKENS] = IMAGE_TOKEN
+    size = VISION["image_size"]
+    return {"input_ids": ids, "pixel_values": torch.rand(rows, 3, size, size, generator=g) * 2 - 1}
 
 
 def mean_ce(hidden: torch.Tensor, weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
@@ -122,9 +190,9 @@ def mean_ce(hidden: torch.Tensor, weight: torch.Tensor, ids: torch.Tensor) -> to
     return F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE)
 
 
-def ref_name(name: str) -> str:
-    """a stage's param name in the full model (the tied weight is listed under the embedding)."""
-    return "token_emb.weight" if name == "lm_head.weight" else name
+def ref_name(name: str, sc: Scenario) -> str:
+    """a stage's param name in the full model (a tied weight is listed under the embedding)."""
+    return "token_emb.weight" if name == "lm_head.weight" and sc.tied else name
 
 
 class Run:
@@ -135,9 +203,11 @@ class Run:
         cpu = torch.device("cpu")
         if meta:
             with torch.device("meta"):
-                self.model = Qwen3(**CFG)
+                self.model = new_model(sc)
+            if sc.doc:
+                self.model.doc_mask_eos = EOS
         else:
-            self.model = build_full(seed)
+            self.model = build_full(sc, seed)
         self.pp = PP(mesh, self.model, **self.model.pp_plan(), schedule=sc.schedule)
         if meta:
             materialize(self.model, cpu)
@@ -159,8 +229,8 @@ class Run:
         coord = self.mesh.coordinate("dp")
 
         def next_batch():
-            ids = batch(step, next(micro), self.sc.dp)
-            return {"input_ids": ids.narrow(0, coord * MICRO, MICRO)}
+            full = batch(step, next(micro), self.sc)
+            return {k: v.narrow(0, coord * MICRO, MICRO) for k, v in full.items()}
 
         def sync_on():
             self.par.requires_sync = True
@@ -183,11 +253,13 @@ class Run:
         )
 
 
-def ref_step(ref: Qwen3, step: int, sc: Scenario) -> torch.Tensor:
+def ref_step(ref: nn.Module, step: int, sc: Scenario) -> torch.Tensor:
     total = 0.0
     for micro in range(sc.m):
-        ids = batch(step, micro, sc.dp)
-        loss = mean_ce(ref(ids, return_final_hidden=True), ref.lm_head.weight, ids) / sc.m
+        full = batch(step, micro, sc)
+        ids = full.pop("input_ids")
+        hidden = ref(ids, return_final_hidden=True, **full)
+        loss = mean_ce(hidden, ref.lm_head.weight, ids) / sc.m
         loss.backward()
         total += float(loss.detach())
     return torch.tensor(total)
@@ -208,11 +280,30 @@ class Checks:
             self.errors.append(label)
 
 
+def min_max_cost(costs: list[float], stages: int) -> float:
+    """brute force: the cheapest possible most-expensive stage over every contiguous cut."""
+    if stages == 1:
+        return sum(costs)
+    return min(
+        max(sum(costs[:cut]), min_max_cost(costs[cut:], stages - 1))
+        for cut in range(1, len(costs) - stages + 2)
+    )
+
+
 def check_stages(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
-    held = [i for s in range(sc.pp) for i in stage_blocks(CFG["num_layers"], sc.pp, s)]
-    assert held == list(range(CFG["num_layers"])), f"blocks lost or duplicated: {held}"
-    sizes = [len(stage_blocks(CFG["num_layers"], sc.pp, s)) for s in range(sc.pp)]
-    assert max(sizes) - min(sizes) <= 1, f"unbalanced stages {sizes}"
+    full_model = build_full(sc)
+    num_blocks = len(full_model.blocks)
+    costs = full_model.pp_plan().get("costs")
+    stages = [stage_blocks(num_blocks, sc.pp, s, costs) for s in range(sc.pp)]
+    held = [i for blocks in stages for i in blocks]
+    assert held == list(range(num_blocks)), f"blocks lost or duplicated: {held}"
+    if costs is None:
+        sizes = [len(blocks) for blocks in stages]
+        assert max(sizes) - min(sizes) <= 1, f"unbalanced stages {sizes}"
+    else:
+        # by cost: no other contiguous cut has a cheaper most-expensive stage
+        worst = max(sum(costs[i] for i in blocks) for blocks in stages)
+        assert worst == min_max_cost(costs, sc.pp), f"stages {stages} of costs {costs}"
 
     run = Run(mesh, sc)
     stage = mesh.coordinate("pp")
@@ -223,15 +314,23 @@ def check_stages(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     checks.true("embedding off stage 0", ("token_emb.weight" in names) == first)
     checks.true("head off the last stage", ("lm_head.weight" in names) == last)
     checks.true("final norm off the last stage", ("norm.weight" in names) == last)
-    full = dict(build_full().named_parameters())
-    checks.true("a stage holds a param the full model doesn't", {ref_name(n) for n in names} <= set(full))
+    full = dict(full_model.named_parameters())
+    checks.true(
+        "a stage holds a param the full model doesn't", {ref_name(n, sc) for n in names} <= set(full)
+    )
+    if sc.model == "vlm":
+        vision = any(n.startswith(("vision.", "projector.")) for n in names)
+        checks.true("vision tower / projector off stage 0", vision == first)
+    if sc.model == "looped":
+        core = any(isinstance(b, LoopedCore) for b in run.model.blocks)
+        checks.true("looped core on two stages or none", core == (1 in run.pp.block_range))
 
 
 def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> None:
     tag = "act-ckpt " if act_ckpt else ""
     run = Run(mesh, sc)
     run.model.activation_checkpointing = act_ckpt
-    ref = build_full()
+    ref = build_full(sc)
     ref_loss = ref_step(ref, 0, sc)
     ref_grads = {name: p.grad for name, p in ref.named_parameters()}
 
@@ -239,11 +338,11 @@ def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> 
     run.sync_and_clip(None)
     checks.close(f"{tag}loss", loss, ref_loss, atol=1e-5)
     for name, p in run.model.named_parameters():
-        checks.close(f"{tag}grad {name}", p.grad, ref_grads[ref_name(name)], atol=1e-5)
+        checks.close(f"{tag}grad {name}", p.grad, ref_grads[ref_name(name, sc)], atol=1e-5)
 
 
 def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
-    ref = build_full()
+    ref = build_full(sc)
     ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1)
     ref_losses, ref_norms = [], []
     for step in range(STEPS):
@@ -268,7 +367,7 @@ def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     for name, p in run.model.named_parameters():
         # loose: see tests/tensor_parallel.py
         checks.close(
-            f"trained {name}", p.data, trained[ref_name(name)].data,
+            f"trained {name}", p.data, trained[ref_name(name, sc)].data,
             rtol=1e-3, atol=1e-3,
         )
 
@@ -281,13 +380,14 @@ def check_meta_init(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     # both ends must hold the same tied weight: its checksum, with the
     # middle stages abstaining, has equal max and min over the pp group
     stage = mesh.coordinate("pp")
-    ends = stage in (0, sc.pp - 1)
+    ends = sc.tied and stage in (0, sc.pp - 1)
     tied = (model.token_emb if stage == 0 else model.lm_head).weight if ends else None
     high = tied.detach().double().sum() if ends else torch.tensor(-torch.inf, dtype=torch.double)
     low = tied.detach().double().sum() if ends else torch.tensor(torch.inf, dtype=torch.double)
     C.all_reduce(high, mesh, "pp", "max")
     C.all_reduce(low, mesh, "pp", "min")
-    checks.true("meta: the two ends hold different tied weights", bool(high == low))
+    if sc.tied:
+        checks.true("meta: the two ends hold different tied weights", bool(high == low))
     # a model initialized this way must still train: one step runs clean
     loss = run.step(0)
     run.sync_and_clip(None)

@@ -13,8 +13,14 @@ rebuilds the single-process reference locally (same seed, same deterministic
 batch), so nothing is gathered for the comparison.
 
 a scenario is a mesh (dp x cp x tp), what runs on the dp axes (ddp or fsdp;
-both sync grads over dp x cp), causal or bidirectional attention, and tp's
-vocab / sequence parallel options.
+both sync grads over dp x cp), causal or bidirectional attention, tp's
+vocab / sequence parallel options, and the model: qwen3, the looped qwen3
+(the ring runs once per loop of the shared core), olmo3 (sliding-window
+layers, where the ring applies the window on global positions; untied head)
+or llama3 (no qk-norm, untied head).
+`doc` turns document masking on: the reference uses the model's own doc mask
+(models/layers.py), the cp run the ring's, with documents found on the full
+row.
 
 checks, per scenario:
     hidden        the final hidden state at this rank's tokens, with grad and
@@ -45,6 +51,9 @@ from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh, build_mesh
 from torchure.core.placement import Shard, padded_chunk
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
+from torchure.models.llama3.llama3 import Llama3
+from torchure.models.looped.looped import LoopedQwen3
+from torchure.models.olmo3.olmo3 import Olmo3
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.parallelism.context_parallel import CP, seq_index
 from torchure.parallelism.data_parallel import DDP
@@ -60,12 +69,25 @@ CFG = {
     "ffn_dim": 64,
     "vocab_size": 64,
 }
+# the core's 1 layer runs twice
+LOOPED_CFG = {
+    **{k: v for k, v in CFG.items() if k != "num_layers"},
+    "prelude_layers": 1, "core_layers": 1, "num_loops": 2, "coda_layers": 1,
+}
+# layers 1-3 slide over 4 positions (a rank's zigzag chunk holds 4, so the
+# window reaches into other ranks' chunks), layer 4 attends to everything
+OLMO_CFG = {**CFG, "num_layers": 4, "sliding_window": 4}
+# no qk-norm (nothing shared under tp), untied head
+LLAMA_CFG = {k: v for k, v in CFG.items() if k != "head_dim"}
 SEQ = 16
 MICRO = 2          # sequences per dp rank per microbatch
 ACCUM = 2
 STEPS = 3
 MAX_NORM = 0.5     # small enough that clipping is active
 IGNORE = -100
+# ends a document (doc scenarios). every batch has some, at random places, so
+# documents straddle the chunks different ranks hold
+EOS = 0
 
 
 @dataclass(frozen=True)
@@ -77,6 +99,8 @@ class Scenario:
     causal: bool = True
     vocab: bool = False
     sp: bool = False
+    model: str = "qwen3"
+    doc: bool = False
 
     @property
     def world(self) -> int:
@@ -86,9 +110,14 @@ class Scenario:
     def name(self) -> str:
         opts = [o for o, on in (
             ("bidirectional", not self.causal), ("vocab", self.vocab), ("sp", self.sp),
+            ("doc mask", self.doc),
         ) if on]
         mesh = f"dp={self.dp} x cp={self.cp}" + (f" x tp={self.tp}" if self.tp > 1 else "")
-        return f"{'fsdp' if self.fsdp else 'ddp'} {mesh}" + (f" + {' + '.join(opts)}" if opts else "")
+        model = "" if self.model == "qwen3" else f"{self.model} "
+        return (
+            f"{model}{'fsdp' if self.fsdp else 'ddp'} {mesh}"
+            + (f" + {' + '.join(opts)}" if opts else "")
+        )
 
 
 SCENARIOS = [
@@ -101,20 +130,50 @@ SCENARIOS = [
     Scenario(3, 2, fsdp=True),
     Scenario(1, 2, tp=2, vocab=True, sp=True),
     Scenario(1, 2, tp=2),
+    Scenario(1, 2, model="looped"),
+    Scenario(1, 2, model="olmo3"),
+    Scenario(1, 4, model="olmo3"),
+    Scenario(2, 2, fsdp=True, model="olmo3"),
+    Scenario(1, 2, tp=2, vocab=True, sp=True, model="olmo3"),
+    Scenario(1, 2, model="llama3"),
+    Scenario(2, 2, tp=2, fsdp=True, vocab=True, sp=True, doc=True, model="llama3"),
+    Scenario(1, 2, doc=True),
+    Scenario(1, 4, doc=True),
+    Scenario(2, 2, fsdp=True, doc=True),
+    Scenario(1, 2, tp=2, vocab=True, sp=True, doc=True),
+    # documents x sliding windows
+    Scenario(1, 2, doc=True, model="olmo3"),
     # the golden 3d test
     Scenario(2, 2, tp=2, fsdp=True, vocab=True, sp=True),
 ]
 
 
-def build_full(sc: Scenario, seed: int = 0) -> Qwen3:
+def build_full(sc: Scenario, seed: int = 0) -> Qwen3 | Olmo3:
     torch.manual_seed(seed)
-    model = Qwen3(**CFG, causal=sc.causal)
+    if sc.model == "olmo3":
+        assert sc.causal, "olmo3 is causal only"
+        model = Olmo3(**OLMO_CFG)
+    elif sc.model == "llama3":
+        assert sc.causal, "llama3 is causal only"
+        model = Llama3(**LLAMA_CFG)
+    elif sc.model == "looped":
+        model = LoopedQwen3(**LOOPED_CFG, causal=sc.causal)
+    else:
+        model = Qwen3(**CFG, causal=sc.causal)
     model.init_weights()
     # init leaves norm weights at exactly 1; move them so their grads matter
     with torch.no_grad():
         for p in model.parameters():
             if p.dim() == 1:
                 p.add_(torch.randn_like(p) * 0.1)
+    return model
+
+
+def build_ref(sc: Scenario, seed: int = 0) -> Qwen3 | Olmo3:
+    """the single-process reference: the full model, with its own doc mask."""
+    model = build_full(sc, seed)
+    if sc.doc:
+        model.doc_mask_eos = EOS
     return model
 
 
@@ -130,7 +189,7 @@ class Run:
                 mesh, **self.model.tp_plan(sc.tp, vocab_parallel=sc.vocab),
                 sequence_parallel=sc.sp,
             )
-        self.cp = CP(mesh, **self.model.cp_plan())
+        self.cp = CP(mesh, **self.model.cp_plan(), doc_eos=EOS if sc.doc else None)
         if sc.fsdp:
             self.par = FSDP(
                 self.model, mesh, self.model.blocks, replicate_dim="dp_replicate_cp"
@@ -140,6 +199,7 @@ class Run:
 
     def hidden(self, rows: torch.Tensor) -> torch.Tensor:
         """final hidden state at this rank's tokens of `rows` (full sequences)."""
+        self.cp.set_documents(rows)
         hidden = self.model(self.cp.local(rows), return_final_hidden=True)
         return self.tp.head_input(hidden) if self.tp is not None else hidden
 
@@ -185,7 +245,9 @@ class Run:
 def batch(step: int, micro: int, dp: int) -> torch.Tensor:
     """the global batch of one microbatch: (dp * MICRO, SEQ)."""
     g = torch.Generator().manual_seed(1000 + 10 * step + micro)
-    return torch.randint(0, CFG["vocab_size"], (dp * MICRO, SEQ), generator=g)
+    ids = torch.randint(1, CFG["vocab_size"], (dp * MICRO, SEQ), generator=g)
+    ids[torch.rand(ids.shape, generator=g) < 0.2] = EOS
+    return ids
 
 
 def my_rows(ids: torch.Tensor, mesh: Mesh) -> torch.Tensor:
@@ -209,7 +271,7 @@ def mean_ce(hidden, weight, labels, vocab_axis=None) -> torch.Tensor:
     return F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE)
 
 
-def ref_loss(ref: Qwen3, ids: torch.Tensor) -> torch.Tensor:
+def ref_loss(ref: torch.nn.Module, ids: torch.Tensor) -> torch.Tensor:
     return mean_ce(ref(ids, return_final_hidden=True), ref.lm_head.weight, shifted(ids))
 
 
@@ -240,7 +302,7 @@ def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> 
     run = Run(mesh, sc)
     run.model.activation_checkpointing = act_ckpt
     assert run.cp.layout == ("zigzag" if sc.causal else "contiguous")
-    ref = build_full(sc)
+    ref = build_ref(sc)
 
     ids = batch(0, 0, sc.dp)
     rows = my_rows(ids, mesh)
@@ -267,8 +329,13 @@ def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> 
         checks.close(f"{tag}hidden", run.hidden(rows).detach(), expected, atol=1e-5)
 
 
-def train(model, optimizer, sc: Scenario, run: Run | None) -> tuple[list[float], list[float]]:
-    """STEPS optimizer steps of ACCUM microbatches; (losses, pre-clip grad norms)."""
+def train(
+    model, optimizer, sc: Scenario, run: Run | None, peak: dict[str, torch.Tensor] | None = None
+) -> tuple[list[float], list[float]]:
+    """
+    STEPS optimizer steps of ACCUM microbatches; (losses, pre-clip grad norms).
+    `peak` collects each param's largest |grad| over the steps, elementwise.
+    """
     losses, norms = [], []
     for step in range(STEPS):
         total = 0.0
@@ -287,15 +354,19 @@ def train(model, optimizer, sc: Scenario, run: Run | None) -> tuple[list[float],
             norm = run.sync_and_clip(MAX_NORM)
         losses.append(total)
         norms.append(float(norm))
+        if peak is not None:
+            for name, p in model.named_parameters():
+                peak[name] = torch.maximum(peak.get(name, torch.zeros_like(p)), p.grad.abs())
         optimizer.step()
         optimizer.zero_grad()
     return losses, norms
 
 
 def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
-    ref = build_full(sc)
+    ref = build_ref(sc)
     ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1)
-    ref_losses, ref_norms = train(ref, ref_opt, sc, None)
+    peak: dict[str, torch.Tensor] = {}
+    ref_losses, ref_norms = train(ref, ref_opt, sc, None, peak)
 
     run = Run(mesh, sc)
     # built after sharding, so adam's moments are allocated sharded
@@ -311,8 +382,16 @@ def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     ):
         # loose: adam divides by sqrt(v), so fp noise in a near-zero grad
         # moves a weight by a visible fraction of lr. a wrong grad moves it by
-        # ~lr per step (1e-2), and the grads themselves are checked tightly above
-        checks.close(f"trained {name}", p.data, run.local(p_ref.data, p), rtol=1e-3, atol=1e-3)
+        # ~lr per step (1e-2), and the grads themselves are checked tightly above.
+        # an element whose grad never rose above noise is left out: its first
+        # adam update is lr * sign(grad), and there fp noise picks the sign
+        # (seen on an untied embedding row first touched in the last step)
+        live = run.local(peak[name], p) > 1e-4
+        zero = torch.zeros_like(p.data)
+        checks.close(
+            f"trained {name}", torch.where(live, p.data, zero),
+            torch.where(live, run.local(p_ref.data, p), zero), rtol=1e-3, atol=1e-3,
+        )
 
 
 def _worker(rank: int, world_size: int, sc: Scenario, port: int):
