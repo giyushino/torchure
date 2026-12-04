@@ -77,16 +77,31 @@ class LoopedQwen3(Qwen3):
 
     @property
     def core(self) -> LoopedCore:
+        # (an nn.Identity on a pipeline stage that doesn't hold the core)
         return self.blocks[self.core_index]
 
     def transformer_blocks(self) -> list[Qwen3TransformerBlock]:
         out = []
         for block in self.blocks:
-            out += list(block.layers) if block is self.core else [block]
+            if isinstance(block, LoopedCore):
+                out += list(block.layers)
+            elif not isinstance(block, nn.Identity):
+                out.append(block)
         return out
 
+    def pp_plan(self) -> dict:
+        """
+        the core is one block of `self.blocks` but runs its layers num_loops
+        times, so stages are cut by cost, not by block count.
+        """
+        costs = [
+            len(block.layers) * block.num_loops if isinstance(block, LoopedCore) else 1
+            for block in self.blocks
+        ]
+        return {**super().pp_plan(), "costs": costs}
+
     def run_block(self, block: nn.Module, x: torch.Tensor, *args) -> torch.Tensor:
-        if block is self.core:
+        if isinstance(block, LoopedCore):
             block.activation_checkpointing = (
                 self.activation_checkpointing and torch.is_grad_enabled()
             )

@@ -662,6 +662,20 @@ class KimiK31(LanguageModel):
             "seq_local": [],
         }
 
+    def cp_plan(self) -> dict:
+        raise NotImplementedError(
+            "context parallel is not supported for kimi_k31: kda is a recurrence along "
+            "the sequence (each chunk needs the state the previous one left), not "
+            "attention over a set of keys a ring can visit in any order"
+        )
+
+    def pp_plan(self) -> dict:
+        raise NotImplementedError(
+            "pipeline parallel is not supported for kimi_k31 yet: with attn_res a block "
+            "reads every earlier block group's output, so a stage boundary would carry "
+            "a list of activations, and pp passes one tensor per microbatch"
+        )
+
     def moe_layers(self) -> list[LatentMoE]:
         return [block.ffn for block in self.blocks if isinstance(block.ffn, LatentMoE)]
 

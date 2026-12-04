@@ -11,6 +11,9 @@ then the qwen3 decoder runs as usual (1d rope over the whole sequence).
 the vision tower and projector sit in fsdp's root unit (only the decoder
 blocks are units) and are not compiled. tensor parallel is not supported:
 tp's embedding hooks shard the sequence before the image features land.
+context parallel is not supported either: a cp rank sees only its tokens of
+a row, so it can't tell which image features its placeholders take. under
+pipeline parallel the vision tower and projector live on stage 0.
 """
 
 import torch
@@ -68,10 +71,22 @@ class Qwen3VL(Qwen3):
 
     def init_weights(self, std: float = 0.02) -> None:
         super().init_weights(std)
-        self.vision.init_weights(std)
+        # an Identity on every pipeline stage but the first
+        if not isinstance(self.vision, nn.Identity):
+            self.vision.init_weights(std)
 
     def tp_plan(self, tp_size: int, vocab_parallel: bool = True):
         raise NotImplementedError("tensor parallel is not supported for the vlm yet")
+
+    def cp_plan(self) -> dict:
+        raise NotImplementedError(
+            "context parallel is not supported for the vlm yet: image features are "
+            "spliced in by placeholder order, which a rank holding part of a row can't see"
+        )
+
+    def pp_plan(self) -> dict:
+        plan = super().pp_plan()
+        return {**plan, "first": [*plan["first"], "vision", "projector"]}
 
     def forward(
         self,
@@ -79,7 +94,9 @@ class Qwen3VL(Qwen3):
         pixel_values: torch.Tensor | None = None,  # (num_images, 3, H, W)
         **kwargs,
     ):
-        if pixel_values is None:
+        # inputs_embeds: a later pipeline stage, where stage 0 already
+        # spliced the image features in
+        if pixel_values is None or kwargs.get("inputs_embeds") is not None:
             return super().forward(x, **kwargs)
 
         embeds = self.token_emb(x)

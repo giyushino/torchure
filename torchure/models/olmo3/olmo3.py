@@ -141,6 +141,26 @@ class Olmo3Attention(nn.Module):
         B, heads, S, _ = x.shape
         return x.transpose(1, 2).reshape(B, S, heads * self.head_dim)
 
+    def scaled_self_attention(self, Q, K, V, attention_mask):
+        # (context parallel replaces this method with ring attention)
+        S = Q.size(-2)
+        window = self.sliding_window
+        # document masking: one BlockMask per window size (layers.doc_mask)
+        if isinstance(attention_mask, dict):
+            return masked_attention(Q, K, V, attention_mask[window if window and S > window else None])
+        if attention_mask is None and (window is None or S <= window):
+            return F.scaled_dot_product_attention(Q, K, V, is_causal=True, enable_gqa=True)
+
+        # explicit mask: causal (& sliding) (& padding). True = attend.
+        causal = torch.ones(S, S, dtype=torch.bool, device=Q.device).tril()
+        if window is not None and S > window:
+            idx = torch.arange(S, device=Q.device)
+            causal &= (idx[:, None] - idx[None, :]) < window
+        attn_mask = causal[None, None].expand(Q.size(0), 1, S, S)
+        if attention_mask is not None:
+            attn_mask = attn_mask & attention_mask.bool()[:, None, None, :]
+        return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -153,26 +173,7 @@ class Olmo3Attention(nn.Module):
         V = self.split_heads(self.v_proj(x))
         Q = apply_rotary(Q, cos, sin)
         K = apply_rotary(K, cos, sin)
-
-        S = Q.size(-2)
-        window = self.sliding_window
-        # document masking: one BlockMask per window size (layers.doc_mask)
-        if isinstance(attention_mask, dict):
-            out = masked_attention(Q, K, V, attention_mask[window if window and S > window else None])
-            return self.o_proj(self.combine_heads(out))
-        if attention_mask is None and (window is None or S <= window):
-            out = F.scaled_dot_product_attention(Q, K, V, is_causal=True, enable_gqa=True)
-            return self.o_proj(self.combine_heads(out))
-
-        # explicit mask: causal (& sliding) (& padding). True = attend.
-        causal = torch.ones(S, S, dtype=torch.bool, device=Q.device).tril()
-        if window is not None and S > window:
-            idx = torch.arange(S, device=Q.device)
-            causal &= (idx[:, None] - idx[None, :]) < window
-        attn_mask = causal[None, None].expand(Q.size(0), 1, S, S)
-        if attention_mask is not None:
-            attn_mask = attn_mask & attention_mask.bool()[:, None, None, :]
-        out = F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
+        out = self.scaled_self_attention(Q, K, V, attention_mask)
         return self.o_proj(self.combine_heads(out))
 
 
@@ -268,7 +269,7 @@ class Olmo3(LanguageModel):
                 nn.init.ones_(module.weight)
 
         residual_scale = (2 * len(self.blocks)) ** -0.5
-        for block in self.blocks:
+        for block in self.transformer_blocks():
             block.attn.o_proj.weight.data.mul_(residual_scale)
             block.ffn.down_proj.weight.data.mul_(residual_scale)
 
@@ -283,7 +284,7 @@ class Olmo3(LanguageModel):
         vocab-sharded on its own (the tp engine's tied-weight dedup simply
         never triggers).
         """
-        attn = self.blocks[0].attn
+        attn = self.transformer_blocks()[0].attn
         assert attn.num_kv_heads % tp_size == 0, (
             f"tp={tp_size} must divide num_kv_heads={attn.num_kv_heads}"
         )
@@ -294,7 +295,7 @@ class Olmo3(LanguageModel):
             "vocab": [self.token_emb, self.lm_head] if vocab_parallel else [],
             "seq_local": [self.norm],
         }
-        for block in self.blocks:
+        for block in self.transformer_blocks():
             attn, ffn = block.attn, block.ffn
             plan["column"] += [attn.q_proj, attn.k_proj, attn.v_proj, ffn.gate_proj, ffn.up_proj]
             plan["row"] += [attn.o_proj, ffn.down_proj]
@@ -303,15 +304,43 @@ class Olmo3(LanguageModel):
             plan["seq_local"] += [block.post_attn_norm, block.post_ffn_norm]
         return plan
 
+    def cp_plan(self) -> dict:
+        """what context parallel hooks; the ring applies each layer's sliding window."""
+        attention = [block.attn for block in self.transformer_blocks()]
+        return {
+            "attention": attention,
+            "positions": [self.rope],
+            "causal": True,
+            "windows": [attn.sliding_window for attn in attention],
+        }
+
+    def pp_plan(self) -> dict:
+        """how pipeline parallel cuts the model. the head is untied: nothing is shared."""
+        return {
+            "blocks": self.blocks,
+            "first": ["token_emb"],
+            "last": ["norm", "lm_head"],
+            "hidden_dim": self.emb_dim,
+        }
+
+    def transformer_blocks(self) -> list[Olmo3TransformerBlock]:
+        """this rank's blocks: under pipeline parallel the other stages' are nn.Identity."""
+        return [block for block in self.blocks if not isinstance(block, nn.Identity)]
+
     def forward(
         self,
         x: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         return_hidden_states: bool = False,
         return_final_hidden: bool = False,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """
+        x: token ids (B, S). inputs_embeds, if given, replaces token_emb(x)
+        (a pipeline stage's input); x still sets the positions.
+        """
         if self.doc_mask_eos is not None and attention_mask is None:
-            windows = {None} | {b.attn.sliding_window for b in self.blocks
+            windows = {None} | {b.attn.sliding_window for b in self.transformer_blocks()
                                 if b.attn.sliding_window and x.size(1) > b.attn.sliding_window}
             # every block gets the whole dict and picks its own window
             position_ids, attention_mask = doc_mask(x, self.doc_mask_eos, windows)
@@ -319,13 +348,14 @@ class Olmo3(LanguageModel):
         else:
             position_ids, attention_mask, cacheable = positions(x, attention_mask)
 
-        x = to_compute_dtype(self.token_emb(x))
+        x = to_compute_dtype(self.token_emb(x) if inputs_embeds is None else inputs_embeds)
         cos, sin = self.rope(position_ids, cacheable=cacheable)
         hidden_states: list[torch.Tensor] = [x] if return_hidden_states else []
 
         use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
         for block in self.blocks:
-            if use_checkpoint:
+            # an Identity is a block another pipeline stage holds
+            if use_checkpoint and not isinstance(block, nn.Identity):
                 x = checkpoint(block, x, cos, sin, attention_mask, use_reentrant=False)
             else:
                 x = block(x, cos, sin, attention_mask)
