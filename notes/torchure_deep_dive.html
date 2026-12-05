@@ -2609,7 +2609,7 @@ is handled by <code>clip_grad_norm</code> before the optimizer runs.</p></div>
 
 <h3 id="ckpt-disk">11.1 What is on disk</h3>
 <pre class="dia">
- checkpoints/&lt;run_name&gt;/&lt;step&gt;/           step = number of COMPLETED steps
+ checkpoints/&lt;run_name&gt;/&lt;step&gt;/published/  step = number of COMPLETED steps
    model.pt                      or   model_shard{k}.pt  +  model_shards.json
    optimizer.pt                  or   optimizer_shard{k}.pt + optimizer_shards.json
    scheduler.pt
@@ -2695,9 +2695,11 @@ nothing.</p>
 
 <h3 id="ckpt-done">11.3 Completion without a barrier</h3>
 <p>A step directory exists from the moment its first file lands, so the directory proves
-nothing. Each rank writes <code>.done{rank}of{world}</code> after its last file, and a step is
-complete when every rank's marker is there. No collective is needed, which is what allows
-saves to be asynchronous. <code>latest()</code> and <code>valid_step()</code> consider only
+nothing. Ranks share a fresh attempt UUID at the start of the save. Each rank writes
+<code>.done{rank}of{world}</code> inside that attempt after its last file. Once all markers
+exist, a writer atomically renames the attempt directory to <code>published/</code>.
+The background write needs no collective. Abandoned attempts never supply files or
+markers for retries. <code>latest()</code> and <code>valid_step()</code> consider only
 complete steps, so a run that died mid-save falls back to the last whole checkpoint. Saving over
 a complete step raises <code>FileExistsError</code>; to branch from an older step, copy it
 into a new run directory. (Before 12-04 a re-save was allowed, and rewriting a sharded step
@@ -2715,7 +2717,7 @@ it. <code>commit(step)</code> hands the queue to a background thread that runs
 <code>torch.save</code> for each file and then writes the marker, while training continues.
 The GPU-to-CPU snapshot is the only part training waits for.</p>
 <ul>
-  <li>At most one save is in flight: <code>commit()</code> first <code>wait()</code>s for the
+  <li>At most one save is in flight: <code>begin()</code> first <code>wait()</code>s for the
       previous one (back-pressure) and re-raises anything it failed with.</li>
   <li>The thread is not a daemon: a save that has started finishes even if training dies.</li>
   <li><code>Trainer.train()</code> calls <code>checkpointer.wait()</code> in a

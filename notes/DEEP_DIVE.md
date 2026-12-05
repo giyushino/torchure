@@ -2221,7 +2221,7 @@ logging.
 ### 11.1 What is on disk
 
 ```
-<checkpointing.dir or repo/checkpoints>/<run_name>/<step>/
+<checkpointing.dir or repo/checkpoints>/<run_name>/<step>/published/
     model.pt | model_shard{k}.pt + model_shards.json
     optimizer.pt | optimizer_shard{k}.pt + optimizer_shards.json
     scheduler.pt
@@ -2311,10 +2311,12 @@ column-parallel weight is cut on dim 1 by `tp` first and on dim 0 by
 
 ### 11.5 Completion without a barrier
 
-`commit(step)` writes this rank's `.done{rank}of{world}` marker after its
-last file. A step is complete once markers for every rank of some world
-size exist (`is_complete`); `latest()` ignores incomplete directories. No
-collective fences the save. Once a step is complete, a new save at that
+`begin(step)` shares a fresh attempt UUID across ranks. Each rank writes
+under `<step>/.attempt-<uuid>/`; `commit(step)` writes its `.done{rank}of{world}`
+marker after its last file. Once every rank has committed, a writer atomically
+renames that directory to `published/`. No collective fences the background
+write. Readers ignore abandoned attempts, even if they have a different mesh
+or their own shard index. Completed legacy flat steps also load. A new save at a completed
 step raises `FileExistsError` rather than mixing files from two layouts.
 To branch from an older step, copy it into a new run directory.
 
@@ -2324,7 +2326,7 @@ With `async_save` (the default in the trainer), `save_*` snapshot state to
 CPU (`_snapshot`: a detached copy training cannot mutate) and return.
 `commit()` hands the queued snapshots to a background thread that writes the
 files and then the marker, while training continues. At most one save is in
-flight: `commit()` and `wait()` block on the previous one and re-raise
+flight: `begin()` and `wait()` block on the previous one and re-raise
 anything it failed with. The thread is not a daemon, so a save that has
 started finishes even if training dies. The trainer calls `wait()` before
 exiting.

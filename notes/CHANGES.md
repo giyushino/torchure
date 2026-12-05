@@ -410,6 +410,14 @@ against (p-1)/(m+p-1) (`configs/qwen3_dense_climbmix_pp_h100.json`;
   the latest step to continue in place. To branch from an older step, copy
   that step into a new run directory. The fix prevents new overwrites; it
   does not repair checkpoints already affected.
+- **Retrying an interrupted step cannot mix attempts.** A retry used to
+  reuse the incomplete directory: even if it wrote the new `model.pt`, stale
+  shard metadata could select old weights, or old rank markers could make
+  the new save appear complete too soon. Each save now writes its files and
+  markers into `<step>/.attempt-<uuid>/`. Once all current ranks finish,
+  that directory is atomically renamed to `<step>/published/`. Readers ignore
+  abandoned attempts; failed saves do not delete them. Completed flat-format
+  checkpoints remain readable.
 - **Export and inference can read pipeline checkpoints.** They used to
   look for `model.pt` even when the weights were saved as `pp0_model.pt`,
   `pp1_model.pt`, etc. The checkpointer now discovers the saved stages and

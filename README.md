@@ -101,7 +101,9 @@ Each run is described by one JSON file. A few things to know:
   "source": <a held-out dataset>}`.
 - **Complete checkpoints are immutable.** Resume from the latest step to
   continue in place. To branch from an older step, copy that step to a new
-  run directory rather than overwriting a later checkpoint.
+  run directory rather than overwriting a later checkpoint. Interrupted
+  steps can be retried in place: only the successful attempt's `published/`
+  directory is read. Completed checkpoints in the older flat format still load.
 - **`data` picks the training data.** Use either `source` (one dataset) or
   `mix` (a Python file of weighted sources, like `mixes/example_mix.py`).
 
