@@ -85,7 +85,7 @@ streams, the GIL).</p>
 <div class="box">
 <b class="t">How to read this</b>
 <p>Written against the working tree on 2026-12-02 and updated on 2026-12-04 to the committed
-state at HEAD <code>115eac9</code>, which added context parallel, pipeline parallel, Llama 3, a held-out
+state at HEAD <code>729543e</code>, which added context parallel, pipeline parallel, Llama 3, a held-out
 eval loop and a CPU path through the trainer. Three kinds of statement appear, and they are
 marked where it matters:</p>
 <ul>
@@ -113,7 +113,7 @@ collectives, and six kinds of parallelism (data, fully sharded data, tensor, con
 pipeline) that combine on one mesh. Runtime dependencies are <code>torch</code>, <code>numpy</code>,
 <code>tokenizers</code> and <code>pyarrow</code> (<code>pyproject.toml</code>).</p>
 
-<p>The package is about 10,900 lines of Python, with about 7,700 more in standalone tests.</p>
+<p>The package is about 11,000 lines of Python, with about 8,100 more in standalone tests.</p>
 
 <h3 id="lifecycle">1.1 One run, start to finish</h3>
 <pre class="dia">
@@ -177,18 +177,18 @@ pipeline) that combine on one mesh. Runtime dependencies are <code>torch</code>,
 <h3 id="map">1.3 Repository map</h3>
 <table>
   <tr><th>path</th><th>what is in it</th><th class="n">lines</th></tr>
-  <tr><td><code>torchure/train/</code></td><td><code>train.py</code> entry point, <code>trainer.py</code> orchestrator</td><td class="n">1,101</td></tr>
+  <tr><td><code>torchure/train/</code></td><td><code>train.py</code> entry point, <code>trainer.py</code> orchestrator</td><td class="n">1,145</td></tr>
   <tr><td><code>torchure/config.py</code></td><td>config loading, inheritance, schema, validation</td><td class="n">344</td></tr>
   <tr><td><code>torchure/core/</code></td><td>mesh, collectives, placements, a bookkeeping DTensor, grad clipping, meta materialize</td><td class="n">1,045</td></tr>
-  <tr><td><code>torchure/parallelism/</code></td><td>DDP, FSDP2, tensor parallel (+ overlap ops), context parallel, expert parallel, pipeline parallel</td><td class="n">2,651</td></tr>
+  <tr><td><code>torchure/parallelism/</code></td><td>DDP, FSDP2, tensor parallel (+ overlap ops), context parallel, expert parallel, pipeline parallel</td><td class="n">2,657</td></tr>
   <tr><td><code>torchure/models/</code></td><td>shared layers, Qwen3, Llama 3, OLMo 3, Kimi K3.1, MoE blocks, looped, VLM</td><td class="n">2,480</td></tr>
-  <tr><td><code>torchure/dataloader/</code></td><td>sources, token shards, the mixture loader, the CUDA prefetcher</td><td class="n">1,471</td></tr>
-  <tr><td><code>torchure/loss/</code>, <code>objectives/</code></td><td>cross entropy, fused linear + CE, AR and masked-diffusion objectives</td><td class="n">457</td></tr>
+  <tr><td><code>torchure/dataloader/</code></td><td>sources, token shards, the mixture loader, the CUDA prefetcher</td><td class="n">1,486</td></tr>
+  <tr><td><code>torchure/loss/</code>, <code>objectives/</code></td><td>cross entropy, fused linear + CE, AR and masked-diffusion objectives</td><td class="n">488</td></tr>
   <tr><td><code>torchure/optimizer/</code></td><td>optimizer and scheduler builders</td><td class="n">126</td></tr>
-  <tr><td><code>torchure/checkpoint/</code></td><td>sharded, async, reshardable checkpoints</td><td class="n">629</td></tr>
-  <tr><td><code>torchure/inference/</code>, <code>profiling/</code></td><td>export, perplexity, chat REPL, diffusion sampling, overlap profiler</td><td class="n">514</td></tr>
+  <tr><td><code>torchure/checkpoint/</code></td><td>sharded, async, reshardable checkpoints</td><td class="n">650</td></tr>
+  <tr><td><code>torchure/inference/</code>, <code>profiling/</code></td><td>export, perplexity, chat REPL, diffusion sampling, overlap profiler</td><td class="n">521</td></tr>
   <tr><td><code>configs/</code>, <code>mixes/</code></td><td>run configs (JSON, with inheritance) and data-mix scripts</td><td></td></tr>
-  <tr><td><code>tests/</code></td><td>standalone scripts, CPU + gloo; one needs CUDA</td><td class="n">7,738</td></tr>
+  <tr><td><code>tests/</code></td><td>standalone scripts, CPU + gloo; one needs CUDA</td><td class="n">8,126</td></tr>
   <tr><td><code>scripts/</code></td><td>Modal launcher and sweeps, a torchtitan comparison recipe, a node-rental client. Never committed: the README still points at it, but it is not in git and was not in the working tree on 12-04.</td><td></td></tr>
   <tr><td><code>notes/</code></td><td>design notes, benchmark write-ups, roadmap, change log</td><td></td></tr>
 </table>
@@ -586,21 +586,27 @@ handed shards, so anything derived from a weight's shape (fan-in scaling) would 
 <h3 id="trainer-step">4.3 One optimizer step</h3>
 <pre><code>def train_step(self):
     loss = torch.zeros((), device=self.device)
+    count = zeros(long) if "labels" in self.dataloader.keys else None   <span class="c"># see "token-weighted" below</span>
     self.parallel.requires_sync = False
     if self.pp is not None:                  <span class="c"># the schedule interleaves forwards and backwards</span>
-        loss += self.pp.step(lambda: next(self.prefetcher), self._stage_forward,
+        loss += self.pp.step(lambda: next(self.prefetcher),
+                             lambda batch: self._stage_forward(
+                                 batch, self._loss_weight(batch, count) / self.microbatches_per_step),
                              self.microbatches_per_step,
                              before_last_backward=self._sync_on_last,   <span class="c"># requires_sync = True</span>
-                             before_backward=getattr(self.parallel, "prepare_backward", None))
+                             before_backward=self._before_stage_backward)
     else:
         for _ in range(self.microbatches_per_step - 1):
-            loss += self.micro_train_step()
+            loss += self.micro_train_step(count)
         self.parallel.requires_sync = True   <span class="c"># only the last microbatch syncs (fsdp ignores this)</span>
-        loss += self.micro_train_step()
+        loss += self.micro_train_step(count)
     self.parallel.sync()                     <span class="c"># wait for every reduce</span>
     if self.pp is not None: self.pp.sync()   <span class="c"># tied weight: swap and add the two end stages' grads</span>
     if self.tp is not None: self.tp.sync()   <span class="c"># after parallel.sync(): same grad tensors</span>
     if self.ep is not None: self.ep.sync()
+    if count is not None:                    <span class="c"># rescale to a mean over the step's scored tokens</span>
+        correction = self.microbatches_per_step * self._token_correction(count)
+        torch._foreach_mul_(grads, correction);  loss *= correction
     grad_norm = clip_grad_norm(self.model.parameters(), self.mesh, self.max_norm,
                                shard_dims_of=self._grad_shard_dims,
                                counts=self.pp.counts if self.pp is not None else None)
@@ -615,7 +621,31 @@ handed shards, so anything derived from a weight's shape (fan-in scaling) would 
 <code>_stage_forward</code> instead: the last stage returns the scaled loss, every other
 stage calls <code>model(ids, return_final_hidden=True)</code>, whose result is that stage's
 output activations because its final norm is an <code>Identity</code>. The backward calls are
-made by <code>PP.step</code> (<a href="#par-pp">section 9.6</a>).</p>
+made by <code>PP.step</code> (<a href="#par-pp">section 9.6</a>), which calls
+<code>_before_stage_backward(batch)</code> before each one: a stage's backward runs after
+later microbatches' forwards, so whatever its forward left behind has to be put back. That is
+FSDP's gathered weights (<code>prepare_backward()</code>) and, under context parallel, the
+batch's documents (<code>cp.set_documents</code>), which the ring reads again when activation
+checkpointing re-runs it inside backward.</p>
+<p><b>Token-weighted accumulation.</b> Averaging per-microbatch mean losses is only the
+mean over tokens when every microbatch scores the same number of tokens. Packed text does;
+caption rows do not (labels are <code>ignore_index</code> over the image span and padding, and
+a microbatch can be all ignored). So when the loader supplies its own <code>labels</code>, the
+step is made an exact mean over all scored tokens, across microbatches and data ranks:</p>
+<ul>
+  <li>each microbatch's mean loss is multiplied by
+      <code>valid / (micro_batch_size × seq_len)</code>, where <code>valid</code> is
+      <code>objective.target_count(labels)</code>, and <code>valid</code> is added to a
+      running count on the GPU;</li>
+  <li>after the syncs, <code>_token_correction</code> all-reduces the count over
+      <code>dp</code> and returns <code>dp × tokens_per_micro / count</code>; every gradient
+      and the logged loss are multiplied by that times the microbatch count.</li>
+</ul>
+<p>The exact denominator is only known after the last microbatch, which is why it is applied
+afterwards rather than in each backward. For packed text <code>count</code> is None and none
+of this runs: no extra kernel, no extra collective.
+<code>tests/experimental_archs.py</code> checks a VLM step with two unequal microbatches per
+rank, one of them fully ignored, against a single global token mean.</p>
 <p><b>Gradient accumulation</b> falls out of the batch sizes:
 <code>microbatches_per_step = global_batch_size / (micro_batch_size × dp)</code>. Under DDP the
 first K−1 microbatches just accumulate into <code>.grad</code> locally; only the last one
@@ -689,7 +719,8 @@ held-out dataset during training. It is off by default.</p>
       <code>eval.batches</code> (8) microbatches for this dp rank, keeps them on CPU and
       closes the loader. Every eval scores the same rows.</li>
   <li><b>It is a collective.</b> Every rank runs <code>evaluate()</code> on the same step:
-      under <code>no_grad</code>, mean loss over its batches, then an
+      under <code>no_grad</code>, the token-weighted mean loss over its batches (the same
+      weighting as a training step, always on), then an
       <code>all_reduce("avg")</code> over the sync axis. Rank 0 prints
       <code>eval step=N || val_loss=...</code> and logs <code>eval/loss</code> to wandb.</li>
   <li><b>It leaves training's random stream alone.</b> The CPU and CUDA RNG states are saved,
@@ -705,6 +736,9 @@ held-out dataset during training. It is off by default.</p>
 </ul>
 <p>For masked diffusion the number is the objective's NLL bound at one noise level per row, so
 it is a noisy estimate rather than an average over noise levels.</p>
+<p>Eval is also cheaper per batch than a training forward: with grad disabled the fused loss
+takes a loss-only path that never builds the gradients
+(<a href="#loss-how">section 8.2</a>).</p>
 
 <h3 id="trainer-cpu">4.8 The CPU path</h3>
 <p>When <code>torch.cuda.is_available()</code> is false the trainer runs the whole job on CPU:
@@ -1013,8 +1047,10 @@ desynchronize the ranks.</p>
 (<code>np.stack(..., out=tensor.numpy())</code>: one copy). Batches are
 <code>input_ids</code> and <code>labels</code> as int64 <code>(micro_batch, seq_len)</code>,
 plus <code>pixel_values</code> uint8 for caption sources. Labels are <b>unshifted</b>; the
-objective does the next-token shift.</p>
-<p><b>State</b> is <code>micro_index</code>, the credit carried into the current step, each
+objective does the next-token shift. For packed text the labels <em>are</em> the inputs, so
+<code>batch["labels"]</code> is the same tensor object as <code>batch["input_ids"]</code>
+rather than a copy; caption sources still carry distinct labels.</p>
+<p><b>State</b> is the effective shuffle seed, <code>micro_index</code>, the credit carried into the current step, each
 stream's three integers, the text of the mix script, and the batch shape. On load the shape
 must match (per-rank streams do not remap to a different dp size); a changed mix script
 prints a note and the new schedule applies from there.</p>
@@ -1035,7 +1071,14 @@ CUDA stream. From ordinary pageable memory the same call blocks.</p></div>
 batch N+1 is copied to the GPU on a <b>side CUDA stream</b>. <code>__next__</code> waits for
 that stream, hands the batch out, calls <code>record_stream</code> on each tensor (so the
 allocator does not reuse their memory while the compute stream still reads them), and starts
-the next copy. No Python thread is involved.</p>
+the next copy. No Python thread is involved. <code>move_batch</code> does the transfer and
+notices when labels alias the inputs: the tensor goes to the device once and both keys point
+at the result.</p>
+<div class="box m"><b class="t">Measured (notes/EVAL_INPUT_BENCHMARK.md, shared H100 NVL, small model)</b>
+<p>Host pack plus host-to-device copy of a 4 × 4096 packed batch: 35.2 → 21.3 µs. A full
+prefetched training step did not move (11.977 vs 11.971 ms), and an earlier 21-pair run had
+it 2.2% slower. The note's own warning: do not translate the copy saving into training
+tok/s.</p></div>
 <p>Because the prefetcher is one batch ahead of training, a checkpoint saves the held batch
 (<code>prefetcher_dp{r}.pt</code>) and resume hands it back as <code>first_batch</code>. The
 resumed run then sees every batch exactly once. On a CPU device there is no stream and no
@@ -1463,6 +1506,22 @@ grad_hidden.mul_(grad_out / n_valid);  grad_weight.mul_(grad_out / n_valid)</cod
 </ul>
 <p>The wrapper also casts <code>hidden</code> to the autocast dtype, because autocast does not
 reach inside a custom <code>autograd.Function</code>.</p>
+<p><b>Loss-only path.</b> Because the gradients are computed in the forward, calling this op
+under <code>no_grad</code> used to do all of that work and throw it away. Now, when grad is
+disabled, the wrapper skips the <code>autograd.Function</code> and runs
+<code>_chunk_loss</code> per chunk: logits, logsumexp, the target logit, nothing else. The
+vocab-parallel variant takes a <code>loss_only</code> flag that stops after the two
+all-reduces. Eval and <code>eval_ppl.py</code> go through it.</p>
+<div class="box m"><b class="t">Measured (notes/EVAL_INPUT_BENCHMARK.md, small model: 6 layers, B=2, S=256, vocab 32,768)</b>
+<table>
+  <tr><th>scope</th><th class="n">before</th><th class="n">after</th><th></th></tr>
+  <tr><td>fused CE head, CPU fp32 (EPYC 9654, 8 cores)</td><td class="n">106.41 ms</td><td class="n">47.51 ms</td><td>2.24×</td></tr>
+  <tr><td>Qwen forward + CE, CPU</td><td class="n">122.11 ms</td><td class="n">61.64 ms</td><td>1.98×</td></tr>
+  <tr><td>fused CE head, shared H100 NVL, bf16</td><td class="n">3.063 ms</td><td class="n">2.465 ms</td><td>1.24 to 1.26×</td></tr>
+  <tr><td>Qwen forward + CE, H100</td><td class="n">6.462 ms</td><td class="n">5.888 ms</td><td>1.09 to 1.10×</td></tr>
+</table>
+<p>Peak extra GPU memory during forward + CE fell from 73.1 to 24.8 MiB. The GPU was shared
+with other processes, and the 0.6B production shape was not measured.</p></div>
 
 <h3 id="loss-vp">8.3 The vocab-parallel variant</h3>
 <p>Under tensor parallel with a sharded vocabulary, each rank holds a slice of the head's
@@ -2401,6 +2460,13 @@ default) nothing is shared and all of this is a no-op.</p>
       (<a href="#par-fsdp">section 9.2</a>).</li>
   <li><b>TP and CP:</b> each stage builds its own TP and CP over the modules it holds; the
       wire carries the residual stream as they shard it.</li>
+  <li><b>CP with document masking and activation checkpointing:</b> the ring masks by the
+      documents of the <em>last</em> <code>set_documents</code> call, and checkpointing
+      re-runs the ring in backward, by which time later microbatches' forwards have replaced
+      them. <code>step()</code> therefore keeps each live forward's microbatch and passes it
+      to <code>before_backward(batch)</code>, where the trainer sets the documents again.
+      This was a bug fixed on 12-04 (<code>2fc496e</code>), and
+      <code>tests/trainer.py</code> now runs that exact combination.</li>
   <li><b>Eval:</b> <code>PP.evaluate</code> pushes each held-out batch through the stages one
       at a time, forward only.</li>
   <li><b>Measuring the bubble:</b> <code>pp.stats</code> accumulates seconds spent computing
@@ -2411,12 +2477,12 @@ default) nothing is shared and all of this is a no-op.</p>
 <p><code>tests/pipeline_parallel.py</code> checks stage contents, the loss and gradients of one
 step, activation checkpointing, three clipped AdamW steps and meta init against one process,
 for both schedules, pp 2 / 3 / 4, fewer microbatches than stages, with DDP, with document
-masking, and for Qwen3, Llama 3, OLMo 3, the looped model and the VLM. At HEAD, PP together
-with FSDP, TP and CP has no gradient-by-gradient test: those compositions are covered through
-the trainer only, against the DDP loss curve to four decimals. (An uncommitted edit to
-<code>tests/pipeline_parallel.py</code> appeared in the working tree on 12-04 that adds
-exactly those scenarios, up to pp × fsdp × cp × tp on 16 ranks. It is not described further
-here, and I did not run it.) No bubble number is recorded for
+masking, and for Qwen3, Llama 3, OLMo 3, the looped model and the VLM. It now also covers PP
+together with TP (vocab and sequence parallel), CP and FSDP (padded shards, a middle stage
+whose root unit is empty, <code>reshard_after_forward</code> off) gradient by gradient, each
+stage building the engines in the trainer's order, up to pp × fsdp × cp × tp with document
+masking on 16 ranks. The trainer-level loss-curve test covers the same compositions through
+the real entry point. I did not run either. No bubble number is recorded for
 CPU and none exists for a GPU; <code>configs/qwen3_dense_climbmix_pp_h100.json</code> is the
 run that would produce one. Not built: PP with EP, any objective but AR, and interleaved
 (virtual) stages.</p></div>
@@ -2619,6 +2685,13 @@ per-parameter state by <em>position</em>, and positions differ between stages. S
 (<code>param_names</code>; a tied weight has two), and a cross-part load finds each
 parameter's state by name. A checkpoint written before this change has no names and resumes
 only onto the stage count it was saved with; the assertion says so.</p>
+<p>Which parts a step has is read off the directory, not the saved config:
+<code>parts_for(step, stages)</code> lists the <code>pp{i}_model</code> files, checks the
+stage numbers are contiguous, and returns None when the count matches the current one. A
+checkpointer with no part of its own does this automatically in <code>load_model</code>, so
+<code>inference/export.py</code>, <code>eval_ppl.py</code> and <code>chat.py</code> can now
+read a pipeline checkpoint; before, they looked for <code>model.pt</code> and found
+nothing.</p>
 
 <h3 id="ckpt-done">11.3 Completion without a barrier</h3>
 <p>A step directory exists from the moment its first file lands, so the directory proves
@@ -2627,13 +2700,17 @@ complete when every rank's marker is there. No collective is needed, which is wh
 saves to be asynchronous. <code>latest()</code> and <code>valid_step()</code> consider only
 complete steps, so a run that died mid-save falls back to the last whole checkpoint. Saving over
 a complete step raises <code>FileExistsError</code>; to branch from an older step, copy it
-into a new run directory. <code>prune(keep_last_n)</code> runs on rank 0 before it commits
+into a new run directory. (Before 12-04 a re-save was allowed, and rewriting a sharded step
+as unsharded left the old shard index next to the new <code>model.pt</code>: a load then
+succeeded and returned the <em>old</em> weights. <code>CHANGES.md</code> notes the fix
+prevents new overwrites but does not repair a checkpoint already affected.) <code>prune(keep_last_n)</code> runs on rank 0 before it commits
 the new step and never touches incomplete directories (one may be another
 rank's save in flight).</p>
 
 <h3 id="ckpt-async">11.4 Async save</h3>
 <p>With <code>async_save</code> (on by default), each <code>save_*</code> call
-snapshots state to CPU (<code>detach().to("cpu", copy=True)</code>, recursively) and queues
+snapshots state to CPU (<code>detach().to("cpu", copy=True)</code>, recursively, copying a
+tensor that appears twice only once, so aliased tensors stay aliased) and queues
 it. <code>commit(step)</code> hands the queue to a background thread that runs
 <code>torch.save</code> for each file and then writes the marker, while training continues.
 The GPU-to-CPU snapshot is the only part training waits for.</p>
@@ -2658,7 +2735,11 @@ complete step) or an integer step (must exist and be complete). Then:</p>
       applied immediately.</li>
   <li>The loader position and the prefetcher's held batch are restored, or with
       <code>resume_dataloader: false</code> the loader is reseeded with
-      <code>seed + step</code>. The loader files are one per dp coordinate, so restoring them
+      <code>seed + step</code>: the streams start fresh, but the mix schedule continues at
+      the resumed optimizer step (with fresh rounding credit) rather than restarting at step
+      0. The loader's state now records that effective seed, so a later exact resume of the
+      reshuffled run reproduces its batches; older checkpoints fall back to the config seed.
+      The loader files are one per dp coordinate, so restoring them
       needs the same number of <em>data ranks</em> as the checkpoint
       (<code>dp_replicate × dp_shard × ep</code>). The other axes may change freely: DDP ↔
       FSDP, adding or dropping TP, CP or PP. A different number of data ranks requires
@@ -2674,9 +2755,9 @@ with no stages.</p>
 <h2 id="infer">12. Inference, profiling, scripts</h2>
 <table>
   <tr><th>module</th><th>what it does</th></tr>
-  <tr><td><code>inference/common.py</code></td><td>Builds the model in one process and loads a checkpoint through the default (unsharded) layout, which reassembles any sharded checkpoint into full weights.</td></tr>
+  <tr><td><code>inference/common.py</code></td><td>Builds the model in one process and loads a checkpoint through the default (unsharded) layout, which reassembles any sharded checkpoint, and any pipeline-stage checkpoint, into full weights.</td></tr>
   <tr><td><code>inference/export.py</code></td><td>Writes one plain <code>state_dict</code> file from any checkpoint. CPU; needs host memory for the full weights.</td></tr>
-  <tr><td><code>inference/eval_ppl.py</code></td><td>Perplexity over freshly streamed batches. With <code>eval.source</code> in the config it reads that held-out set; without, the training set with the data seed bumped by one, which is in-distribution: a sanity signal, not a benchmark. The loss is the config's objective, so a masked-diffusion checkpoint reports its NLL bound (printed as <code>perplexity &lt;=</code>) instead of a meaningless causal perplexity. Autocast is enabled only on CUDA.</td></tr>
+  <tr><td><code>inference/eval_ppl.py</code></td><td>Perplexity over freshly streamed batches. With <code>eval.source</code> in the config it reads that held-out set; without, the training set with the data seed bumped by one, which is in-distribution: a sanity signal, not a benchmark. The loss is the config's objective, so a masked-diffusion checkpoint reports its NLL bound (printed as <code>perplexity &lt;=</code>) instead of a meaningless causal perplexity. The average is weighted by scored tokens, document masking is applied when the config has it, and caption (VLM) sources work. Autocast is enabled only on CUDA.</td></tr>
   <tr><td><code>inference/chat.py</code></td><td>A text-continuation REPL: temperature and top-k sampling, no KV cache (every token recomputes the full prefix), no chat template.</td></tr>
   <tr><td><code>inference/diffusion_generate.py</code></td><td>Sampling for the masked-diffusion model: start from the prompt plus <code>gen_len</code> masks; at each step predict every masked position and commit only the most confident.</td></tr>
   <tr><td><code>profiling/overlap.py</code></td><td>Runs warm-up steps, profiles a few with <code>torch.profiler</code>, splits GPU kernels into NCCL and compute, unions each set's time intervals and intersects them. "Exposed" communication is NCCL time with no compute kernel running: what distributed training actually costs. Intervals are unioned, not summed, because kernels on different streams overlap.</td></tr>
@@ -3010,18 +3091,19 @@ gathered for the comparison.</p>
   <tr><td><code>fsdp2.py</code></td><td>gradient parity on a tiny real Qwen3 (tied embedding), plus memory invariants</td><td>yes</td></tr>
   <tr><td><code>tensor_parallel.py</code></td><td>TP changes where the math runs, never the math: same logits, sliced gradients and trained weights, across dp × tp, vocab / SP / overlap scenarios</td><td>yes</td></tr>
   <tr><td><code>context_parallel.py</code></td><td>CP changes where the math runs, never the math: hidden states at this rank's tokens, loss, gradients and trained weights match one process on full sequences; windows, doc mask, bidirectional; up to fsdp × cp × tp on 8 ranks</td><td>yes</td></tr>
-  <tr><td><code>pipeline_parallel.py</code></td><td>GPipe and 1F1B match one process: stage contents, loss, each stage's gradients and trained weights, the tied weight on both ends, meta init; pp × ddp. <code>--bubble</code> prints measured vs theoretical idle time</td><td>yes</td></tr>
+  <tr><td><code>pipeline_parallel.py</code></td><td>GPipe and 1F1B match one process: stage contents, loss, each stage's gradients and trained weights, the tied weight on both ends, meta init; pp × ddp, and pp × tp / cp / fsdp up to the full 16-rank mesh. <code>--bubble</code> prints measured vs theoretical idle time</td><td>yes</td></tr>
   <tr><td><code>expert_parallel.py</code></td><td>dispatch, the 1/ep scale, which axis each kind of parameter averages over</td><td>yes</td></tr>
   <tr><td><code>missing_grads.py</code></td><td>grad sync neither hangs nor mis-pairs when ranks disagree on which parameters got gradients</td><td>yes</td></tr>
   <tr><td><code>grad_helper.py</code></td><td>global clip matches <code>torch.nn.utils.clip_grad_norm_</code>; sharded path counts each element once</td><td>yes</td></tr>
-  <tr><td><code>checkpointer.py</code>, <code>sharded_checkpoint.py</code></td><td>round trip; torn checkpoints are skipped; save on one mesh, resume on another, bitwise</td><td>yes</td></tr>
-  <tr><td><code>mixture_loader.py</code>, <code>data_sources.py</code></td><td>schedule, rank split covers every row once, resume gives identical batches; byte-range JSONL, parquet, captions, HTTP against a local range server</td><td>yes</td></tr>
+  <tr><td><code>checkpointer.py</code>, <code>sharded_checkpoint.py</code></td><td>round trip; torn checkpoints are skipped; a complete step cannot be overwritten; a model is reassembled from two pipeline stages' files; save on one mesh, resume on another, bitwise</td><td>yes</td></tr>
+  <tr><td><code>mixture_loader.py</code>, <code>data_sources.py</code></td><td>schedule, rank split covers every row once, resume gives identical batches (also after a reseed at a later step); packed labels alias the inputs; byte-range JSONL, parquet, captions, HTTP against a local range server</td><td>yes</td></tr>
   <tr><td><code>doc_mask.py</code></td><td>a packed row under doc mask gives the same logits as each document alone</td><td>yes</td></tr>
-  <tr><td><code>models.py</code>, <code>experimental_archs.py</code></td><td>the model contract (OLMo 3, Kimi, Llama 3); <code>_kda_scan</code> matches <code>_kda_reference</code>; causality; looped / VLM / diffusion specifics</td><td>yes</td></tr>
+  <tr><td><code>models.py</code>, <code>experimental_archs.py</code></td><td>the model contract (OLMo 3, Kimi, Llama 3); <code>_kda_scan</code> matches <code>_kda_reference</code>; causality; looped / VLM / diffusion specifics; token-weighted accumulation and eval on unequal caption microbatches; the loss-only fused CE</td><td>yes</td></tr>
   <tr><td><code>trainer.py</code></td><td>the real <code>torchure.train.train</code> entry point on CPU, one process per rank: every layout (up to pp × fsdp × cp × tp on 16 ranks, and ep × tp) resumes a 2-rank DDP checkpoint on its own mesh and must log the reference's training and eval losses; layouts also train from their own meta init; PP checkpoints resume onto the same stages and onto none; an eval leaves the training stream untouched</td><td>yes</td></tr>
   <tr><td><code>sigterm.py</code></td><td>SIGTERM to one rank of two: both stop on the same step with a complete checkpoint and exit 0; the resumed run logs the uninterrupted run's losses</td><td>yes</td></tr>
   <tr><td><code>fused_linear_ce.py</code></td><td>fused loss and both gradients match <code>lm_head</code> + <code>F.cross_entropy</code></td><td>no (needs CUDA)</td></tr>
   <tr><td><code>bench_dataloader.py</code></td><td>loader-only throughput; reads real data</td><td>no</td></tr>
+  <tr><td><code>bench_eval_input.py</code></td><td>paired A/B of the loss-only eval path and the aliased-label batch staging (<code>notes/EVAL_INPUT_BENCHMARK.md</code>). A benchmark, not a test</td><td>no</td></tr>
   <tr><td><code>bench_compare.py</code></td><td>loader-only comparison of <code>MixtureLoader</code> against a torch <code>DataLoader</code>, grain and zephon on the same local files: throughput and resume. A benchmark, not a test</td><td>no</td></tr>
 </table>
 <p>What the engine-level suites cannot see is the trainer's own wiring: build order, meta
@@ -3108,9 +3190,12 @@ hooks during backward.</p>
       bubble against <code>(p−1)/(m+p−1)</code>. CP's kernel is a plain matmul + softmax with
       a stored score matrix, not flash attention.</li>
   <li><b>Still refused or unbuilt:</b> CP or PP with EP; PP with an objective other than AR;
-      Kimi under CP or PP; the VLM under CP or TP; interleaved pipeline stages; at HEAD, an
-      engine-level (gradient by gradient) test of PP with TP, CP or FSDP (one is in progress,
-      uncommitted, in <code>tests/pipeline_parallel.py</code>).</li>
+      Kimi under CP or PP; the VLM under CP or TP; interleaved pipeline stages.</li>
+  <li>A checkpoint that was overwritten in place before the 12-04 fix (sharded, then
+      unsharded at the same step) may still load stale weights; nothing detects or repairs
+      it.</li>
+  <li>The loss-only eval path and the aliased labels are measured only on a small model on a
+      shared GPU; the 0.6B shape was not run, and the training step showed no gain.</li>
   <li><b>"Round 3" is unmeasured</b> (<code>CHANGES.md</code>): the bf16 residual stream under
       DDP, the bf16 softmax in the fused loss, <code>reshard_after_forward: false</code> and
       <code>checkpoint_kda</code> passed the CPU suite but have no GPU numbers. The CPU suite
@@ -3166,9 +3251,10 @@ hooks during backward.</p>
   <li>The trainer row of the status table in <code>ROADMAP.md</code> still contains "no eval
       loop" next to a dated note saying that is out of date, and
       <code>notes/DEEP_DIVE.md</code> does not cover context or pipeline parallel.</li>
-  <li>The trailing-whitespace line in <code>qwen3.py</code> noted earlier has been committed.
-      The only uncommitted source change on 12-04 is the in-progress extension of
-      <code>tests/pipeline_parallel.py</code> mentioned in section 9.6.</li>
+  <li>The CI step for <code>tests/pipeline_parallel.py</code> is still named "pp x ddp ...
+      (gloo, up to 4 ranks)", and <code>CHANGES.md</code> / <code>ROADMAP.md</code> still say
+      PP with TP, CP or FSDP has no engine-level test. The test now runs those, up to 16
+      ranks, inside a job with a 20 minute timeout.</li>
 </ul>
 
 <h2 id="glossary">20. Glossary</h2>
