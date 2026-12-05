@@ -393,3 +393,9 @@ def barrier(mesh: MeshLike | None = None, dim: str | None = None) -> None:
     """
     dist.barrier(group=None if mesh is None else mesh.get_group(dim))
 
+
+def broadcast_string(value: str) -> str:
+    """Share rank zero's string with the whole world (checkpoint setup)."""
+    values = [value]
+    dist.broadcast_object_list(values, src=0)
+    return values[0]

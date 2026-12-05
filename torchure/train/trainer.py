@@ -611,8 +611,8 @@ class Trainer:
 
     @debug_time
     def checkpoint(self, step: int) -> None:
-        # no barrier: each rank writes a done-marker after its files, and the
-        # step is complete once every rank's marker exists
+        # All ranks join the attempt, even when they have no files to write.
+        self.checkpointer.begin(step)
         if self.tp is not None:
             # only the tp=0 peer's copy of a tp-replicated param is saved
             drift = self.tp.resync(self.model, self.optimizer)

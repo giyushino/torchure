@@ -202,7 +202,8 @@ def test_meta_and_checkpoint(mesh, strategy: str, tmp: str):
     total = all_reduce(loss.detach().clone(), mesh, "dp", "sum") / world
 
     # save sharded, load into ONE unsharded model, and ask it the same question
-    ckpt = Checkpointer(os.path.join(tmp, f"{strategy}_{world}"), rank=rank, world_size=world)
+    ckpt = Checkpointer(tmp, rank=rank, world_size=world)
+    ckpt.begin(1)
     layout = ShardLayout.of(model, parallel, mesh, ep=ep)
     writes = all(
         mesh.coordinate(axis) == 0
@@ -337,6 +338,6 @@ if __name__ == "__main__":
             world = 1
             for size in spec.values():
                 world *= size
-            mp.spawn(_worker, args=(world, spec, strategy, label, tmp), nprocs=world)
+            mp.spawn(_worker, args=(world, spec, strategy, label, os.path.join(tmp, label)), nprocs=world)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -193,15 +193,17 @@ def layout_of(model, parallel, tp, mesh: Mesh) -> ShardLayout:
 def save_phase(mesh: Mesh, tmp: str) -> None:
     rank = dist.get_rank()
     model, parallel, tp, optimizer = build(seed=rank, mesh=mesh)
-    ckpt = Checkpointer(os.path.join(tmp, "run"))
+    ckpt = Checkpointer(os.path.join(tmp, "run"), rank, dist.get_world_size())
 
     for step in range(CKPT_STEP):
         train_step(model, parallel, tp, optimizer, mesh, step)
 
     layout = layout_of(model, parallel, tp, mesh)
+    ckpt.begin(CKPT_STEP)
     if writes_model_state(parallel, tp, mesh):
         ckpt.save_model(model, CKPT_STEP, layout)
         ckpt.save_optimizer(optimizer, CKPT_STEP, layout)
+    ckpt.commit(CKPT_STEP)
     at_ckpt = full_state(model, parallel, tp, optimizer, mesh)
 
     for step in range(CKPT_STEP, END_STEP):
@@ -214,13 +216,14 @@ def save_phase(mesh: Mesh, tmp: str) -> None:
         torch.save(at_end, os.path.join(tmp, "ref_end.pt"))
         # one file per shard cell, not per rank: replicas must not all write
         n = layout.num_shards
-        files = sorted(os.listdir(os.path.join(tmp, "run", str(CKPT_STEP))))
+        files = sorted(os.listdir(ckpt._step_dir(CKPT_STEP)))
         stems = ("model", "optimizer")
         if n == 1:
             expected = [f"{s}.pt" for s in stems]
         else:
             expected = [f"{s}_shard{k}.pt" for s in stems for k in range(n)]
             expected += [f"{s}_shards.json" for s in stems]
+        expected += [f".done{r}of{dist.get_world_size()}" for r in range(dist.get_world_size())]
         assert files == sorted(expected), f"checkpoint dir has {files}"
 
 

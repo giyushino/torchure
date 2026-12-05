@@ -1,5 +1,5 @@
 """
-checkpointing: checkpoints/<run>/<step>/ with one torch.save file per
+checkpointing: checkpoints/<run>/<step>/published/ with one torch.save file per
 component. load_* applies state in place onto a freshly built trainer.
 
 model and optimizer state may be sharded. a `ShardLayout` says how THIS run
@@ -36,18 +36,20 @@ position, which differs between stages, so save_optimizer also records each
 param's names (`param_names`); a checkpoint without them only resumes onto
 the stage count it was saved with.
 
-completion: `commit(step)` writes this rank's `.done{rank}of{world}` marker
-after its last file. a step is complete once every rank's marker is there,
-so the save needs no collective (a legacy `.complete` file still counts).
+completion: ranks agree on a fresh attempt at the start of a save. `commit`
+writes each rank's marker after its last file. Once all markers are present,
+the attempt directory is atomically renamed to `published`. No collective
+runs in the async writer. Completed legacy flat directories still load.
 `prune(keep_last_n)` deletes older complete checkpoints.
 
 async (`async_save=True`): save_* snapshot state to cpu and return; commit()
 hands the snapshot to a background thread that writes the files and then the
-marker, while training continues. at most one save is in flight: commit() and
+marker, while training continues. at most one save is in flight: begin() and
 wait() block on the previous one and re-raise anything it failed with. call
 wait() before exiting.
 """
 import copy
+import errno
 import itertools
 import json
 import math
@@ -55,11 +57,13 @@ import os
 import re
 import shutil
 import threading
+import uuid
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
 
+from torchure.core.collective import broadcast_string
 from torchure.core.placement import padded_chunk
 
 
@@ -280,6 +284,7 @@ class Checkpointer:
         self.async_save = async_save
         os.makedirs(self.checkpoint_save_path, exist_ok=True)
         self._begun: int | None = None               # step whose files are being written
+        self._staging: str | None = None
         self._queue: list[tuple[str, object]] = []   # async: (path, snapshot) not yet written
         self._thread: threading.Thread | None = None  # async: the save in flight
         self._error: BaseException | None = None      # async: what the last save died of
@@ -309,30 +314,52 @@ class Checkpointer:
         steps = sorted(self._steps())
         doomed = [s for s in steps[:-keep_last_n] if s not in keep]
         for step in doomed:
-            shutil.rmtree(self._step_dir(step))
+            shutil.rmtree(self._root(step))
         return doomed
 
-    def _step_dir(self, step: int, create: bool = False) -> str:
-        step_dir = os.path.join(self.checkpoint_save_path, str(step))
-        if create:
-            os.makedirs(step_dir, exist_ok=True)
-        return step_dir
+    def _root(self, step: int) -> str:
+        return os.path.join(self.checkpoint_save_path, str(step))
+
+    def _step_dir(self, step: int) -> str:
+        """Readers only see a published attempt, or a complete legacy checkpoint."""
+        root = self._root(step)
+        published = os.path.join(root, "published")
+        if os.path.isdir(published):
+            return published
+        if self._legacy_complete(root):
+            return root
+        raise FileNotFoundError(f"no complete checkpoint at {root}")
+
+    def begin(self, step: int, attempt: uuid.UUID | None = None) -> None:
+        """Start a fresh save on all ranks, including ranks with no payload.
+
+        By default rank zero broadcasts a new UUID. Callers coordinating ranks
+        themselves may supply the same fresh UUID on every rank instead.
+        """
+        if self._begun is not None:
+            raise RuntimeError(f"commit checkpoint {self._begun} before starting {step}")
+        self.wait()
+        token = (attempt or uuid.uuid4()).hex
+        if attempt is None and self.world_size > 1:
+            token = broadcast_string(token)
+        if self.is_complete(step):
+            raise FileExistsError(f"checkpoint {self._root(step)} is already complete; use a new run directory")
+        staging = os.path.join(self._root(step), f".attempt-{token}")
+        os.makedirs(staging, exist_ok=True)
+        self._staging = staging
+        self._begun = step
+
+    def _write_dir(self, step: int) -> str:
+        if self._begun != step:
+            if self.world_size != 1:
+                raise RuntimeError(f"call begin({step}) on all ranks before saving or committing")
+            self.begin(step)
+        assert self._staging is not None
+        return self._staging
 
     def _put(self, state, step: int, name: str) -> None:
-        """write `state` to <step>/<name>: now, or at commit() when async."""
-        step_dir = self._step_dir(step, create=True)
-        if self._begun != step:
-            self.wait()
-            if self.is_complete(step):
-                raise FileExistsError(f"checkpoint {step_dir} is already complete; use a new run directory")
-            self._begun = step
-            for entry in os.listdir(step_dir):
-                m = _DONE.match(entry)
-                if (m and int(m.group(1)) == self.rank) or (
-                    entry == ".complete" and self.rank == 0
-                ):
-                    os.remove(os.path.join(step_dir, entry))
-        path = os.path.join(step_dir, name)
+        """Write within this attempt: now, or at commit() when async."""
+        path = os.path.join(self._write_dir(step), name)
         if self.async_save:
             self._queue.append((path, _snapshot(state)))
         else:
@@ -348,27 +375,44 @@ class Checkpointer:
         """
         if self._begun is None and self.is_complete(step):
             return
-        marker = os.path.join(
-            self._step_dir(step, create=True), f".done{self.rank}of{self.world_size}"
-        )
+        staging = self._write_dir(step)
+        self._staging = None
         self._begun = None
         if not self.async_save:
-            open(marker, "w").close()
+            self._publish_if_ready(step, staging)
             return
-        self.wait()  # back-pressure: one save in flight
         jobs, self._queue = self._queue, []
 
         def write() -> None:
             try:
                 for path, state in jobs:
                     torch.save(state, path)
-                open(marker, "w").close()
+                self._publish_if_ready(step, staging)
             except BaseException as e:  # noqa: BLE001
                 self._error = e
 
         # not a daemon: a save that has started finishes even if training dies
         self._thread = threading.Thread(target=write, name=f"ckpt-{step}")
         self._thread.start()
+
+    def _publish_if_ready(self, step: int, staging: str) -> None:
+        marker = f".done{self.rank}of{self.world_size}"
+        open(os.path.join(staging, marker), "w").close()
+        published = os.path.join(self._root(step), "published")
+        try:
+            entries = set(os.listdir(staging))
+            if all(f".done{r}of{self.world_size}" in entries for r in range(self.world_size)):
+                # A published directory is nonempty, so rename cannot replace
+                # it even if two independent attempts finish simultaneously.
+                os.rename(staging, published)
+        except FileNotFoundError:
+            if not os.path.isdir(published):
+                raise
+            # Another rank published this same attempt after our marker landed.
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            raise FileExistsError(f"another attempt already published checkpoint {step}") from exc
 
     def wait(self) -> None:
         """block until the in-flight async save is on disk; raise if it failed."""
@@ -399,7 +443,7 @@ class Checkpointer:
         if layout.index == 0:
             # tiny, so written inline even when async; the marker gates it
             meta = {"counts": list(layout.counts), **meta}
-            with open(os.path.join(self._step_dir(step), f"{stem}_shards.json"), "w") as f:
+            with open(os.path.join(self._staging, f"{stem}_shards.json"), "w") as f:
                 json.dump(meta, f, indent=1)
 
     def _load_shards(self, step: int, stem: str, pick_of) -> tuple[list[dict], dict]:
@@ -636,7 +680,11 @@ class Checkpointer:
 
     def is_complete(self, step: int) -> bool:
         """every rank of the run that wrote `step` has committed it."""
-        step_dir = self._step_dir(step)
+        root = self._root(step)
+        return os.path.isdir(os.path.join(root, "published")) or self._legacy_complete(root)
+
+    @staticmethod
+    def _legacy_complete(step_dir: str) -> bool:
         if not os.path.isdir(step_dir):
             return False
         entries = os.listdir(step_dir)

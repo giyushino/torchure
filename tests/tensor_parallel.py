@@ -376,7 +376,8 @@ def check_training_and_checkpoint(mesh: Mesh, sc: Scenario, checks: Checks, tmp:
 
     # checkpoint: one file per shard cell, written by one rank each
     rank = dist.get_rank()
-    ckpt = Checkpointer(os.path.join(tmp, "run"))
+    ckpt = Checkpointer(os.path.join(tmp, "run"), rank, dist.get_world_size())
+    ckpt.begin(1)
     layout = ShardLayout.of(model, par, mesh, tp=tp)
     assert layout.num_shards == sc.tp * (sc.dp if sc.fsdp else 1), layout.counts
     sharded_axes = par.shard_dims + tp.shard_dims
@@ -384,13 +385,15 @@ def check_training_and_checkpoint(mesh: Mesh, sc: Scenario, checks: Checks, tmp:
     if all(mesh.coordinate(a) == 0 for a in axes if a not in sharded_axes):
         ckpt.save_model(model, 1, layout)
         ckpt.save_optimizer(optimizer, 1, layout)
+    ckpt.commit(1)
     dist.barrier()
     if rank == 0:
-        files = sorted(os.listdir(os.path.join(tmp, "run", "1")))
+        files = sorted(os.listdir(ckpt._step_dir(1)))
         expected = [
             f"{s}_shard{k}.pt" for s in ("model", "optimizer") for k in range(layout.num_shards)
         ]
         expected += ["model_shards.json", "optimizer_shards.json"]
+        expected += [f".done{r}of{dist.get_world_size()}" for r in range(dist.get_world_size())]
         assert files == sorted(expected), f"checkpoint dir has {files}"
 
     # sharded load onto a differently-initialized model: bitwise

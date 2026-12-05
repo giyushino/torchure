@@ -1,7 +1,7 @@
 """
 save -> load roundtrip for torchure/checkpoint/checkpointer.py.
 
-exercises the layout the trainer writes (<run>/<step>/{model,optimizer,
+exercises the layout the trainer writes (<run>/<step>/published/{model,optimizer,
 scheduler,dataloader}.pt), then restores every component into freshly
 built replicas and checks they match: params exact, optimizer moments
 exact, scheduler position/lr exact, and the dataloader resumes from the
@@ -19,11 +19,12 @@ cpu-only, no gpu or dataset download needed:
 import os
 import shutil
 import tempfile
+import uuid
 
 import torch
 import torch.nn as nn
 
-from torchure.checkpoint.checkpointer import Checkpointer
+from torchure.checkpoint.checkpointer import Checkpointer, ShardLayout
 from torchure.optimizer.scheduler import WarmupStableDecayScheduler
 
 
@@ -89,12 +90,13 @@ def check_roundtrip(tmp: str) -> None:
     ckpt.save_scheduler(scheduler, step)
     ckpt.save_dataloader(loader, step)
 
-    for name in ("model.pt", "optimizer.pt", "scheduler.pt", "dataloader_dp0.pt"):
-        path = os.path.join(tmp, "run", str(step), name)
-        assert os.path.isfile(path), f"missing {path}"
-
-    # re-saving the same step must overwrite, not crash on an existing dir
-    ckpt.save_model(model, step)
+    torch.manual_seed(7)
+    trainer_state = {
+        "step": step, "cpu_rng": torch.get_rng_state(), "config": {"run_name": "test", "lr": 1e-3}
+    }
+    expected_draw = torch.randn(4)
+    ckpt.save_trainer(trainer_state, step)
+    ckpt.commit(step)
 
     # what the original loader would yield next; the restored one must match
     expected_next = next(it)
@@ -127,14 +129,6 @@ def check_roundtrip(tmp: str) -> None:
     # trainer state: a plain dict (step, rng, config snapshot), no
     # state_dict holder. cpu-only here; the trainer adds cuda_rng on
     # real runs. rng restore must reproduce the exact next draw.
-    torch.manual_seed(7)
-    trainer_state = {
-        "step": step,
-        "cpu_rng": torch.get_rng_state(),
-        "config": {"run_name": "test", "lr": 1e-3},
-    }
-    expected_draw = torch.randn(4)
-    ckpt.save_trainer(trainer_state, step)
     loaded = ckpt.load_trainer(step)
     assert loaded["step"] == step
     assert loaded["config"] == trainer_state["config"]
@@ -206,6 +200,9 @@ def check_per_rank_markers(tmp: str) -> None:
     r0 = Checkpointer(path, rank=0, world_size=2)
     r1 = Checkpointer(path, rank=1, world_size=2)
 
+    token = uuid.uuid4()
+    for writer in (r0, r1):
+        writer.begin(5, token)
     r0.save_model(model, 5)
     r0.commit(5)
     assert r0.latest() is None, "rank 1 hasn't committed; step must not be resumable"
@@ -234,8 +231,12 @@ def check_per_rank_markers(tmp: str) -> None:
     torch.manual_seed(11)
     state = torch.get_rng_state()
     expected = torch.randn(4)
+    token = uuid.uuid4()
+    for writer in (r0, r1):
+        writer.begin(9, token)
     r1.save_rng({"cpu_rng": state}, 9, dp_rank=1)
     r1.commit(9)
+    r0.commit(9)
     torch.set_rng_state(r1.load_rng(9, dp_rank=1)["cpu_rng"])
     torch.testing.assert_close(torch.randn(4), expected)
     assert r1.load_rng(9, dp_rank=3) is None
@@ -259,7 +260,7 @@ def check_async(tmp: str) -> None:
     ckpt.save_optimizer(optimizer, 3)
     ckpt.save_scheduler(scheduler, 3)
     ckpt.save_dataloader(loader, 3)
-    assert not os.path.exists(os.path.join(path, "3", "model.pt")), (
+    assert not os.path.exists(os.path.join(ckpt._staging, "model.pt")), (
         "async save_* must only snapshot; nothing is written before commit"
     )
     assert ckpt.latest() is None
@@ -281,7 +282,7 @@ def check_async(tmp: str) -> None:
     # a failed background write surfaces on the next wait(), not silently,
     # and leaves the step unmarked
     ckpt.save_model(model, 4)
-    os.makedirs(os.path.join(path, "4", "model.pt"))  # the write target is a dir
+    os.makedirs(os.path.join(ckpt._staging, "model.pt"))  # the write target is a dir
     ckpt.commit(4)
     try:
         ckpt.wait()
@@ -292,6 +293,92 @@ def check_async(tmp: str) -> None:
     assert ckpt.latest() == 3
 
 
+def check_interrupted_retry(tmp: str, async_save: bool) -> None:
+    """A legacy torn save, a second torn attempt, then a successful retry."""
+    path = os.path.join(tmp, f"retry_{async_save}")
+    root = os.path.join(path, "12")
+    os.makedirs(root)
+    # The exact old on-disk layout: both shards landed but one marker didn't.
+    for i in range(2):
+        torch.save({"weight": torch.tensor([[1. + i]])}, os.path.join(root, f"model_shard{i}.pt"))
+    with open(os.path.join(root, "model_shards.json"), "w") as f:
+        f.write('{"counts":[2],"splits":{"weight":[[0,0]]},"shapes":{"weight":[2,1]}}')
+    open(os.path.join(root, ".done0of2"), "w").close()
+    torch.save({"old_rng": True}, os.path.join(root, "rng_dp0.pt"))
+    reader = Checkpointer(path)
+    assert reader.latest() is None
+
+    # One rank completes a new sharded attempt. Its other rank's delayed
+    # commit below must not close the independent retry's marker set.
+    a0, a1 = (Checkpointer(path, i, 2, async_save) for i in range(2))
+    attempt = uuid.uuid4()
+    for i, writer in enumerate((a0, a1)):
+        writer.begin(12, attempt)
+        shard = nn.Linear(1, 1, bias=False)
+        shard.weight.data.fill_(i + 3.)
+        key = id(shard.weight)
+        writer.save_model(shard, 12, ShardLayout((2,), (i,), {key: ((0, 0),)}, {key: (2, 1)}))
+    a0.commit(12)
+    a0.wait()
+
+    b0, b1 = (Checkpointer(path, i, 2, async_save) for i in range(2))
+    retry = uuid.uuid4()
+    b0.begin(12, retry)
+    b1.begin(12, retry)
+    model = nn.Linear(1, 2, bias=False)
+    model.weight.data.fill_(9.)
+    b0.save_model(model, 12)  # replicated model; rank one only commits
+    b1.commit(12)
+    b1.wait()
+    assert reader.valid_step(12) is None
+    try:
+        reader.load_model(model, 12)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("read from an incomplete attempt")
+    b0.commit(12)
+    b0.wait()
+    assert reader.latest() == 12
+    assert reader.load_rng(12, 0) is None  # optional components must not fall back to stale files
+    reloaded = nn.Linear(1, 2, bias=False)
+    reader.load_model(reloaded, 12)
+    torch.testing.assert_close(reloaded.weight, model.weight)
+
+    # An older attempt finishes late. It cannot replace the winner.
+    try:
+        a1.commit(12)
+        a1.wait()
+    except (RuntimeError, FileExistsError) as exc:
+        assert isinstance(exc.__cause__ if async_save else exc, FileExistsError)
+    else:
+        raise AssertionError("a late attempt replaced the published one")
+    reader.load_model(reloaded, 12)
+    torch.testing.assert_close(reloaded.weight, model.weight)
+
+    # A different-world retry also ignores the legacy shard index and files.
+    other_root = os.path.join(path, "13")
+    os.mkdir(other_root)
+    for name in ("model_shards.json", "model_shard0.pt", "model_shard1.pt", ".done0of2"):
+        shutil.copyfile(os.path.join(root, name), os.path.join(other_root, name))
+    single = Checkpointer(path, async_save=async_save)
+    single.save_model(model, 13)
+    single.commit(13)
+    single.wait()
+    reader.load_model(reloaded, 13)
+    torch.testing.assert_close(reloaded.weight, model.weight)
+
+    # Unmodified legacy readers' inputs: a fully committed flat sharded step.
+    legacy = os.path.join(path, "14")
+    os.mkdir(legacy)
+    for name in os.listdir(other_root):
+        if os.path.isfile(os.path.join(other_root, name)):
+            shutil.copyfile(os.path.join(other_root, name), os.path.join(legacy, name))
+    open(os.path.join(legacy, ".done1of2"), "w").close()
+    reader.load_model(reloaded, 14)
+    torch.testing.assert_close(reloaded.weight, torch.tensor([[1.], [2.]]))
+
+
 def check_prune(tmp: str) -> None:
     """prune keeps the newest N complete steps, incomplete dirs and `keep`."""
     path = os.path.join(tmp, "prune_run")
@@ -299,9 +386,12 @@ def check_prune(tmp: str) -> None:
     r0 = Checkpointer(path, rank=0, world_size=2)
     r1 = Checkpointer(path, rank=1, world_size=2)
     for step in (10, 20, 30, 40):
+        token = uuid.uuid4()
+        r0.begin(step, token)
         r0.save_model(model, step)
         r0.commit(step)
         if step != 20:  # rank 1 never finishes step 20
+            r1.begin(step, token)
             r1.commit(step)
     assert sorted(r0._steps()) == [10, 30, 40]
 
@@ -341,10 +431,12 @@ def check_inference_load(tmp: str) -> None:
 
     # What export and inference both call: reconstruct an unpartitioned model
     # without knowing the original stage count, or needing a trainer object.
+    token = uuid.uuid4()
     for rank, index in enumerate((0, 2)):
         stage = nn.Module()
         stage.add_module(str(index), model[index])
         writer = Checkpointer(ckpt.checkpoint_save_path, rank, 2, part=f"pp{rank}_")
+        writer.begin(8, token)
         writer.save_model(stage, 8)
         writer.commit(8)
     loaded = build_model(seed=3)
@@ -359,6 +451,8 @@ def main() -> None:
         check_completion_marker(tmp)
         check_per_rank_markers(tmp)
         check_async(tmp)
+        for async_save in (False, True):
+            check_interrupted_retry(tmp, async_save)
         check_prune(tmp)
         check_inference_load(tmp)
         print("all checkpointer checks passed")

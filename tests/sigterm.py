@@ -141,7 +141,7 @@ def main() -> None:
         assert stopped is not None, "no rank reported a SIGTERM checkpoint"
         assert 5 <= stopped < STEPS, f"SIGTERM landed at step {stopped}: too late to test a resume"
         assert max(first) == stopped, f"rank 0 kept training past step {stopped}: {max(first)}"
-        saved = sorted(os.listdir(os.path.join(ckpt, str(stopped))))
+        saved = sorted(os.listdir(os.path.join(ckpt, str(stopped), "published")))
         done = [f".done{rank}of{WORLD}" for rank in range(WORLD)]
         assert all(marker in saved for marker in done), f"checkpoint {stopped} is incomplete: {saved}"
         assert os.listdir(ckpt) == [str(stopped)], f"unexpected checkpoints {os.listdir(ckpt)}"

@@ -35,6 +35,10 @@ torch = { index = "pytorch-cu132" }
 wandb = ["wandb>=0.16"]
 # image-caption sources (a vlm's data): jpeg/png decoding
 vision = ["pillow"]
+# the reference tests/hf_import.py compares against; hf_import itself needs nothing
+hf = [
+    "transformers>=5.17,<6",
+]
 
 [build-system]
 requires = ["setuptools>=61"]
