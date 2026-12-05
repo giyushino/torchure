@@ -6,20 +6,24 @@ run: uv run --extra hf tests/hf_import.py [--repo hf://Qwen/Qwen3-0.6B] [--devic
 
   1. local: a small random Qwen3ForCausalLM saved by transformers, as one
      file and as several shards, read back by the importer. no network.
-  2. hub (skip with --repo none): the real weights over http range reads.
-     transformers downloads its own copy through huggingface_hub.
+  2. hub (skip with --repo none): the real weights, using the same Hub
+     snapshot cache as transformers.
 
 each compares fp32 logits on the same ids, with and without right padding,
 and every tensor bit for bit.
 """
 
 import argparse
+import json
 import tempfile
+from pathlib import Path
+from unittest.mock import Mock
 
 import torch
+from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
-from torchure.models.hf_import import from_hf, open_repo, read_tensors, weight_files
+from torchure.models.hf_import import from_hf, open_repo, read_header, read_tensors, weight_files
 
 TINY = Qwen3Config(
     vocab_size=512, hidden_size=64, intermediate_size=160, num_hidden_layers=3,
@@ -71,8 +75,39 @@ def test_local():
                   f"{compare(path, reference, TINY.vocab_size, 'cpu', 1e-4)}")
 
 
+def test_selective_reads():
+    with tempfile.TemporaryDirectory() as path:
+        file = "model.safetensors"
+        weights = {k: torch.tensor(float(i)) for i, k in enumerate(("a", "b", "c"))}
+        save_file(weights, Path(path) / file)
+        local = open_repo(path)
+        views = dict(read_tensors(local))
+        views["a"].fill_(42)
+        assert torch.equal(dict(read_tensors(local))["a"], weights["a"]), "modified the cache"
+
+        # Record the byte requests against the same file. In particular, an
+        # omitted tensor between two tiny tensors must not be coalesced back in.
+        ranges = Mock(wraps=local)
+        ranges.http = True
+        kept = dict(read_tensors(ranges, threads=1, include=lambda name: name != "b"))
+        assert kept.keys() == {"a", "c"}
+        assert all(torch.equal(value, weights[key]) for key, value in kept.items())
+        header, base = read_header(local, file)
+        lo, hi = (base + offset for offset in header["b"]["data_offsets"])
+        for call in ranges.read.call_args_list:
+            if call.args[0] == file:
+                _, start, length = call.args
+                assert start + length <= lo or start >= hi, "requested an excluded tensor"
+
+        # A shard containing only skipped keys need not be on disk at all.
+        index = {"weight_map": {**dict.fromkeys(weights, file), "unused": "other.safetensors"}}
+        (Path(path) / "model.safetensors.index.json").write_text(json.dumps(index))
+        assert dict(read_tensors(local, include=lambda k: k != "unused")).keys() == weights.keys()
+
+
 def test_hub(repo: str, device: str):
-    reference = AutoModelForCausalLM.from_pretrained(repo.removeprefix("hf://"))
+    name, _, revision = repo.removeprefix("hf://").partition("@")
+    reference = AutoModelForCausalLM.from_pretrained(name, revision=revision or "main")
     print(f"{repo} on {device}: "
           f"{compare(repo, reference, reference.config.vocab_size, device, 2e-3)}")
 
@@ -82,6 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--repo", default="hf://Qwen/Qwen3-0.6B")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    test_selective_reads()
     test_local()
     if args.repo != "none":
         test_hub(args.repo, args.device)

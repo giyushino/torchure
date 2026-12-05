@@ -109,10 +109,13 @@ class Reader:
     def url(self, path: str) -> str:
         return f"{self.base}/{path}" if path else self.base
 
+    def local_path(self, path: str) -> str:
+        return os.path.join(self.base, path)
+
     def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         """bytes [offset, offset + length) of `path`; length None = to the end."""
         if not self.http:
-            with open(os.path.join(self.base, path), "rb") as f:
+            with open(self.local_path(path), "rb") as f:
                 if length is None:
                     f.seek(offset)
                     return f.read()
@@ -125,7 +128,7 @@ class Reader:
     def size(self, path: str) -> int:
         """bytes in `path`. over http: a one-byte range read's Content-Range."""
         if not self.http:
-            return os.path.getsize(os.path.join(self.base, path))
+            return os.path.getsize(self.local_path(path))
         _, headers = self.get(self.url(path), {"Range": "bytes=0-0"})
         total = headers.get("Content-Range", "").rpartition("/")[2]
         assert total.isdigit(), f"{self.url(path)}: no size in Content-Range"

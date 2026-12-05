@@ -7,8 +7,8 @@ Accelerate, or PyTorch's own `torch.distributed` sharding APIs. torchure
 implements those pieces itself: the device mesh, the collectives, and six
 kinds of parallelism (data, fully sharded data, tensor, context, expert and
 pipeline). Each one is small enough to read, and each is tested against PyTorch's own version.
-The only runtime dependencies are `torch`, `numpy`, `tokenizers` and
-`pyarrow`.
+The runtime dependencies are `torch`, `numpy`, `tokenizers`, `huggingface-hub`
+and `pyarrow`.
 
 It's meant for:
 
@@ -72,6 +72,21 @@ uv run -m torchure.inference.chat --config <config> --step <step>
 # one plain state_dict file, however the checkpoint was sharded
 uv run -m torchure.inference.export --help
 ```
+
+To load pretrained Qwen3 weights instead, no `transformers` install is needed:
+
+```bash
+uv run -m torchure.models.hf_import hf://Qwen/Qwen3-0.6B --load-only
+```
+
+`hf://org/model[@revision]` downloads the safetensors shards into the usual
+Hugging Face cache. If another tool has already downloaded that revision,
+the importer reuses it. Set `HF_HUB_OFFLINE=1` for a fully cached model to
+skip even the metadata requests. Local directories also load by memory map.
+For a one-off run without a disk cache, pass the repo's HTTPS `resolve` URL
+(e.g. `https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main`) to stream only
+the needed tensor ranges. When generating from a URL, also pass the tokenizer
+ID (e.g. `--tokenizer Qwen/Qwen3-0.6B`).
 
 ## Configs
 

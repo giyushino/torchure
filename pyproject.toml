@@ -13,6 +13,8 @@ dependencies = [
     "torch==2.14.1",
     "numpy==2.4.6",
     "tokenizers",
+    # revision-aware weight downloads; also used by tokenizers
+    "huggingface-hub>=1",
     # parquet sources (dataloader/sources.py)
     "pyarrow",
 ]
@@ -35,7 +37,7 @@ torch = { index = "pytorch-cu132" }
 wandb = ["wandb>=0.16"]
 # image-caption sources (a vlm's data): jpeg/png decoding
 vision = ["pillow"]
-# the reference tests/hf_import.py compares against; hf_import itself needs nothing
+# transformers is only the reference for tests/hf_import.py
 hf = [
     "transformers>=5.17,<6",
 ]

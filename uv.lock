@@ -917,6 +917,7 @@ name = "torchure"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "pyarrow" },
     { name = "tokenizers" },
@@ -936,6 +937,7 @@ wandb = [
 
 [package.metadata]
 requires-dist = [
+    { name = "huggingface-hub", specifier = ">=1" },
     { name = "numpy", specifier = "==2.4.6" },
     { name = "pillow", marker = "extra == 'vision'" },
     { name = "pyarrow" },
