@@ -1,0 +1,1120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>torchure: distributed training quiz</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1f2328; --muted: #646c76; --line: #d9d6ce;
+    --card: #ffffff; --code: #f1efe9; --accent: #b4521a; --blue: #2a62a8; --green: #2d7a46;
+    --red: #b3372f; --good-bg: #e9f4ec; --bad-bg: #f8e9e7; --part-bg: #f7f0dc;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171a; --fg: #dcdfe4; --muted: #8e96a1; --line: #30353c;
+      --card: #1c1f23; --code: #22262b; --accent: #e8915a; --blue: #7fb0ea; --green: #7cc795;
+      --red: #ee8a80; --good-bg: #1d2b22; --bad-bg: #2e1f1e; --part-bg: #2b2718;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 40px 24px 120px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; }
+  h2 { font-size: 21px; margin: 44px 0 6px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .lede { color: var(--muted); font-size: 17px; margin: 0 0 18px; max-width: 74ch; }
+  .secnote { color: var(--muted); font-size: 14.5px; margin: 0 0 14px; max-width: 78ch; }
+  a { color: var(--blue); }
+  code, pre, .mono { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 13.5px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--code); padding: 12px 14px; border-radius: 8px; overflow-x: auto;
+        line-height: 1.5; border: 1px solid var(--line); margin: 10px 0; }
+  pre code { background: none; padding: 0; }
+  .bar { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line);
+         padding: 10px 0; margin: 0 0 8px; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  .bar select, .bar button, .q button, .q input[type=number], .q textarea {
+    font: inherit; font-size: 14px; color: var(--fg); background: var(--card);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  .bar button, .q button { cursor: pointer; }
+  .bar button:hover, .q button:hover { border-color: var(--accent); }
+  .score { margin-left: auto; font-size: 14px; color: var(--muted); }
+  .score b { color: var(--fg); }
+  .meter { height: 4px; background: var(--line); border-radius: 2px; width: 100%; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--green); width: 0; }
+  .q { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+       padding: 16px 18px; margin: 14px 0; }
+  .q.right { border-left: 4px solid var(--green); }
+  .q.wrong { border-left: 4px solid var(--red); }
+  .q.partial { border-left: 4px solid var(--accent); }
+  .qhead { display: flex; gap: 10px; align-items: baseline; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .qhead .n { font-weight: 700; color: var(--fg); }
+  .tag { border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; font-size: 12px; }
+  .tag.d3 { color: var(--accent); border-color: var(--accent); }
+  .qtext p { margin: 6px 0; max-width: 78ch; }
+  .opts { list-style: none; padding: 0; margin: 10px 0 4px; }
+  .opts li { margin: 6px 0; }
+  .opts label { display: flex; gap: 10px; align-items: flex-start; padding: 7px 10px; border: 1px solid var(--line);
+                border-radius: 8px; cursor: pointer; }
+  .opts label:hover { border-color: var(--blue); }
+  .opts input { margin-top: 5px; }
+  .opts li.good label { background: var(--good-bg); border-color: var(--green); }
+  .opts li.bad label { background: var(--bad-bg); border-color: var(--red); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .q textarea { width: 100%; min-height: 84px; resize: vertical; }
+  .q input[type=number] { width: 150px; }
+  .explain { display: none; margin-top: 12px; padding: 12px 14px; border-radius: 8px;
+             background: var(--code); border: 1px solid var(--line); font-size: 15px; }
+  .explain.show { display: block; }
+  .explain p, .explain li { max-width: 76ch; }
+  .explain p { margin: 6px 0; }
+  .explain ul { margin: 6px 0; padding-left: 20px; }
+  .explain h4 { margin: 0 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .verdict { font-weight: 600; }
+  .verdict.ok { color: var(--green); } .verdict.no { color: var(--red); } .verdict.half { color: var(--accent); }
+  .ref { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  .hidden { display: none !important; }
+  table.sum { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14.5px; }
+  table.sum th, table.sum td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  table.sum th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  @media print { .bar, .row { display: none; } .explain { display: block; } }
+</style>
+</head>
+<body>
+<main>
+<h1>torchure: distributed training quiz</h1>
+<p class="lede">Questions on the design of this repo's training stack: the device mesh and collectives, data /
+fully-sharded / tensor / context / expert / pipeline parallelism, checkpointing, loss numerics and
+performance measurement. Every question is about something the code or the notes actually do; the file
+each answer comes from is listed under it.</p>
+<p class="secnote">Three kinds of question. <b>Choice</b> and <b>number</b> questions are graded for you.
+<b>Open</b> questions are the ones that matter: write your answer first, then reveal the model answer and
+grade yourself against the rubric. Difficulty 1 is recall, 2 is graduate-course reasoning, 3 is the kind of
+question you would get in a systems qualifying exam or from someone who has built one of these. Progress is
+saved in this browser. Numbers quoted from benchmarks are the ones recorded in <code>notes/</code>.</p>
+
+<div class="bar">
+  <select id="fsec"><option value="">all sections</option></select>
+  <select id="fdiff">
+    <option value="">all difficulties</option><option value="1">1: recall</option>
+    <option value="2">2: graduate</option><option value="3">3: qualifying exam</option>
+  </select>
+  <select id="fstate">
+    <option value="">all questions</option><option value="todo">unanswered</option>
+    <option value="missed">missed or partial</option>
+  </select>
+  <button id="reset">reset progress</button>
+  <span class="score" id="score"></span>
+  <div class="meter"><i id="meter"></i></div>
+</div>
+
+<div id="quiz"></div>
+
+<h2>Results by section</h2>
+<table class="sum" id="summary"></table>
+</main>
+
+<script>
+"use strict";
+const SECTIONS = [
+  ["mesh", "1. Device mesh and collectives",
+   "core/mesh.py and core/collective.py: the only module that touches torch.distributed comm ops."],
+  ["ddp", "2. Data parallel",
+   "parallelism/data_parallel.py and core/grad_helper.py; measurements in notes/DDP.md."],
+  ["fsdp", "3. Fully sharded data parallel",
+   "parallelism/fsdp2.py; measurements in notes/FSDP2_H100.md."],
+  ["tp", "4. Tensor and sequence parallel",
+   "parallelism/tensor_parallel.py, loss/fused_linear_ce.py; measurements in notes/TP_H100.md."],
+  ["cp", "5. Context parallel (ring attention)",
+   "parallelism/context_parallel.py. Verified on cpu only; nothing here has run on a gpu yet."],
+  ["ep", "6. Expert parallel",
+   "parallelism/expert_parallel.py and models/moe.py."],
+  ["pp", "7. Pipeline parallel",
+   "parallelism/pipeline_parallel.py. Verified on cpu only."],
+  ["ckpt", "8. Checkpointing and fault tolerance",
+   "checkpoint/checkpointer.py and the trainer's resume / SIGTERM path."],
+  ["num", "9. Loss and numerics",
+   "loss/fused_linear_ce.py, models/layers.py, notes/DEV_LOG.md."],
+  ["perf", "10. Performance and measurement",
+   "notes/CHANGES.md, TORCHTITAN_COMPARE.md, DDP.md, and the README tables."],
+  ["data", "11. Data loading",
+   "dataloader/mixture.py and sources.py."],
+  ["sys", "12. Composition and debugging",
+   "The trainer's build order, the tests, and failure analysis across the whole stack."],
+];
+const QS = [];
+const Q = (o) => QS.push(o);
+
+// ---------------------------------------------------------------- mesh
+Q({s:"mesh", d:1, t:"mc",
+ q:`<p>The mesh spec is <code>{"dp": 2, "tp": 4}</code> on 8 ranks, laid out row-major with the last axis fastest. Which groups does rank 5 belong to?</p>`,
+ o:[`tp group [4, 5, 6, 7]; dp group [1, 5]`, `tp group [1, 5]; dp group [4, 5, 6, 7]`,
+    `tp group [5, 6, 7, 0]; dp group [5, 1]`, `tp group [4, 5, 6, 7]; dp group [4, 5]`],
+ a:0,
+ e:`<p>Strides are <code>{"dp": 4, "tp": 1}</code>. Rank 5 has dp coordinate 5 // 4 = 1 and tp coordinate 5 % 4 = 1. Its tp group is the ranks sharing its dp coordinate (4..7); its dp group is the ranks sharing its tp coordinate (1 and 5).</p>`,
+ r:"torchure/core/mesh.py (module docstring)"});
+
+Q({s:"mesh", d:2, t:"open",
+ q:`<p><code>Mesh._build_groups</code> has every rank call <code>dist.new_group</code> for every group along every axis, including groups the rank is not a member of. Why? What happens if each rank only created the groups it belongs to?</p>`,
+ rubric:[`<code>new_group</code> is itself a collective: all ranks of the world must call it, with the same members, in the same order.`,
+         `If ranks create different sets of groups (or in different orders), group ids / the internal handshake stop matching across ranks: a hang or mismatched groups, not an error.`,
+         `That is also why size-1 axes are dropped from the mesh: each costs world_size extra <code>new_group</code> calls for nothing.`],
+ e:`<p>Group creation is a world-wide collective. The repo builds all groups eagerly at init, in one deterministic order, and each rank keeps only the handles it is in. The same rule applies to <code>flatten()</code>, which builds the virtual axes (<code>dp</code>, <code>dp_cp</code>, ...) and says so in its docstring: every rank must call it identically.</p>`,
+ r:"torchure/core/mesh.py, notes/ROADMAP.md phase 0.2"});
+
+Q({s:"mesh", d:2, t:"mc",
+ q:`<p>The axis order is fixed as <code>(pp, dp_replicate, dp_shard, cp, tp, ep)</code>, so <code>tp</code> peers are adjacent ranks. What is the practical reason, and what measurement in the notes shows the cost of getting it wrong?</p>`,
+ o:[`Adjacent ranks land on the fastest links (NVLink pairs, same node), and tp has the most latency-sensitive, in-forward collectives; tp=4 across the PCIe hop between NVLink pairs measured about 58% slower.`,
+    `Adjacent ranks share a CUDA context, so tp collectives become memcpy; tp=4 measured 58% faster.`,
+    `torch.distributed requires the innermost axis to be the one with the most groups.`,
+    `It makes checkpoint shard files contiguous on disk; nothing was measured.`],
+ a:0,
+ e:`<p>tp (and cp) put collectives inside every block's forward and backward, so they need the best links. On the 4x H100 NVL box GPUs 0-1 and 2-3 are NVLink pairs; <code>dp 2 x tp 2</code> keeps each tp pair on NVLink, while tp=4 crosses the PCIe hop (TP_H100.md: 82.9k tok/s at tp4 vs 198k for fsdp4).</p>`,
+ r:"torchure/core/mesh.py, notes/TP_H100.md, notes/ROADMAP.md"});
+
+Q({s:"mesh", d:2, t:"mc",
+ q:`<p>gloo has no <code>ReduceOp.AVG</code>. <code>collective.all_reduce(..., "avg")</code> handles this by dividing the local tensor by the group size <i>before</i> a sum-reduce, rather than dividing after. Why before?</p>`,
+ o:[`Dividing first avoids overflow in bf16.`,
+    `With <code>async_op=True</code> the caller only gets a work handle; a post-divide would need a fixup after <code>work.wait()</code>, which the caller would have to remember. Pre-dividing needs none.`,
+    `Dividing after would change the result, because all_reduce is not linear.`,
+    `gloo rejects tensors that are modified after the collective is launched.`],
+ a:1,
+ e:`<p>The reduction is linear, so both orders give the same value. The difference is the async contract: <code>(tensor, work)</code> comes back immediately and the tensor must not be read until the wait. A post-divide would have to happen after that wait, in the caller.</p>`,
+ r:"torchure/core/collective.py (module docstring, all_reduce)"});
+
+Q({s:"mesh", d:3, t:"open",
+ q:`<p>The roadmap says FSDP2's reduce-scatter "moves half the bytes of an all-reduce", and uses that to argue FSDP is a <i>throughput</i> lever on a bandwidth-starved 8-GPU box, not only a memory one. Justify the factor of two. Then state the identity <code>tests/collective.py</code> checks between the two collectives.</p>`,
+ rubric:[`A ring all-reduce of N bytes over g ranks is a reduce-scatter phase followed by an all-gather phase; each sends about N(g-1)/g bytes per rank, so all-reduce is about 2N(g-1)/g and reduce-scatter alone about N(g-1)/g.`,
+         `Identity: <code>all_gather(reduce_scatter(x))</code> equals <code>all_reduce(x)</code> (same op), which is what makes FSDP's sharded grads equivalent to DDP's averaged ones.`,
+         `The half that FSDP "skips" is not free overall: it reappears as the parameter all-gather before forward and backward. The win is for the gradient path inside the backward window.`],
+ e:`<p>On the 8x A40 box the grad all-reduce took 442 ms per step against a ~350 ms backward window, so 156 ms was exposed no matter how it was bucketed. Halving the gradient bytes attacks that directly. A complete answer also notes the accounting caveat: FSDP pays all-gathers for the weights, so total bytes per step are not halved; what is halved is the traffic that has to hide behind backward.</p>`,
+ r:"notes/ROADMAP.md (current state, phase 0.1), notes/DDP.md"});
+
+Q({s:"mesh", d:2, t:"open",
+ q:`<p>Two neighbouring ranks each need to send a tensor to the other and receive one. Why does "blocking send, then blocking recv" on both ranks deadlock, and what does the repo do instead in <code>ring_send_recv</code> / <code>send_recv</code>?</p>`,
+ rubric:[`Both ranks block in send waiting for the peer to post a matching recv; neither ever reaches its recv.`,
+         `The repo issues the send and the recv together with <code>dist.batch_isend_irecv</code> and then waits on the requests.`,
+         `Pipeline parallel's 1F1B steady state is exactly this case: an activation going up and a grad coming down between the same two stages, issued as one batched pair on both sides.`],
+ e:`<p>p2p sends are rendezvous-style for large messages, so a send does not complete until the receiver is ready. Batching the pair lets the backend progress both directions. PP's docstring notes this is what Megatron does.</p>`,
+ r:"torchure/core/collective.py (ring_send_recv, send_recv), torchure/parallelism/pipeline_parallel.py"});
+
+Q({s:"mesh", d:3, t:"mc",
+ q:`<p>On gloo, p2p ops take host memory only, so a CUDA tensor goes through a CPU copy and is copied back into the receive buffer afterwards. That copy-back is wrapped in <code>torch.no_grad()</code>. What breaks without it?</p>`,
+ o:[`The copy would be recorded twice in the autograd graph and double the gradient.`,
+    `The receive buffer may already be the output of an autograd Function (context parallel's ring shift); an in-place <code>copy_</code> recorded by autograd would replace its grad_fn and cut the history the ring's backward depends on.`,
+    `gloo would see a tensor that requires grad and refuse to send it.`,
+    `Nothing breaks; it is only a small speedup.`],
+ a:1,
+ e:`<p><code>_RingShift.forward</code> returns the receive buffer before the hop completes (the result is garbage until <code>work.wait()</code>). Autograd attaches the ring's backward to that tensor. A tracked in-place copy into it afterwards would rebase its history onto the copy.</p>`,
+ r:"torchure/core/collective.py (ring_send_recv), torchure/parallelism/context_parallel.py (_RingShift)"});
+
+Q({s:"mesh", d:1, t:"mc",
+ q:`<p>Which statement about per-rank tensor size after a collective over a group of g ranks is wrong?</p>`,
+ o:[`all_reduce: same size, in place`, `all_gather: g times larger`, `reduce_scatter: g times smaller`,
+    `all_to_all: g times larger, because each rank receives a row from everyone`],
+ a:3,
+ e:`<p>all_to_all is a trade, row for row (a transpose of who holds what): the per-rank size is unchanged. Expert parallel uses the uneven-split variant, where sizes can differ per rank but total rows are conserved.</p>`,
+ r:"torchure/core/collective.py (table in the module docstring)"});
+
+Q({s:"mesh", d:2, t:"mc",
+ q:`<p><code>mesh.flatten(("dp_replicate", "dp_shard"), "dp")</code> asserts that the axes are given in spec order. What depends on that?</p>`,
+ o:[`The flattened coordinate must equal the position this rank's chunk takes in an all_gather over the flat group, so data sharding and gathered layouts agree.`,
+    `NCCL only accepts groups whose ranks are sorted.`, `It makes the group smaller.`,
+    `Nothing; it is a style check.`],
+ a:0,
+ e:`<p><code>coordinate(name)</code> is the rank's index in the member list of its flat group. Collectives order their output by group rank, so the coordinate has to be row-major over the listed axes in the mesh's own order. The dataloader is keyed by <code>coordinate("dp")</code>, which is why tp / cp / pp peers (same dp coordinate) read the same batch.</p>`,
+ r:"torchure/core/mesh.py (flatten, build_mesh)"});
+
+// ---------------------------------------------------------------- ddp
+Q({s:"ddp", d:1, t:"mc",
+ q:`<p>DDP groups parameters into ~25 MB buckets in <i>reverse</i> <code>model.parameters()</code> order. Why reverse?</p>`,
+ o:[`It is roughly the order backward produces grads, so a bucket fills and its all-reduce launches while backward is still running on earlier layers.`,
+    `Large tensors come last in parameters(), and they must be reduced first.`,
+    `Reverse order makes the flat buffer contiguous.`, `It matches the optimizer's parameter group order.`],
+ a:0,
+ e:`<p>Launches happen from <code>register_post_accumulate_grad_hook</code>. Backward reaches the last layers first, so buckets built from the end of the parameter list become ready earliest and their comm overlaps with the rest of backward.</p>`,
+ r:"torchure/parallelism/data_parallel.py"});
+
+Q({s:"ddp", d:2, t:"num",
+ q:`<p>After DDP's sync, every one of dp = 8 ranks holds the same averaged gradient with true global norm 2.0. Someone passes <code>shard_dims=("dp",)</code> to <code>clip_grad_norm</code>. What norm does it compute? (Give the number.)</p>`,
+ a:5.657, tol:0.01,
+ e:`<p>With <code>shard_dims</code> the function sums squared local norms over the axis: 8 x 2.0<sup>2</sup> = 32, square root 5.657 = 2.0 x sqrt(8). Replicas are not shards. The clip coefficient would then be too small by sqrt(dp). That is why DDP's <code>shard_dims</code> is <code>()</code>, FSDP passes its shard axis, and under tensor parallel the trainer passes a per-parameter function.</p>`,
+ r:"torchure/core/grad_helper.py, notes/ROADMAP.md phase 1.3"});
+
+Q({s:"ddp", d:3, t:"open",
+ q:`<p>For gradient accumulation the trainer sets <code>requires_sync = False</code> for the first K-1 microbatches. Suppose instead the hooks launched the in-place averaging all-reduce on every microbatch. Is the final gradient <i>wrong</i>? Argue precisely, then say what the real costs are.</p>`,
+ rubric:[`Not wrong in exact arithmetic: averaging is linear and idempotent on already-averaged values. After microbatch 1 the buffer holds avg(g1); microbatch 2 accumulates local g2 on top; averaging again gives avg(g1) + avg(g2).`,
+         `Cost 1: K times the communication for the same result.`,
+         `Cost 2: the reduce runs asynchronously, in place, in the buffer backward accumulates into. The next microbatch's backward would have to wait for it first (otherwise it races), which removes the overlap.`,
+         `Bonus: floating-point results differ slightly, and with bf16 <code>reduce_dtype</code> every extra round trip rounds the running sum again.`],
+ e:`<p>The point of the question is to separate correctness from cost. The repo's test asserts directly that no collective is launched while <code>requires_sync</code> is False. FSDP makes the opposite choice (reduce-scatter every microbatch), because holding full unsharded grads across an accumulation step would give back the memory it exists to save.</p>`,
+ r:"torchure/parallelism/data_parallel.py, torchure/parallelism/fsdp2.py, tests/data_parallel.py"});
+
+Q({s:"ddp", d:3, t:"open",
+ q:`<p>The 7/30 overlap trace found that at dp=2, 80% of the <i>exposed</i> gradient comm was a single reduce: the tied embedding. At dp=8 that share dropped to 47%, and the conclusion changed from "tune the buckets" to "this box is bandwidth-starved". Explain both observations.</p>`,
+ rubric:[`The tied embedding / lm_head weight is the last gradient to become final: the head contributes at the start of backward, but the embedding contributes at the very end, so its reduce can only start when backward is over. Nothing is left to hide it behind; that is structural.`,
+         `At dp=8 total comm (442 ms) exceeds the whole backward window (~350 ms). Even a perfect schedule exposes the difference, so bucket tuning cannot fix it.`,
+         `The lever that follows is fewer bytes inside the window: reduce-scatter instead of all-reduce (FSDP), or a bf16 reduce.`],
+ e:`<p>Overlap can hide comm only behind compute that happens after the gradient exists. The tied weight has none. And when the sum of comm exceeds the window, the bound is bandwidth, not scheduling.</p>`,
+ r:"notes/DDP.md, notes/ROADMAP.md (phase 1 status)"});
+
+Q({s:"ddp", d:2, t:"open",
+ q:`<p>A parameter can get no gradient in a step (an MoE expert no token picked). DDP leaves its bucket "unready" and <code>sync()</code> launches what is left with zeros for the missing grads, in bucket order. Why zeros, and why does the order matter even though ranks may differ in <i>which</i> grads are missing?</p>`,
+ rubric:[`Each rank's collectives on a group must pair up one-to-one, in order, with every peer's. A rank that skipped a reduce would pair its next collective with a different tensor on its peers: a shape mismatch at best, silent corruption or a hang at worst.`,
+         `Zeros are the correct contribution: the rank's local gradient for that parameter is zero, and the average over ranks must still include it.`,
+         `Fixed bucket order means the sequence of collectives is a function of the model only, not of the data.`],
+ e:`<p>FSDP has the same rule: a unit reduces once every param has a grad, and a param that gets none is reduced as zeros once backward has moved on. <code>tests/missing_grads.py</code> covers both.</p>`,
+ r:"torchure/parallelism/data_parallel.py, torchure/parallelism/fsdp2.py"});
+
+Q({s:"ddp", d:2, t:"mc",
+ q:`<p><code>ddp.reduce_dtype: bfloat16</code> all-reduces a bf16 copy of each bucket and copies the average back into the fp32 grads. Which description of the trade is right?</p>`,
+ o:[`Half the bytes on the wire; the average is rounded to bf16 once. Grad accumulation and the optimizer state stay fp32.`,
+    `Half the bytes on the wire and no numerical effect, since grads are computed in bf16 anyway.`,
+    `Same bytes, but faster because NCCL has a bf16 fast path.`,
+    `It halves gradient memory.`],
+ a:0,
+ e:`<p>It is a comm optimization only. On 4x H100 it was worth 1-2% (239.2k to 242.8k tok/s at 0.6B DDP). Memory does not drop: a staging copy is added.</p>`,
+ r:"torchure/parallelism/data_parallel.py, notes/TORCHTITAN_COMPARE.md"});
+
+Q({s:"ddp", d:2, t:"mc",
+ q:`<p>The trainer seeds torch with <code>config.seed</code> through model init, then reseeds with <code>seed + 1 + dp coordinate</code>. Which ranks share a random stream after that, and why is that the right split?</p>`,
+ o:[`All ranks share one stream, so dropout masks match everywhere.`,
+    `Ranks with the same dp coordinate (tp / cp / pp peers) share a stream; different dp coordinates differ. Peers see the same batch and must draw the same noise for it; dp ranks see different data and should not be correlated.`,
+    `Every rank has its own stream, so nothing is correlated.`,
+    `Only rank 0 is seeded; the others inherit it by broadcast.`],
+ a:1,
+ e:`<p>The masked-diffusion objective is the concrete case: noise is drawn on the full row, and cp peers each keep their slice of it, so they must draw identical noise. Checkpoints save rng per dp coordinate for the same reason, written by the coordinate-0 peer.</p>`,
+ r:"torchure/train/trainer.py, torchure/objectives/masked_diffusion.py"});
+
+// ---------------------------------------------------------------- fsdp
+Q({s:"fsdp", d:1, t:"mc",
+ q:`<p>Put the four hooks of an FSDP unit (a transformer block) in the order they fire during one training microbatch.</p>`,
+ o:[`forward-pre: all_gather; forward-post: reshard; backward-pre: re-gather; post-backward: reduce_scatter grads, reshard`,
+    `forward-pre: all_gather; backward-pre: reduce_scatter; forward-post: reshard; post-backward: all_gather`,
+    `forward-pre: reduce_scatter; forward-post: all_gather; backward-pre: reshard; post-backward: reshard`,
+    `forward-pre: all_gather; forward-post: nothing; backward-pre: nothing; post-backward: all_reduce`],
+ a:0,
+ e:`<p>Each unit is gathered only while it computes. Forward-pre also prefetches the next unit's gather; backward-pre prefetches the previous one. With <code>reshard_after_forward: false</code> the middle two steps are skipped: half the gathers for one gathered copy of the model in memory.</p>`,
+ r:"torchure/parallelism/fsdp2.py (module docstring)"});
+
+Q({s:"fsdp", d:2, t:"mc",
+ q:`<p>Unit 0, the root (embedding, final norm, head), is <i>not</i> resharded after forward. It stays gathered until its backward. Why is the root special?</p>`,
+ o:[`Its parameters are too small to be worth resharding.`,
+    `Code outside <code>model.forward</code> still reads those weights: the fused loss reads <code>lm_head.weight</code> directly.`,
+    `The embedding has no gradient.`, `Tied weights cannot be all-gathered twice.`],
+ a:1,
+ e:`<p>The fused linear + cross-entropy never calls <code>lm_head</code> as a module; it takes the weight tensor. A reshard at the end of <code>model.forward</code> would free the storage it is about to read. This is also why a forward with no backward (eval) must call <code>fsdp.reshard()</code> afterwards.</p>`,
+ r:"torchure/parallelism/fsdp2.py, torchure/objectives/autoregressive.py, Trainer.evaluate"});
+
+Q({s:"fsdp", d:3, t:"open",
+ q:`<p>FSDP frees a gathered buffer with <code>t.untyped_storage().resize_(0)</code> and keeps the tensor object, instead of dropping the Python reference and allocating a new buffer at the next gather. Give the two reasons in the code's comment, and explain why the first one means "dropping the reference" would not free anything.</p>`,
+ rubric:[`Autograd saved the weight tensor for backward (it is an input of the linear / matmul nodes), so the graph still holds a reference: dropping ours leaves the memory alive.`,
+         `Resizing the storage releases the memory even though the tensor object survives; the backward-pre re-gather refills the same storage, so the saved reference sees valid weights when backward reads it.`,
+         `Same tensor object every step means the same compile guard: a compiled block is not retraced because its weight tensor changed identity.`],
+ e:`<p>This is also what makes pipeline parallel compose with FSDP: several forwards of a stage can be outstanding, all holding references to the same weight tensors, and any backward-pre re-gather restores what each saved graph expects, because weights do not change within a step.</p>`,
+ r:"torchure/parallelism/fsdp2.py (_free_storage, module docstring)"});
+
+Q({s:"fsdp", d:2, t:"mc",
+ q:`<p>The embedding and <code>lm_head</code> share one weight. Why does FSDP assert that a parameter appears in exactly one unit?</p>`,
+ o:[`A param in two units would be gathered into two storages; the two modules would then see different tensors and the gradient would be split or double-reduced.`,
+    `Two units cannot be gathered at the same time.`, `The optimizer would update it twice.`,
+    `It would break weight decay.`],
+ a:0,
+ e:`<p>FSDP keeps ONE <code>nn.Parameter</code> per weight and swaps its <code>.data</code> between the fp32 shard and the gathered buffer, so a tied weight stays tied and grad hooks register once. The roadmap's original plan called this out: the tie forces embedding and head into the same (root) unit.</p>`,
+ r:"torchure/parallelism/fsdp2.py (_build_units), notes/ROADMAP.md phase 2.2"});
+
+Q({s:"fsdp", d:3, t:"open",
+ q:`<p>A parameter with 10 rows is sharded over <code>dp_shard = 4</code>. FSDP zero-pads every rank's shard to ceil(10 / 4) = 3 rows. Prove that the padding rows stay exactly zero through AdamW training, so the padded layout never leaks into the model.</p>`,
+ rubric:[`Gradient: the gathered buffer's padding rows are not part of the view the model uses (<code>full</code> is a view without the padding), so no gradient flows to them; FSDP appends zero rows to the grad before the reduce-scatter.`,
+         `Adam: with g = 0 at every step, m and v stay 0, and the update is m / (sqrt(v) + eps) = 0.`,
+         `Weight decay: decoupled decay multiplies the weight by (1 - lr * wd); zero stays zero.`,
+         `So by induction from a zeroed pad (FSDP zeroes <code>sharded[valid:]</code> at init) the rows are zero forever.`],
+ e:`<p>The checkpointer relies on the same layout: it stores shards as FSDP holds them, zero-padded, and records the true shape so a load onto a different shard count knows where the real rows end.</p>`,
+ r:"torchure/parallelism/fsdp2.py, torchure/core/placement.py (padded_chunk), torchure/checkpoint/checkpointer.py"});
+
+Q({s:"fsdp", d:2, t:"num",
+ q:`<p>Qwen3-4B has 4.02e9 parameters. Under DDP each rank holds fp32 weights, fp32 grads and AdamW's two moments. How many GiB is that per GPU? (This is state only, before any activations.)</p>`,
+ a:59.9, tol:0.6,
+ e:`<p>4 tensors x 4.02e9 x 4 bytes = 64.3 GB = 59.9 GiB. On a 93 GiB H100 NVL that leaves about 33 GiB for activations, which is why DDP at 4B only fits at micro batch 1 (measured peak 91.41 GiB) and OOMs at micro batch 2. Under FSDP with dp_shard = 4 the same state is a quarter of that, plus the gathered bf16 buffers of the units currently computing (measured peak 39.94 GiB, 56% less).</p>`,
+ r:"notes/FSDP2_H100.md"});
+
+Q({s:"fsdp", d:2, t:"open",
+ q:`<p>FSDP2_H100.md concludes: "under fsdp2, prefer micro_batch_size over grad-accumulation steps far more aggressively than under ddp." Explain why accumulation is nearly free under DDP and expensive under FSDP.</p>`,
+ rubric:[`DDP: weights are local; an extra microbatch costs only its own forward and backward, and comm happens once per optimizer step.`,
+         `FSDP: every microbatch all-gathers every unit's weights for forward and again for backward, and reduce-scatters its grads. That cost is per microbatch, independent of the microbatch's size.`,
+         `So a bigger microbatch amortizes a fixed comm cost over more tokens; more accumulation steps multiply it.`],
+ e:`<p>The 16-GPU table shows it: FSDP at micro batch 4 reaches 782k tok/s (30.9% MFU) and at micro batch 12, 1.06M (41.9%), while DDP moves much less between micro batch 4 and 8.</p>`,
+ r:"notes/FSDP2_H100.md, readme_old.md (2x8 H100 SXM table)"});
+
+Q({s:"fsdp", d:3, t:"open",
+ q:`<p>Under FSDP's meta-device init, each rank materializes only its shards and runs <code>init_weights</code> on them with a seed derived from its (pp, dp_shard, tp, ep) cell. Two questions. (a) Why must the model's init be elementwise? (b) The roadmap says the result is "statistically the same model, not bitwise" as a single-process init. What does that cost the tests, and how do they work around it?</p>`,
+ rubric:[`(a) An init that depends on the whole tensor (orthogonal, anything normalizing over the full fan-in, a spectral scale) would compute a different thing on a shard than on the full weight. Normal / constant fills and a scalar rescale are fine.`,
+         `(a) Buffers must be set by init too, since a meta build has no values at all.`,
+         `(b) A sharded run started from scratch cannot be compared to a single-process run started from scratch: different initial weights.`,
+         `(b) Workaround in <code>tests/trainer.py</code>: train a 2-rank DDP reference, checkpoint, and have every other layout resume that checkpoint on its own mesh (checkpoints reshard) and reproduce the reference's loss curve. The engine tests instead build from full weights on a shared seed and slice.`],
+ e:`<p>Seeding per cell is what keeps shards from being identical copies of each other; <code>finish_init</code> then broadcasts whatever is meant to be replicated (hsdp replicas, tp-replicated params, buffers, the weight shared by the two end pipeline stages).</p>`,
+ r:"torchure/train/trainer.py (_init_shards), notes/ROADMAP.md phase 2.3, tests/trainer.py"});
+
+Q({s:"fsdp", d:2, t:"mc",
+ q:`<p>Activation checkpointing re-runs a block's forward inside its backward. FSDP's forward hooks check <code>unit.in_backward</code> and do nothing during that re-run. What would go wrong if the forward-post hook resharded as usual?</p>`,
+ o:[`The block's weights would be freed in the middle of its own backward, which is about to read them.`,
+    `The block would be gathered twice and use double memory.`, `The gradient would be reduce-scattered twice.`,
+    `Nothing; it would only be slower.`],
+ a:0,
+ e:`<p>Backward-pre gathered the unit for the backward that is in progress. The re-run forward is part of that backward (non-reentrant checkpoint), so the weights must stay until post-backward.</p>`,
+ r:"torchure/parallelism/fsdp2.py"});
+
+Q({s:"fsdp", d:2, t:"mc",
+ q:`<p>Under HSDP (<code>dp_replicate = 2, dp_shard = 2</code>) what does a gradient go through, and which axes does <code>clip_grad_norm</code> sum its squared norm over?</p>`,
+ o:[`reduce_scatter(avg) along dp_shard, then all_reduce(avg) along dp_replicate; the norm is summed over dp_shard only.`,
+    `all_reduce along dp_replicate, then reduce_scatter along dp_shard; the norm is summed over both axes.`,
+    `reduce_scatter along both axes; the norm is summed over dp_replicate only.`,
+    `all_reduce over all four ranks; no axes.`],
+ a:0,
+ e:`<p>After the replica all-reduce the two replicas hold the same sharded gradient, so only the shard axis carries distinct pieces of the norm. Summing over dp_replicate too would repeat the sqrt(replicas) error from the DDP question.</p>`,
+ r:"torchure/parallelism/fsdp2.py (shard_dims, _drain)"});
+
+Q({s:"fsdp", d:3, t:"open",
+ q:`<p>Pipeline parallel runs several forwards of a stage before their backwards. Two things had to change in FSDP for that. (a) Why does the pipeline call <code>fsdp.prepare_backward()</code> before every backward? (b) The backward-pre hook prefetches the previous unit in execution order. On the <i>last</i> pipeline stage that prefetch produced stale weights at the next step until it was guarded with <code>if prv.index not in self._fired</code>. Reconstruct the bug.</p>`,
+ rubric:[`(a) The root (and every unit when reshard_after_forward is off) has no backward-pre hook; it relies on a forward to gather it. The previous microbatch's backward resharded it, and under GPipe the next backward has no forward in between, so it would read freed weights.`,
+         `(b) On the last stage the root holds only the final norm and the head. Their grads arrive first in backward, so the root fires (reduce-scatter, reshard) before the blocks' backwards begin.`,
+         `(b) The first block's backward-pre then prefetches "the previous unit", which is the root: an all-gather is launched and the unit is left in the gathering state past the end of the step.`,
+         `(b) The optimizer step updates the shards, but the next forward finds a gather already launched and uses its result: weights from before the update. In the ordinary case the root also holds the embedding, whose grad comes last, so the root is still gathered when blocks prefetch it and the prefetch is a no-op.`],
+ e:`<p>The symptom in the tests was an assertion at checkpoint time ("unit 0 is gathering"), which is what exposed it. The guard is a no-op for non-pipeline FSDP, but it runs there too.</p>`,
+ r:"torchure/parallelism/fsdp2.py (prepare_backward, _make_backward_pre), tests/pipeline_parallel.py"});
+
+// ---------------------------------------------------------------- tp
+Q({s:"tp", d:1, t:"mc",
+ q:`<p>A linear layer's weight is <code>weight[out, in]</code>. Match "column" and "row" parallel linears to how they are sharded and what their input looks like.</p>`,
+ o:[`column: Shard(0), takes a replicated input, each rank computes a slice of the output. row: Shard(1), takes an input already sharded on the feature dim, each rank computes a partial sum of the full output.`,
+    `column: Shard(1), replicated input. row: Shard(0), sharded input.`,
+    `column: Shard(0), sharded input. row: Shard(1), replicated input.`,
+    `Both are Shard(0); they differ only in whether a bias is allowed.`],
+ a:0,
+ e:`<p>They come in pairs as a region: column linears first (q/k/v, or gate/up), then ops that never mix features across the split, then one row linear (o_proj, down_proj). A region costs one collective in forward (its output) and one in backward (the grad of its input).</p>`,
+ r:"torchure/parallelism/tensor_parallel.py (module docstring)"});
+
+Q({s:"tp", d:1, t:"mc",
+ q:`<p>Why does the engine assert that a row-parallel linear has no bias?</p>`,
+ o:[`Every rank would add the bias to its partial output, and the reduction would sum it tp times.`,
+    `A bias cannot be sharded along dim 1.`, `Biases are not supported under bf16.`,
+    `The bias would not get a gradient.`],
+ a:0,
+ e:`<p>The row linear's outputs are partial sums that the region exit all-reduces (or reduce-scatters). A replicated bias inside that sum is counted once per rank. A column linear's bias is fine: it is sharded with the output features.</p>`,
+ r:"torchure/parallelism/tensor_parallel.py (TP.__init__)"});
+
+Q({s:"tp", d:3, t:"open",
+ q:`<p>Fill in the forward and backward collectives for a region's entry and exit, without and with sequence parallel, and justify the docstring's claim that sequence parallel puts "the same bytes on the wire as the two all_reduces it replaces" while cutting activation memory between regions.</p>`,
+ rubric:[`Plain tp. Entry: identity forward, all_reduce of the input's grad backward (each rank's column linears give a partial grad). Exit: all_reduce forward (partial outputs), identity backward.`,
+         `Sequence parallel. Entry: all_gather along seq forward, reduce_scatter along seq backward. Exit: reduce_scatter forward, all_gather backward.`,
+         `An all_reduce is a reduce_scatter plus an all_gather. Plain tp does one all_reduce per region in forward (at the exit); sp does a gather at the entry and a scatter at the exit: the same two halves, split across the region. Likewise in backward.`,
+         `Between regions each rank now holds 1/tp of the tokens, so norms, residual adds and everything saved for backward there shrink by tp.`],
+ e:`<p>Measured on 4x H100: sharding along the batch dim instead of seq (<code>tp.sp_dim: "batch"</code>) was 6-7% faster because each rank's chunk is contiguous and the collectives need no layout copies.</p>`,
+ r:"torchure/parallelism/tensor_parallel.py (table in the docstring), notes/TP_H100.md"});
+
+Q({s:"tp", d:3, t:"open",
+ q:`<p>With a vocab-parallel head each rank holds a slice of the vocabulary rows and never sees full logits. Derive the per-chunk communication needed for an exact cross-entropy, and say how the target logit is obtained when only one rank owns it.</p>`,
+ rubric:[`Each rank computes its local logits and their row-wise max; all_reduce(max) gives the global max per row (for a stable logsumexp).`,
+         `Each rank computes the row-wise sum of exp(logits - max) over its slice, and the target logit where it owns the label (0 elsewhere); all_reduce(sum) of those two per-row scalars gives the global denominator and the target.`,
+         `lse = max + log(sum); loss = lse - target. The gradient wrt local logits (softmax - onehot) is then local.`,
+         `grad_hidden is a partial sum on each rank (it flows through that rank's rows only): one all_reduce at the end.`],
+ e:`<p>Two all_reduces of a few floats per row per chunk, plus one of grad_hidden. This is why loss parallel was designed together with the chunked fused loss: the chunk structure already isolates the softmax math.</p>`,
+ r:"torchure/loss/fused_linear_ce.py (_VocabParallelFusedLinearCE)"});
+
+Q({s:"tp", d:2, t:"num",
+ q:`<p>tp = 2. Parameter A is sharded over tp with local gradient norms 3 (rank 0) and 4 (rank 1). Parameter B is replicated over tp with gradient norm 12 on both ranks. What global gradient norm should <code>clip_grad_norm</code> report?</p>`,
+ a:13, tol:0.01,
+ e:`<p>A's squared norm is spread over the ranks: 9 + 16 = 25. B is a replica and counts once: 144. sqrt(169) = 13. Summing everything over tp would give sqrt(25 + 288) = 17.7; summing nothing would give sqrt(9 + 144) = 12.4 on rank 0 and a different value on rank 1. Hence <code>shard_dims_of(param)</code>: one squared norm per distinct sharding, each reduced over its own axes, in sorted order so every rank launches the same collectives.</p>`,
+ r:"torchure/core/grad_helper.py"});
+
+Q({s:"tp", d:2, t:"mc",
+ q:`<p><code>q_norm</code> / <code>k_norm</code> are listed as <code>shared</code> in Qwen3's tp plan: their weight is replicated across tp, but each rank applies it only to its own heads. What does that imply?</p>`,
+ o:[`Each rank's gradient for that weight is a partial sum, so <code>tp.sync()</code> all_reduces (sum) it; and it must run after the data-parallel sync, which may still be reducing the same grad tensors.`,
+    `The weight must be sharded by head instead.`,
+    `Its gradient is identical on every rank and needs no communication.`,
+    `It is excluded from the optimizer.`],
+ a:0,
+ e:`<p>One weight, used by every head, with the heads split across ranks: the true gradient is the sum over ranks. Under sequence parallel the block norms (<code>seq_local</code>) are in the same position: they see 1/tp of the tokens. Llama3 has no qk-norm, so its plan has no shared modules at all.</p>`,
+ r:"torchure/parallelism/tensor_parallel.py (TP docstring, sync)"});
+
+Q({s:"tp", d:2, t:"mc",
+ q:`<p>Qwen3's plan asserts <code>num_kv_heads % tp == 0</code>, not just <code>num_heads % tp == 0</code>. Why?</p>`,
+ o:[`Under grouped-query attention a kv head is shared by several q heads; a shard must hold whole kv heads together with the q heads that use them.`,
+    `The k and v projections are row-parallel.`, `RoPE needs an even number of heads per rank.`,
+    `The fused loss requires it.`],
+ a:0,
+ e:`<p>q/k/v are column-parallel and split by whole heads. If a q head's kv head lived on another rank, attention would need a collective in the middle of the region. Qwen3-0.6B has 8 kv heads, so tp up to 8 works before kv replication would be needed.</p>`,
+ r:"torchure/models/qwen3/qwen3.py (tp_plan)"});
+
+Q({s:"tp", d:3, t:"open",
+ q:`<p>"Everything else is replicated and needs no comm: tp peers get the same batch and the same activations, so they compute the same grads." State precisely what this relies on, how it can fail, and what the trainer now does about it at each checkpoint. Why is the optimizer state part of the fix?</p>`,
+ rubric:[`It relies on bitwise-deterministic kernels across peers for the replicated params (embedding without vocab parallel, block norms, anything tp does not cut).`,
+         `A nondeterministic kernel (or different hardware) gives peers slightly different grads; nothing pulls the replicas back, so they drift apart over time.`,
+         `<code>TP.resync</code> before every save: params, buffers and the optimizer state of tp-replicated params are overwritten with tp coordinate 0's, and the drift is reported.`,
+         `Only coordinate 0's copy is written to the checkpoint. Without the resync a resumed run (all peers load coordinate 0's weights and moments) would differ from the run that kept going. Adam's moments are per-rank state too, so syncing weights alone would leave the next update different across peers.`],
+ e:`<p>Between checkpoints the replicas are still only equal by determinism; the resync bounds the drift to one checkpoint interval and makes "resume" and "continue" the same computation.</p>`,
+ r:"torchure/parallelism/tensor_parallel.py (resync), notes/ROADMAP.md (correctness debt)"});
+
+Q({s:"tp", d:2, t:"mc",
+ q:`<p>The roadmap's phase-4 exit criterion (d) was "per-block compile still capturing one graph". The status says it is <i>not</i> met. Why?</p>`,
+ o:[`The tp collectives are autograd Functions behind <code>torch.compiler.disable</code>, so a compiled block splits into several graphs around them and the collectives run eagerly in between.`,
+    `torch.compile cannot trace sharded weights.`, `Each tp rank compiles a different graph.`,
+    `Compile was turned off under tp.`],
+ a:0,
+ e:`<p>The alternative (functional collectives traced into the graph) was left behind the same signatures. Context parallel's ring has the same effect on a block.</p>`,
+ r:"notes/ROADMAP.md (phase 4 status), torchure/parallelism/tensor_parallel.py"});
+
+Q({s:"tp", d:2, t:"mc",
+ q:`<p>On 4x H100 NVL the notes found that fsdp4 beat every tensor-parallel layout at both 0.6B and 4B (best tp layout: -12% and -7%). What is the honest conclusion about when tp earns its place on this hardware?</p>`,
+ o:[`Never; it should be removed.`,
+    `When a single layer's weights or activations do not fit one GPU, or for long context: tp trades in-forward communication for memory, and at sizes that fit, data-parallel sharding is cheaper.`,
+    `Whenever there are more than 2 GPUs.`, `Only with collective_matmul overlap, which made it faster.`],
+ a:1,
+ e:`<p>The overlap modes measured 1-5% <i>slower</i> with about 5 GiB more memory on NVLink, and are off by default. The experiment the notes say would show tp's real value is the largest model that only fits with it.</p>`,
+ r:"notes/TP_H100.md"});
+
+// ---------------------------------------------------------------- cp
+Q({s:"cp", d:3, t:"open",
+ q:`<p>Ring attention computes, for each K/V block i, the block-normalized output <code>out_i</code> and <code>lse_i</code> (log of the softmax denominator over block i alone). Prove that <code>out = sum_i exp(lse_i - lse) * out_i</code> with <code>lse = logsumexp_i(lse_i)</code> is exactly full attention.</p>`,
+ rubric:[`Let Z_i = sum over keys k in block i of exp(s_k), so lse_i = log Z_i and out_i = (1 / Z_i) sum_{k in i} exp(s_k) v_k.`,
+         `Full attention is (1 / Z) sum_i sum_{k in i} exp(s_k) v_k with Z = sum_i Z_i, i.e. sum_i (Z_i / Z) out_i.`,
+         `Z_i / Z = exp(lse_i - lse) and lse = log sum_i exp(lse_i). Done; the merge is exact, not an approximation.`],
+ e:`<p>The same accounting is why a fully masked block is harmless: its Z_i is (numerically) zero, so its weight is zero.</p>`,
+ r:"torchure/parallelism/context_parallel.py (module docstring, _ring_attention)"});
+
+Q({s:"cp", d:2, t:"mc",
+ q:`<p>Zigzag layout cuts a row into 2 x cp chunks and gives rank i chunks i and 2 x cp - 1 - i. For <code>seq_len = 16, cp = 4</code>, which tokens does rank 1 hold?</p>`,
+ o:[`2, 3, 12, 13`, `4, 5, 6, 7`, `2, 3, 4, 5`, `1, 5, 9, 13`],
+ a:0,
+ e:`<p>Chunks are 2 tokens wide. Rank 1 holds chunk 1 (tokens 2-3) and chunk 8 - 1 - 1 = 6 (tokens 12-13).</p>`,
+ r:"torchure/parallelism/context_parallel.py (seq_index)"});
+
+Q({s:"cp", d:2, t:"open",
+ q:`<p>Why zigzag instead of a contiguous split under causal attention? Show, for <code>seq_len = 16, cp = 2</code>, that both ranks do the same attention work, and say which layout bidirectional attention uses.</p>`,
+ rubric:[`Under a causal mask a query at position p attends to p + 1 keys. With a contiguous split the last rank holds all the late queries and does almost all the work.`,
+         `Work is proportional to the sum of (position + 1) over a rank's tokens. Rank 0 holds 0-3 and 12-15: positions sum to 60. Rank 1 holds 4-11: also 60.`,
+         `Bidirectional attention (the masked-diffusion objective) has no such imbalance and uses the contiguous split.`],
+ e:`<p><code>tests/context_parallel.py</code> checks exactly this balance. Note that sliding windows (OLMo3) break the argument: work is then bounded by the window, not by position.</p>`,
+ r:"torchure/parallelism/context_parallel.py, tests/context_parallel.py (check_layout)"});
+
+Q({s:"cp", d:3, t:"mc",
+ q:`<p>Masked scores are filled with <code>-1e30</code>, not <code>-inf</code>. What specifically goes wrong with <code>-inf</code>?</p>`,
+ o:[`A query with no visible key in a block gets lse = -inf, and <code>exp(scores - lse)</code> is exp(-inf + inf) = NaN, which then poisons the merge even though the block's weight is zero.`,
+    `-inf cannot be represented in bf16.`, `logsumexp does not accept -inf.`,
+    `The ring would send NaNs to the next rank.`],
+ a:0,
+ e:`<p>With a finite fill the block's lse is a huge negative but finite number: the probabilities are well-defined, and the merge weight exp(lse_i - lse) underflows to exactly zero. Zero times NaN would still be NaN, so "the weight is zero anyway" does not save the -inf version. This case is common under causal masking: a rank's early chunk sees none of another rank's late chunk.</p>`,
+ r:"torchure/parallelism/context_parallel.py (_MASKED, _block_attention)"});
+
+Q({s:"cp", d:3, t:"open",
+ q:`<p>Under context parallel each rank computes a mean loss over its own tokens, multiplies it by <code>cp.loss_scale(count)</code>, and gradients are then averaged over the <code>dp_cp</code> axis. Derive the scale, and explain why the sync axis includes cp even though cp peers hold the same weights and read the same batch.</p>`,
+ rubric:[`Rank r has n_r valid labels and mean loss L_r. The row's mean is sum_r n_r L_r / N with N = sum_r n_r.`,
+         `The sync averages over the cp ranks: (1 / cp) sum_r (scale_r L_r). Setting that equal to the row mean gives scale_r = cp * n_r / N. N comes from one all_reduce of the counts.`,
+         `cp peers are data parallel over tokens: each rank's backward produces only the part of the gradient that flows from its own tokens' losses (plus what the ring's backward delivers), i.e. a partial sum. The full gradient is the combination over cp, hence <code>dp_cp</code>.`,
+         `Under FSDP the same reasoning makes the replicate axis <code>dp_replicate_cp</code>.`],
+ e:`<p>A test that the reasoning is right: collapsing the sync axis to <code>dp</code> made the trainer test's loss curve drift by 0.12 within six steps.</p>`,
+ r:"torchure/parallelism/context_parallel.py (loss_scale), torchure/train/trainer.py (sync_axis), tests/trainer.py"});
+
+Q({s:"cp", d:1, t:"mc",
+ q:`<p>The objective shifts labels on the <i>full</i> row and only then keeps this rank's tokens. What breaks if it sliced first and shifted after?</p>`,
+ o:[`A token's next-token target may live on another rank; shifting the local slice would pair the last token of each local chunk with the wrong target (or none).`,
+    `Nothing; the two orders are equivalent.`, `The loss would be counted twice.`,
+    `The labels would have the wrong dtype.`],
+ a:0,
+ e:`<p>With zigzag, a rank's tokens are not even contiguous, so "the next token" is frequently on a peer. Every cp rank reads the whole row anyway (the loader is keyed by dp coordinate), so the shift is free.</p>`,
+ r:"torchure/objectives/autoregressive.py"});
+
+Q({s:"cp", d:2, t:"num",
+ q:`<p>The ring's attention kernel stores an fp32 score matrix of S_local x S_local per head per ring step for backward. For <code>seq_len = 16384, cp = 2</code>, 16 heads, batch 1: how many GiB is one such matrix set (one layer, one ring step)?</p>`,
+ a:4.0, tol:0.05,
+ e:`<p>8192 x 8192 x 16 heads x 4 bytes = 4.29e9 bytes = 4.0 GiB. Times 2 ring steps times 28 layers is about 224 GiB if all of it were kept for backward, which is why the 16k config turns activation checkpointing on (one block's worth at a time). The flash kernel stores none of this, but returns the lse as a non-differentiable output, so using it needs a hand-written backward that the repo has not built.</p>`,
+ r:"torchure/parallelism/context_parallel.py (attention kernel note), configs/qwen3_dense_climbmix_cp_h100.json"});
+
+Q({s:"cp", d:3, t:"open",
+ q:`<p>The ring is built from an autograd Function, <code>_RingShift</code>, whose forward sends this rank's K/V to the next rank and returns what it received from the previous one. What is its backward, and why is that the correct gradient routing?</p>`,
+ rubric:[`Backward is a ring pass in the opposite direction: <code>ring_send_recv(grad, shift=-1)</code>.`,
+         `What this rank received in forward belongs to the previous rank (it is that rank's K/V, possibly after several hops). The gradient this rank computed with respect to it must go back to its owner.`,
+         `Sending my grad one step backwards while receiving the grad of what I sent forward gives every rank d(loss) / d(its own output of this op), which is what autograd needs. After cp - 1 hops unwound, each rank's K/V has collected the grads from every rank that attended to it.`],
+ e:`<p>The forward hop is asynchronous (the next block's K/V flies while the current block computes); the backward hop in the code is blocking.</p>`,
+ r:"torchure/parallelism/context_parallel.py (_RingShift)"});
+
+Q({s:"cp", d:3, t:"open",
+ q:`<p>Document masking under cp works by having the ring mask each K/V block by document, using documents found on the full row by <code>cp.set_documents(ids)</code>. The engine-level pipeline test then found wrong gradients (off by up to 1.7e-2) for <b>pp x cp x doc_mask x activation checkpointing</b>, while every one of those features passed in smaller combinations. Diagnose it and give the fix.</p>`,
+ rubric:[`CP keeps the documents of the <i>last</i> <code>set_documents</code> call as state.`,
+         `Activation checkpointing re-runs a block's forward, including the ring, inside its backward.`,
+         `Under pipeline parallel a stage's backward of microbatch i runs after the forward of a later microbatch (1F1B interleaves; GPipe runs all forwards first), so the re-run masks with another microbatch's documents.`,
+         `Fix: the pipeline's <code>before_backward</code> callback receives the microbatch the backward belongs to, and the trainer calls <code>cp.set_documents</code> on it (alongside FSDP's <code>prepare_backward</code>).`,
+         `Why smaller combinations pass: without checkpointing the ring is not re-run; without pp each backward directly follows its own forward; without doc_mask there is no per-batch state (positions and the causal mask depend only on indices).`],
+ e:`<p>The general lesson is about hidden per-batch state. Anything a forward leaves behind for its backward must either travel with the computation (as rope's cos / sin do: they are arguments captured by the checkpoint) or be restored when forwards and backwards stop being adjacent.</p>`,
+ r:"torchure/parallelism/context_parallel.py, torchure/parallelism/pipeline_parallel.py (step), torchure/train/trainer.py (_before_stage_backward)"});
+
+Q({s:"cp", d:3, t:"open",
+ q:`<p>The Kimi model's <code>cp_plan</code> raises: "kda is a recurrence along the sequence, not attention over a set of keys a ring can visit in any order". Explain why ring attention's structure does not transfer to a linear-attention recurrence, and sketch what a context-parallel scheme for it would have to look like instead.</p>`,
+ rubric:[`Softmax attention over disjoint key blocks is order-independent and merges exactly through the lse; the ring exploits that every rank can process blocks in a different order.`,
+         `A recurrence carries a state from chunk to chunk: chunk j's output depends on the state left by chunks before j, in order. There is no per-block result that can be merged after the fact.`,
+         `A scheme would need a contiguous layout and a sequential hand-off of the state from rank to rank (so ranks are not concurrently busy on the same layer), or a parallel-prefix / scan formulation where each rank computes its chunk's state transition and the transitions are composed.`,
+         `Either way the load-balance and overlap arguments for zigzag ring attention do not apply.`],
+ e:`<p>This is an open design problem in the repo, not something with a known answer in the notes; the rubric is what a reasonable answer should cover.</p>`,
+ r:"torchure/models/kimi_k31/kimi_k31.py (cp_plan), _kda_scan"});
+
+// ---------------------------------------------------------------- ep
+Q({s:"ep", d:2, t:"mc",
+ q:`<p>Expert parallel moves tokens to experts. In what order do the steps of one MoE layer's forward happen?</p>`,
+ o:[`all_gather of per-expert counts; all_to_all of rows grouped by expert; one grouped matmul over everyone's rows on the rank holding the experts; all_to_all of the outputs back in the order they left`,
+    `all_to_all of rows; all_gather of counts; grouped matmul; all_reduce of the outputs`,
+    `broadcast of expert weights; local matmul; all_reduce of outputs`,
+    `all_gather of all rows; local matmul over all experts; reduce_scatter`],
+ a:0,
+ e:`<p>Two all_to_alls per layer in forward and two in backward (the grads retrace the route), plus one host sync per layer, because the uneven split sizes have to be Python ints before the all_to_all can be issued.</p>`,
+ r:"torchure/parallelism/expert_parallel.py (module docstring)"});
+
+Q({s:"ep", d:3, t:"open",
+ q:`<p>The loss is the mean over all data ranks, and ep ranks are data ranks. Explain how the gradient of an <i>expert</i> weight ends up correctly scaled: what arrives from the dispatch, what <code>ep.sync()</code> does, and which axis DDP / FSDP then average over. Contrast with a dense weight.</p>`,
+ rubric:[`Dense weight: every rank has a copy and a gradient from its own batch; DDP / FSDP average over <code>dp</code>, which includes ep.`,
+         `Expert weight: it lives on one ep rank. The return trip of the dispatch's backward delivers the grads from every ep peer's tokens to that rank, as a SUM over the ep group.`,
+         `<code>ep.sync()</code> divides by ep to turn that sum into the mean over ep.`,
+         `DDP / FSDP then average only over the other copies of the same expert: <code>dp_expert</code>, the dp axes without ep. This is the <code>dim_of</code> / <code>replicate_dim_of</code> hook.`],
+ e:`<p>Getting this wrong is silent: the expert learning rate is off by a factor of ep, and training still "works".</p>`,
+ r:"torchure/parallelism/expert_parallel.py, torchure/train/trainer.py (_expert_axis)"});
+
+Q({s:"ep", d:2, t:"mc",
+ q:`<p>Router-bias load balancing runs once per optimizer step, and the per-expert loads are all_reduced (sum) over <code>dp</code> first. Why reduce them?</p>`,
+ o:[`So every rank applies the identical bias update; with local loads the replicated router biases would diverge across ranks.`,
+    `The loads are needed for logging only.`, `Experts with zero load must be re-initialized.`,
+    `It averages out the noise in the loads.`],
+ a:0,
+ e:`<p>The router bias is a replicated buffer updated outside the optimizer. Any replicated state updated from rank-local statistics drifts. Related detail: the load is only counted when grad is enabled, so an eval pass, or the no-grad first forward of a checkpointed block, does not pollute it.</p>`,
+ r:"torchure/train/trainer.py (_balance_experts), torchure/models/kimi_k31/kimi_k31.py (LatentMoE.forward)"});
+
+Q({s:"ep", d:2, t:"open",
+ q:`<p>The config validator still refuses <code>cp</code> or <code>pp</code> together with <code>ep</code>, but allows <code>tp x ep</code>, which needed no engine change. Explain both facts from the model's plans.</p>`,
+ rubric:[`The only MoE model (Kimi) has no cp plan (kda is a recurrence) and no pp plan (with attn_res a block reads every earlier block group's output, so a stage boundary would carry a list of activations).`,
+         `So cp x ep and pp x ep are refused because of the model, not because the engines conflict.`,
+         `Kimi's tp plan only shards the vocabulary (embedding / head): no regions, no sequence parallel. Every tp peer runs the identical dense forward, including its own identical expert dispatch, so ep works unchanged per tp coordinate.`],
+ e:`<p><code>tests/trainer.py</code> covers ddp and fsdp x tp x ep by resuming a ddp checkpoint and reproducing its loss curve.</p>`,
+ r:"torchure/config.py (validate), torchure/models/kimi_k31/kimi_k31.py"});
+
+// ---------------------------------------------------------------- pp
+Q({s:"pp", d:1, t:"num",
+ q:`<p>Both GPipe and 1F1B idle a stage for (p - 1) of every (m + p - 1) slots. With p = 4 stages and m = 6 microbatches, what is the bubble fraction, in percent?</p>`,
+ a:33.3, tol:0.2,
+ e:`<p>3 / 9 = 33.3%. More microbatches shrink it (m = 32 gives 8.6%), which is the tension with FSDP, where more microbatches cost more gathers. The repo has not measured the bubble on a gpu; <code>tests/pipeline_parallel.py --bubble</code> prints the cpu version.</p>`,
+ r:"torchure/parallelism/pipeline_parallel.py (module docstring)"});
+
+Q({s:"pp", d:2, t:"mc",
+ q:`<p>p = 4 stages, m = 8 microbatches. How many microbatches' activations does stage 0 hold at its peak under GPipe and under 1F1B?</p>`,
+ o:[`GPipe 8, 1F1B 4`, `GPipe 8, 1F1B 8`, `GPipe 4, 1F1B 1`, `GPipe 1, 1F1B 4`],
+ a:0,
+ e:`<p>GPipe runs every forward before any backward, so all m are alive. 1F1B starts a backward as soon as the first one reaches the stage, so at most (stages - stage) are alive: 4 for stage 0, 1 for the last stage. Same math, same gradients, same bubble; the difference is memory.</p>`,
+ r:"torchure/parallelism/pipeline_parallel.py (module docstring)"});
+
+Q({s:"pp", d:2, t:"mc",
+ q:`<p>In the 1F1B schedule a stage does <code>warmup = min(stages - stage - 1, m)</code> forwards before it starts alternating. What does the <i>last</i> stage's schedule look like for m = 4?</p>`,
+ o:[`F0 B0 F1 B1 F2 B2 F3 B3`, `F0 F1 F2 F3 B0 B1 B2 B3`, `F0 F1 B0 F2 B1 F3 B2 B3`, `B0 F0 B1 F1 B2 F2 B3 F3`],
+ a:0,
+ e:`<p>The last stage has warmup 0: each forward ends in the loss, so its backward can run immediately. Stage 0 of a 2-stage pipeline has warmup 1: F0 F1 B0 F2 B1 F3 B2 B3. The warmup count is exactly the number of forwards that must be in flight before the first gradient can arrive back.</p>`,
+ r:"torchure/parallelism/pipeline_parallel.py (PP.step)"});
+
+Q({s:"pp", d:3, t:"open",
+ q:`<p>Qwen3 ties the embedding and the head. Under pipeline parallel the embedding is on stage 0 and the head on the last stage. Describe how the tied weight is kept consistent: where it lives, what <code>pp.sync()</code> does, why the two copies stay equal, and how the global gradient norm avoids double counting.</p>`,
+ rubric:[`The weight is kept on both end stages (two copies of one logical parameter).`,
+         `Each end computes only its own part of the gradient: the embedding lookups on stage 0, the head / loss on the last stage. <code>pp.sync()</code> swaps the two partial grads between the ends and adds them, after the data-parallel sync.`,
+         `Both ends then hold the same total gradient and apply the same optimizer update from the same state, so the copies stay equal (floating-point addition is commutative, so the sum is bitwise the same on both ends). <code>finish_init</code> copies stage 0's weight to the last stage once.`,
+         `Norm: every other parameter lives on exactly one stage, so squared norms are summed over pp. The tied weight is on two; <code>counts(param)</code> returns False on the non-first end so it is counted once (it is still clipped on both).`],
+ e:`<p>An untied model (OLMo3, Llama3 by default) shares nothing across stages and the tied list is empty.</p>`,
+ r:"torchure/parallelism/pipeline_parallel.py (sync, counts), torchure/core/grad_helper.py"});
+
+Q({s:"pp", d:2, t:"mc",
+ q:`<p>A pipeline stage hands the next one its residual stream. With micro batch 4, <code>seq_len = 4096</code>, <code>cp = 2</code>, <code>tp = 2</code> and sequence parallel along seq, what (batch, seq) does the wire carry?</p>`,
+ o:[`(4, 1024)`, `(4, 4096)`, `(4, 2048)`, `(2, 2048)`],
+ a:0,
+ e:`<p>A cp rank holds 1/cp of each row (2048), and sequence parallel shards what is left between regions by tp (1024). With <code>sp_dim: "batch"</code> it would be (2, 2048). The receiving stage has to know this shape before it receives, which is why the trainer passes the pipeline a <code>wire_shape</code> function.</p>`,
+ r:"torchure/train/trainer.py (_wire_shape)"});
+
+Q({s:"pp", d:2, t:"mc",
+ q:`<p>The looped model's <code>self.blocks</code> is [prelude, core, coda, coda] and the core runs 2 layers x 2 loops, so the plan passes <code>costs = [1, 4, 1, 1]</code>. How does pp = 2 cut it?</p>`,
+ o:[`[prelude, core] | [coda, coda], costs 5 and 2`, `[prelude, core, coda] | [coda], costs 6 and 1`,
+    `[prelude] | [core, coda, coda], costs 1 and 6`, `[prelude, core] | [coda, coda], costs 2 and 2`],
+ a:0,
+ e:`<p>The cut minimizes the most expensive stage, then how uneven the stages are. Cutting by block count would give the same split here by luck; with pp = 3 a count-based cut would put the core with a neighbour, while the cost-based cut isolates it. Every rank must compute the identical cut, so the algorithm is deterministic.</p>`,
+ r:"torchure/parallelism/pipeline_parallel.py (stage_blocks, _balanced_cuts), torchure/models/looped/looped.py"});
+
+Q({s:"pp", d:3, t:"open",
+ q:`<p>A checkpoint saved with pp = 2 can be resumed with pp = 3, or with no pipeline at all. Model weights are easy; optimizer state needed a format change. Explain both halves.</p>`,
+ rubric:[`A stage replaces what it does not hold with Identity modules <i>in place</i>, so names and indices are unchanged and a stage's state_dict is a subset of the full model's. A loader can look each tensor up in whichever saved part holds it.`,
+         `Optimizer state_dicts key per-parameter state by position in the parameter groups. Positions differ between stages (and from the full model), so position cannot be used across layouts.`,
+         `The save now records every state_dict name of each parameter (<code>param_names</code>; a tied weight has two); the load matches by name, then rebuilds param_groups in the current optimizer's own positions with the saved hyperparameters.`,
+         `Consequences: older pp checkpoints (no names) only resume onto their own stage count; the tied weight is found under either alias; within a part, the usual box-overlap resharding still applies, so pp and fsdp / tp layout can change at once.`],
+ e:`<p>The dataloader, rng and prefetcher state are per dp coordinate and written by the pp coordinate-0 peer, so they are unaffected by the stage count.</p>`,
+ r:"torchure/checkpoint/checkpointer.py (load_model, load_optimizer, _param_names)"});
+
+Q({s:"pp", d:2, t:"open",
+ q:`<p>The validator allows pipeline parallel only with the AR objective. What specifically would go wrong with the masked-diffusion objective as the trainer is written?</p>`,
+ rubric:[`The objective draws the noise (which tokens are masked) and feeds the <i>noised</i> ids to the model.`,
+         `Under pp only the last stage runs the objective; stage 0 embeds <code>batch["input_ids"]</code> directly, i.e. the clean ids.`,
+         `So the first stage would embed un-noised tokens while the last stage computes a loss against a noising that never reached the model's input.`,
+         `A fix would have every stage derive the same noised ids (pp peers do share an rng stream), which the stage forward does not do today.`],
+ e:`<p>The validator's message says the same thing in one line: the first and last stage would each need the same noised inputs.</p>`,
+ r:"torchure/config.py (validate), torchure/train/trainer.py (_stage_forward)"});
+
+// ---------------------------------------------------------------- ckpt
+Q({s:"ckpt", d:2, t:"mc",
+ q:`<p>A 10-row parameter was saved under <code>dp_shard = 4</code> (padded shards of 3 rows) and is loaded under <code>dp_shard = 2</code>. Which saved shard files does rank 1 of the new run read from for this parameter?</p>`,
+ o:[`shards 1, 2 and 3`, `shards 2 and 3`, `shard 1 only`, `all four`],
+ a:0,
+ e:`<p>Saved boxes are rows [0,3), [3,6), [6,9), [9,10). New rank 1 wants [5,10), which overlaps the last row of shard 1, all of shard 2 and the one real row of shard 3. Every saved piece is a box of the full tensor, so any grid loads onto any other by copying overlaps; files are mmapped, so only those byte ranges are read and no rank materializes the full tensor.</p>`,
+ r:"torchure/checkpoint/checkpointer.py (_read, _box), torchure/core/placement.py (padded_chunk)"});
+
+Q({s:"ckpt", d:2, t:"mc",
+ q:`<p>A step's checkpoint is complete when every rank's <code>.done{rank}of{world}</code> marker exists. The original plan was a barrier followed by one marker from rank 0. Why was that dropped?</p>`,
+ o:[`Saves are asynchronous: a background thread writes the files, and a thread other than the training loop cannot safely issue a collective.`,
+    `Barriers are slow on NCCL.`, `Rank 0 may not have write access.`, `Markers are easier to delete.`],
+ a:0,
+ e:`<p>A collective from the writer thread would interleave with the training thread's collectives on the same groups and break their pairing. Per-rank markers need no communication; <code>latest()</code> simply skips a step some rank did not finish. Each rank writes its marker after its last file, so a crash mid-save leaves an incomplete, ignored step.</p>`,
+ r:"torchure/checkpoint/checkpointer.py (module docstring), notes/ROADMAP.md phase 3"});
+
+Q({s:"ckpt", d:2, t:"mc",
+ q:`<p>The CUDA prefetcher always holds one batch the loop has not consumed. What did resume do wrong before that batch was saved in the checkpoint?</p>`,
+ o:[`It skipped one batch: the dataloader's saved position was already past the held batch, which was then lost.`,
+    `It replayed one batch twice.`, `It loaded the batch on the wrong device.`, `Nothing; the loader state already covered it.`],
+ a:0,
+ e:`<p>The loader's own state is one batch ahead of training. The checkpoint now stores the held batch per dp coordinate and resume hands it back first, so the resumed run sees every batch exactly once; the trainer and SIGTERM tests rely on this to compare loss curves exactly.</p>`,
+ r:"torchure/dataloader/prefetcher.py, torchure/train/trainer.py (checkpoint, _resume)"});
+
+Q({s:"ckpt", d:2, t:"mc",
+ q:`<p>How does the checkpointer decide which optimizer state tensors are sharded with their parameter?</p>`,
+ o:[`A state tensor with the same shape as the parameter (Adam's exp_avg, exp_avg_sq) follows the parameter's sharding; anything else (the step counter) is replicated.`,
+    `Every state tensor is sharded along dim 0.`, `Optimizer state is never sharded; it is saved from rank 0.`,
+    `It reads the optimizer class and uses a hard-coded list of keys.`],
+ a:0,
+ e:`<p>The rule is by shape, so it works for any optimizer whose per-parameter state mirrors the parameter. On load, state saved unsharded is recognized as following its parameter if it has the parameter's full shape.</p>`,
+ r:"torchure/checkpoint/checkpointer.py (save_optimizer, _read_param_state)"});
+
+Q({s:"ckpt", d:3, t:"open",
+ q:`<p>SIGTERM arrives at one rank of a 16-rank job. Describe the trainer's protocol so that every rank checkpoints the <i>same</i> step and exits cleanly. Cover: where the flag is checked, why a collective is needed, why it is not checked every step by default, and what the 5-second window is for.</p>`,
+ rubric:[`The handler only sets a flag. At a stop check each rank contributes the flag to an <code>all_reduce(max)</code>, axis by axis, so the maximum reaches every rank: they vote and all see "stop" at the same step.`,
+         `Without the vote, the signalled rank would stop and its peers would block forever in their next collective (or checkpoint a different step).`,
+         `The check costs a host sync (<code>.item()</code>), so it runs every <code>stop_check_every</code> steps, by default at the log points where the loop syncs anyway. Worst case latency is that many steps, which has to fit inside the launcher's grace period before SIGKILL.`,
+         `One kill often arrives twice (directly, and forwarded by torchrun). A repeat within 5 s counts as the same request; a later second SIGTERM restores the default handler and kills immediately.`],
+ e:`<p><code>tests/sigterm.py</code> signals rank 1 only and requires both ranks to exit 0 on the same step with a complete checkpoint, then requires the resumed run to reproduce the uninterrupted loss curve.</p>`,
+ r:"torchure/train/trainer.py (_on_sigterm, _stop_requested), tests/sigterm.py"});
+
+Q({s:"ckpt", d:2, t:"mc",
+ q:`<p><code>resume_dataloader: false</code> (needed when the number of data ranks changes) used to rebuild the loader with the same seed at epoch 0. What was wrong, and what does it do now?</p>`,
+ o:[`The run replayed its own data from the start; it now reseeds with seed + step, a fresh order that can still overlap what was already seen.`,
+    `It crashed; it now skips the data it has seen exactly.`, `It reused rank 0's data on every rank; it now offsets by rank.`,
+    `Nothing was wrong.`],
+ a:0,
+ e:`<p>The notes call the real fix a mesh-independent loader position. Until then: model and optimizer state reshard onto any mesh, but the per-dp-rank loader state only restores when the number of data ranks is unchanged (ddp to fsdp, adding tp / cp / pp).</p>`,
+ r:"notes/ROADMAP.md (correctness debt), torchure/train/trainer.py (_resume)"});
+
+Q({s:"ckpt", d:3, t:"open",
+ q:`<p>Which rank writes what? For a mesh <code>pp=2, dp_shard=2, cp=2, tp=2</code> under FSDP with vocab-parallel tp, state which ranks write (a) model / optimizer shards, (b) rng, dataloader and prefetcher state, and give the rule behind each.</p>`,
+ rubric:[`(a) One rank per distinct shard: the rank at coordinate 0 on every axis the state is <i>replicated</i> over. Here state is sharded over dp_shard and tp and replicated over cp, so the cp = 0 ranks write; pp is not in the rule because every stage writes its own part (<code>pp{stage}_</code> files). That is 2 x 2 x 2 = 8 writers.`,
+         `(b) These are one file per dp coordinate, and tp / cp / pp peers hold identical copies, so only coordinate 0 on pp, cp and tp writes: 2 writers.`,
+         `Rule: write each distinct piece of state exactly once; a replica axis contributes a designated writer, a shard axis contributes one writer per coordinate.`],
+ e:`<p>The designated-writer rule is also why tp replicas are re-synced before a save: only coordinate 0's copy survives.</p>`,
+ r:"torchure/train/trainer.py (_writes_model_state, _writes_dp_state)"});
+
+// ---------------------------------------------------------------- num
+Q({s:"num", d:1, t:"num",
+ q:`<p>How large are the full logits for one microbatch at B = 2, S = 4096 with Qwen3's 151,936-token vocabulary, in bf16? Answer in GB (1e9 bytes).</p>`,
+ a:2.49, tol:0.03,
+ e:`<p>8192 rows x 151,936 x 2 bytes = 2.49 GB, before F.cross_entropy upcasts to fp32 (another 4.98 GB). This is the largest activation in the step, and the reason for the chunked fused linear + cross-entropy: nothing logits-sized outlives a chunk. Measured effect: +3.5% tok/s and 20% less peak memory.</p>`,
+ r:"torchure/loss/fused_linear_ce.py (module docstring), notes/CHANGES.md #5"});
+
+Q({s:"num", d:2, t:"mc",
+ q:`<p>The fused loss computes <code>grad_hidden</code> and <code>grad_W</code> in its <i>forward</i> and its backward only scales stashed tensors. What property of cross-entropy makes this possible, and what does it cost?</p>`,
+ o:[`d(loss)/d(logits) = softmax - onehot is available in closed form from quantities the forward already computes; the cost is that backward can run only once (the stashed grads are scaled in place and dropped), so <code>retain_graph</code> does not work through the op.`,
+    `Cross-entropy is linear in the logits; there is no cost.`,
+    `The gradient is constant; the cost is extra memory.`,
+    `It requires fp64.`],
+ a:0,
+ e:`<p>Scaling in place matters because grad_W is a full fp32 (V, D) tensor; a copy would double it. The op raises a clear error on a second backward.</p>`,
+ r:"torchure/loss/fused_linear_ce.py (_scaled_grads)"});
+
+Q({s:"num", d:3, t:"open",
+ q:`<p>Inside the fused loss the softmax is written straight in the activation dtype (bf16), but the entry at the target index is computed in fp32 and rounded once. Why does the target entry get special treatment?</p>`,
+ rubric:[`The gradient at the target is p_target - 1. For a confident prediction p_target is close to 1 and the gradient is a small negative number.`,
+         `Computing p_target in bf16 first (8 bits of precision, spacing about 0.004 just below 1) and then subtracting 1 loses the difference entirely: catastrophic cancellation. Every confident token would get a zero or badly quantized gradient at its target.`,
+         `Computing exp(target - lse) - 1 in fp32 and rounding the <i>result</i> to bf16 keeps its leading bits: bf16 represents small numbers with full relative precision.`,
+         `The non-target entries are small positive probabilities, which bf16 represents fine directly.`],
+ e:`<p>A general rule this illustrates: round after subtraction, not before, whenever the result is much smaller than the operands.</p>`,
+ r:"torchure/loss/fused_linear_ce.py (_chunk_fwd)"});
+
+Q({s:"num", d:3, t:"open",
+ q:`<p>DEV_LOG 7/27: the RMSNorm weights were bf16 <i>parameters</i>, and "AdamW's updates rounded to nothing and the gains never moved". Explain quantitatively, for a gain initialized at 1.0 and lr = 3e-4, and say what the fix has to be.</p>`,
+ rubric:[`bf16 has an 8-bit significand. In [1, 2) representable values are 2^-7 = 0.0078 apart (just below 1.0: 2^-8 = 0.0039).`,
+         `An Adam step changes the weight by about lr = 3e-4 (the normalized update is of order 1). That is more than ten times smaller than half the spacing, so 1.0 - 3e-4 rounds back to 1.0. Every step.`,
+         `It is not a slow drift: the weight is bit-for-bit unchanged, while the loss still goes down through the other parameters, so nothing looks broken.`,
+         `Fix: master weights and optimizer state in fp32; cast (or autocast) for compute. FSDP does exactly this: fp32 sharded masters, bf16 gathered buffers.`],
+ e:`<p>The roadmap notes that the early benchmark numbers were all measured with the gains frozen this way.</p>`,
+ r:"notes/DEV_LOG.md, notes/ROADMAP.md (correctness debt), torchure/parallelism/fsdp2.py"});
+
+Q({s:"num", d:2, t:"mc",
+ q:`<p><code>nn.Embedding</code> is not autocast. Before <code>to_compute_dtype</code>, what was the consequence under DDP versus FSDP?</p>`,
+ o:[`Under DDP (fp32 weights) the embedding output, and so the whole residual stream and everything saved for backward on it, ran in fp32; under FSDP (bf16 gathered weights) it ran in bf16. The two trained different numerics.`,
+    `Under FSDP the embedding was fp32 and under DDP bf16.`, `Both ran in fp32.`, `Both ran in bf16.`],
+ a:0,
+ e:`<p>Casting the embedding output to the autocast dtype makes both layouts train the same numerics and cuts elementwise time and activation memory on DDP. It also means DDP loss curves differ slightly from older DDP runs.</p>`,
+ r:"torchure/models/layers.py (to_compute_dtype), notes/CHANGES.md round 3"});
+
+Q({s:"num", d:3, t:"open",
+ q:`<p>Two runs (a single-process reference and a distributed one) have per-step gradients that agree to 1e-5 on every element. After three AdamW steps at lr = 1e-2, one element of one trained weight differs by 1.3e-2. Is this a bug? Explain the mechanism, and describe a test design that separates this effect from a real error.</p>`,
+ rubric:[`Adam's update is lr * m / (sqrt(v) + eps). On the first step an element receives a nonzero gradient, that is lr * sign(g) regardless of |g|.`,
+         `If the true gradient of that element is near zero (say 1e-6) and the two runs differ by floating-point noise of the same size, they can disagree on the sign and move the weight by lr in opposite directions: a difference of up to 2 lr from noise alone.`,
+         `So it is not evidence of a bug by itself. Evidence against a bug: the one-step gradients match tightly; losses and global norms match; repeating with SGD (update proportional to g) makes the trained weights agree tightly.`,
+         `Test design: check gradients tightly on one step; check trained weights loosely, and leave out elements whose reference gradient never rose above the noise floor. That is what <code>tests/context_parallel.py</code> does.`],
+ e:`<p>This happened: an OLMo3 embedding row first touched in the last step, reference gradient -2e-6, distributed gradient +8e-6, trained weight off by 1.27e-2. With SGD the same scenario matched to 2e-5.</p>`,
+ r:"tests/context_parallel.py (check_training)"});
+
+// ---------------------------------------------------------------- perf
+Q({s:"perf", d:2, t:"num",
+ q:`<p>The notes compute MFU from <code>6N + 12 L H head_dim seq</code> FLOPs per token. For Qwen3-0.6B (N = 574M, L = 28, H = 16, head_dim = 128, seq = 4096), at 245.5k tok/s on 4 H100s rated 835 TFLOP/s each, what is the MFU in percent?</p>`,
+ a:46.0, tol:0.4,
+ e:`<p>6N = 3.44e9. Attention term: 12 x 28 x 16 x 128 x 4096 = 2.82e9. Total 6.26e9 FLOPs/token. 245.5e3 x 6.26e9 = 1.537e15 FLOP/s, over 3.34e15 available: 46.0%. (One table in the notes uses 6.39e9 FLOPs/token for the same model and reports 47.0%; the two notes disagree on the per-token figure, which is worth knowing before quoting either.)</p>`,
+ r:"notes/TP_H100.md, notes/TORCHTITAN_COMPARE.md"});
+
+Q({s:"perf", d:2, t:"mc",
+ q:`<p>With <code>doc_mask: true</code> the 0.6B FSDP run goes from 246k to 276k tok/s. Why should the MFU computed from that number not be quoted as-is?</p>`,
+ o:[`The FLOP model counts full causal attention, but document masking skips attention between packed documents, so the model did less work per token than it is credited with.`,
+    `Document masking uses fp32 attention.`, `The tokens per second are measured differently.`,
+    `It should be quoted; MFU does not depend on the workload.`],
+ a:0,
+ e:`<p>MFU is achieved FLOPs over available FLOPs. If the numerator is a formula rather than a count, anything that changes the real work without changing the formula inflates (or deflates) it. The README says the masked numbers "read a little high" for this reason. It also changes what the model learns, so loss curves are not comparable with causal runs.</p>`,
+ r:"README.md (Performance), notes/TORCHTITAN_COMPARE.md"});
+
+Q({s:"perf", d:2, t:"mc",
+ q:`<p>Swapping only the torch wheel from CUDA 12.8 to CUDA 13.0 (same torch 2.10) took 0.6B DDP from 195.9k to 239.2k tok/s. Which pair of observations in the notes supports "it is the kernel libraries, not the framework"?</p>`,
+ o:[`Five torch versions on the same CUDA major gave the same throughput, and nanochat (which runs attention through FA3, not cuDNN's SDPA) gained only 0.5% from the same swap.`,
+    `torchtitan got slower on CUDA 13, and the loss changed.`,
+    `The gain disappeared with compile off, and with a smaller batch.`,
+    `The 4B model gained more than the 0.6B model.`],
+ a:0,
+ e:`<p>The 4B model gained less (+9%): its time is in large GEMMs that the older cuBLAS already ran well. The lesson for benchmarking: pin and record the CUDA build, not only the framework version.</p>`,
+ r:"notes/TORCHTITAN_COMPARE.md"});
+
+Q({s:"perf", d:2, t:"open",
+ q:`<p>CHANGES.md's "benchmark discipline" came out of discovering that throughput decays 2-3% over a run. What was happening physically, and what three rules followed for comparing two configurations?</p>`,
+ rubric:[`The cards were software power-capped from step 0 and clocks dropped (1665 to 1590 MHz) as they heated from 70 to 79 C: short early runs measure boost-clock numbers.`,
+         `Rule: compare over a fixed step window past warmup, and record which window.`,
+         `Rule: do not compare across boxes or GPU models.`,
+         `Rule: interleave A/B/A/B (or warm up first); back-to-back blocks inherit each other's thermal state.`,
+         `Corollary: part of the 8-GPU scaling gap is thermal, not communication, so measure a 1-GPU run of the same duration under the same box load before blaming all-reduce.`],
+ e:`<p>Run-to-run noise measured with interleaving was 0.1-0.2%, well under the effects being reported.</p>`,
+ r:"notes/CHANGES.md (drift, consequences), notes/FSDP2_H100.md"});
+
+Q({s:"perf", d:1, t:"num",
+ q:`<p>One A40 runs the 0.6B model at 13.3k tok/s; eight under DDP reach 73.5k. What is the scaling efficiency, in percent?</p>`,
+ a:69.1, tol:0.6,
+ e:`<p>73.5 / (8 x 13.3) = 69.1%. On that PCIe-only box the overlap trace showed 65-83% of gradient comm hidden behind backward and the rest exposed; 4x H100 NVL reached 92% for the same model.</p>`,
+ r:"readme_old.md (single node table), notes/DDP.md"});
+
+Q({s:"perf", d:2, t:"mc",
+ q:`<p>Per-block <code>torch.compile</code> gave +47% on one GPU; compiling the whole model as one graph was slightly <i>slower</i> and was rejected. Beyond speed, why is per-block the right granularity for this stack?</p>`,
+ o:[`One graph is captured and reused for all identical blocks (fast warmup), and the block boundary is where FSDP's hooks, activation checkpointing and pipeline stage cuts sit, so those stay outside compiled code.`,
+    `Whole-model compile does not support bf16.`, `Per-block compile uses less GPU memory.`,
+    `Whole-model compile cannot be distributed.`],
+ a:0,
+ e:`<p>This is roadmap principle 4: <code>model.blocks</code> is the unit of compile, FSDP wrapping, activation checkpointing and pipeline splitting. The trainer compiles <code>block.forward</code>, not the module, because <code>module.compile()</code> would also trace FSDP's hooks.</p>`,
+ r:"notes/CHANGES.md (#2, not adopted), notes/ROADMAP.md (principles), torchure/train/trainer.py (_compile)"});
+
+Q({s:"perf", d:2, t:"mc",
+ q:`<p><code>train.py</code> sets <code>NCCL_P2P_LEVEL=SYS</code> by default. What problem does that address?</p>`,
+ o:[`On some PCIe boxes NCCL's default policy falls back to slow shared-memory transport across the host bridge; allowing peer-to-peer there measured 8.4x the all_reduce bandwidth on the 8x A40 node.`,
+    `It enables NVLink.`, `It makes NCCL deterministic.`, `It disables InfiniBand.`],
+ a:0,
+ e:`<p>A reminder that "the collective is slow" can be a transport-selection problem, not an algorithm problem. Check what path the bytes take before tuning buckets.</p>`,
+ r:"torchure/train/train.py, notes/DDP.md"});
+
+Q({s:"perf", d:3, t:"open",
+ q:`<p>On 16 H100s, FSDP at micro batch 4 runs at 30.9% MFU, below DDP's 36.7%, but at micro batch 12 it reaches 41.9%, the best number in the table. Meanwhile at 4B on 8 GPUs FSDP beats DDP outright (47.3% vs 33.4%). Give one coherent explanation for all three facts.</p>`,
+ rubric:[`FSDP's communication per microbatch (two rounds of weight all-gathers, one of grad reduce-scatters) is roughly fixed in the model size and independent of the microbatch size; compute scales with the microbatch.`,
+         `Small microbatch on many ranks: comm dominates and FSDP loses to DDP, whose single all-reduce is per optimizer step.`,
+         `Larger microbatch: the fixed comm is amortized, and FSDP's lower memory is what allows the larger microbatch in the first place (DDP has no micro batch 12 entry).`,
+         `At 4B, DDP only fits micro batch 1, where per-step overheads are worst; FSDP's sharded state frees memory for micro batch 3. The comparison is between each layout's best feasible configuration, not the same configuration.`],
+ e:`<p>The general point: memory savings convert into throughput when memory was the thing limiting batch size.</p>`,
+ r:"readme_old.md (2x8 H100 SXM tables), notes/FSDP2_H100.md"});
+
+// ---------------------------------------------------------------- data
+Q({s:"data", d:2, t:"mc",
+ q:`<p>A mix script's <code>weights(step, total_steps)</code> "must be a pure function of its arguments". What goes wrong if it reads the wall clock or a random number?</p>`,
+ o:[`Every rank calls it independently, and a resume calls it again; any other input gives different ranks (or the resumed run) different mixes, so the per-step row counts no longer add up to the global batch and ranks desynchronize.`,
+    `It would be slow.`, `The weights would not sum to one.`, `Nothing, as long as it is seeded.`],
+ a:0,
+ e:`<p>There is no coordinator handing out batches: each dp rank derives its share of each step deterministically from (step, rank, seed). Determinism is what replaces communication.</p>`,
+ r:"torchure/dataloader/mixture.py (module docstring)"});
+
+Q({s:"data", d:2, t:"open",
+ q:`<p>Each step, source k gets <code>weight_k x global_batch_size</code> rows, rounded by largest remainder, with the rounding error carried to the next step as a per-source credit. With a global batch of 32 and a source at weight 0.001, what happens without the carry, and what happens with it?</p>`,
+ rubric:[`0.001 x 32 = 0.032 rows per step. Rounded independently each step, that is 0 rows forever: the source is silently dropped.`,
+         `With the carry, the credit accumulates 0.032 per step and the source gets one row roughly every 31 steps, so its long-run share is exactly its weight.`,
+         `Largest remainder keeps each step's counts summing to exactly the global batch, which every rank must agree on.`],
+ e:`<p>The credit is part of the loader's state, so it is checkpointed and a resume continues the same schedule.</p>`,
+ r:"torchure/dataloader/mixture.py, notes/DATA_MIXING.md"});
+
+Q({s:"data", d:2, t:"mc",
+ q:`<p>The dataloader is constructed with <code>(mesh.coordinate("dp"), dp_size)</code>. On a mesh with pp, cp and tp axes as well, which ranks read identical batches, and why is that required?</p>`,
+ o:[`All ranks sharing a dp coordinate (pp, cp and tp peers). cp peers each keep their tokens of the same rows, tp peers need identical activations, and every pipeline stage derives positions (and the last stage the labels) from the same ids.`,
+    `No two ranks read the same batch.`, `Only tp peers; cp and pp peers read different data.`,
+    `All ranks read the same batch.`],
+ a:0,
+ e:`<p>Under expert parallel the derived <code>dp</code> axis includes ep: ep ranks are data ranks. So the number of distinct data streams is dp_replicate x dp_shard x ep, which is also what a resume needs to match to restore loader state.</p>`,
+ r:"torchure/train/trainer.py (_build_dataloader), torchure/core/mesh.py (build_mesh)"});
+
+// ---------------------------------------------------------------- sys
+Q({s:"sys", d:2, t:"open",
+ q:`<p>The trainer applies the engines in a fixed order: pp keeps this stage's layers, tp cuts features, cp hooks attention, ep cuts expert banks, then FSDP shards what is left (or DDP replicates it), then compile. Justify the position of pp (first), FSDP (last among the sharders) and compile (last).</p>`,
+ rubric:[`pp first: it decides which modules exist on this rank at all; every later engine should only see (and allocate) the stage's own modules. On a meta model the other stages' layers never get storage.`,
+         `FSDP last: it is the generic one. It shards along dim 0 whatever tensors the model-aware engines left on the rank, so tp's and ep's shards are themselves sharded over dp_shard. The reverse order would have tp slicing tensors FSDP had already split.`,
+         `compile last: hooks (FSDP's, tp's regions, cp's replaced attention method) must be in place and must stay outside compiled code; the trainer compiles <code>block.forward</code> for that reason.`],
+ e:`<p>The roadmap calls this order "a doc-worthy invariant".</p>`,
+ r:"torchure/train/trainer.py (_build_model), notes/ROADMAP.md phase 8"});
+
+Q({s:"sys", d:3, t:"open",
+ q:`<p><code>tests/trainer.py</code> checks every layout by resuming a 2-rank DDP checkpoint on that layout's mesh and requiring the logged loss curve (4 decimals) to match. (a) Why this design instead of comparing runs from scratch? (b) Name two classes of bug it can miss that the engine-level tests catch, and one it catches that they cannot.</p>`,
+ rubric:[`(a) Sharded layouts initialize per shard (meta init), so from-scratch runs start from different weights by design. A reshardable checkpoint gives every layout bit-identical starting state, data position and rng.`,
+         `(b) Misses: errors below the logged precision or confined to parameters with little effect on the loss over a few steps; anything in a combination the scenarios do not include. The pp x cp x doc_mask x activation-checkpointing bug was real and passed the trainer test until a scenario with all four was added.`,
+         `(b) Misses: which parameter is wrong. A grad-by-grad test localizes the fault; a loss curve only says "something".`,
+         `(b) Catches: wiring in the trainer itself: build order, which axis grads sync and losses average over, the objective's tp / cp hooks, dataloader keying, checkpoint resharding, eval. Engine tests wire these by hand and can be right while the trainer is wrong.`],
+ e:`<p>The two levels are complements. The engine tests proved the FSDP prefetch fix matters (reverting it fails them); the trainer test proved the sync-axis choice matters (collapsing it shifts the curve by 0.12).</p>`,
+ r:"tests/trainer.py, tests/pipeline_parallel.py, tests/context_parallel.py"});
+
+Q({s:"sys", d:3, t:"open",
+ q:`<p>Open problem from the notes: under fsdp 2 x tp 2 at 4B with <code>tp.overlap: collective_matmul</code>, training hangs with no error, twice. The notes' guess is "tp ring p2p and fsdp prefetch all_gathers enqueued in different orders across ranks". Explain why an ordering difference between two <i>different</i> process groups can deadlock, why it might appear only at 4B, and how you would confirm or rule out the hypothesis.</p>`,
+ rubric:[`Each rank executes one sequence of communication calls. If rank A blocks in a tp-group op that needs rank B, while B is blocked in a dp_shard-group op that (transitively) needs A, there is a cycle even though each group's own ordering is consistent.`,
+         `Async launches make the order data- and timing-dependent: a prefetch all-gather is launched from a hook, and the ring's p2p from inside a chunked matmul loop. Whether one is enqueued before the other can differ between ranks.`,
+         `Why 4B: larger tensors change timing and may change the transport's protocol (eager vs rendezvous for p2p, more chunks in the ring), so an ordering that happens to work at 0.6B stops working.`,
+         `Tests: set fsdp prefetch to 0 (or reshard_after_forward off) and see if the hang disappears; make the ring blocking; dump per-rank stacks at the hang (py-spy) to see which op each rank is in; enable NCCL debug / trace buffers; try the same layout on gloo with large tensors.`,
+         `Fix direction if confirmed: a single per-rank communication order (wait for outstanding prefetches before entering the ring), or a dedicated comm stream / thread so the two cannot block each other.`],
+ e:`<p>This is unresolved in the repo. A good answer is a debugging plan, not a claim about the cause.</p>`,
+ r:"notes/TP_H100.md, notes/ROADMAP.md (correctness debt)"});
+
+Q({s:"sys", d:2, t:"open",
+ q:`<p>The in-training eval (<code>Trainer.evaluate</code>) seeds the rng before the pass and restores the previous state after it, and under FSDP calls <code>reshard()</code> at the end. Explain what each of those prevents, and how the test demonstrates the first.</p>`,
+ rubric:[`Seeding: an objective that draws noise (masked diffusion) sees the same noise at every eval, so val loss is comparable across steps. The seed is per dp coordinate so cp peers draw the same noise for a row.`,
+         `Restoring: training's random stream is exactly what it would have been without the eval, so turning eval on does not change the training run.`,
+         `Reshard: a no-grad forward leaves the root unit gathered (no backward comes to reshard it); a checkpoint right after would find parameters pointing at gathered buffers.`,
+         `Test: the same config with eval on and off must log identical training losses, for AR and for masked diffusion; removing the restore makes the diffusion curves diverge from the first step after an eval.`],
+ e:`<p>MoE load counters are a third piece of state an eval must not touch; they are only updated when grad is enabled.</p>`,
+ r:"torchure/train/trainer.py (evaluate), tests/trainer.py"});
+
+Q({s:"sys", d:3, t:"open",
+ q:`<p>A tensor-parallel run matches the single-process reference for the first few hundred steps, then the loss slowly separates. Gradients checked on step 0 matched to 1e-6. List the candidate causes this stack makes possible, ordered by how you would test them.</p>`,
+ rubric:[`Replica drift: tp-replicated parameters diverging between peers from nondeterministic kernels. Test: compare a replicated parameter across tp peers (or call <code>tp.resync</code> and read the reported drift).`,
+         `Something that only acts over time: weight decay or the optimizer applied to a parameter that should be excluded or is counted twice; the clip norm computed with the wrong sharding so clipping engages differently once norms grow.`,
+         `State outside the optimizer updated from rank-local statistics (MoE router biases) without a reduction.`,
+         `Data: peers not reading identical batches after some point (an epoch boundary, a mix schedule switch, a resume).`,
+         `Precision: bf16 reduce or bf16 parameters accumulating rounding; rerun in fp32 on cpu, where the test suite expects near-exact agreement.`,
+         `Not a cause: step-0 gradients being right rules out the static wiring (which collectives, which slices), so start with things that have memory.`],
+ e:`<p>The structure of the answer matters more than the list: a slow separation points to accumulated state, so enumerate every piece of state a rank holds that is not provably identical or provably reduced.</p>`,
+ r:"torchure/parallelism/tensor_parallel.py, torchure/core/grad_helper.py, notes/ROADMAP.md (correctness debt)"});
+
+Q({s:"sys", d:2, t:"mc",
+ q:`<p>Context and pipeline parallel are described everywhere in the notes as "verified on cpu / gloo only". Which statement about what that does and does not establish is correct?</p>`,
+ o:[`It establishes that the math and the collective sequences are right in fp32; it says nothing about bf16 behaviour, real concurrency over NCCL, memory, or throughput, and the roadmap's exit criteria that need hardware remain open.`,
+    `It establishes correctness on any backend, since gloo and NCCL implement the same API.`,
+    `It establishes nothing; cpu tests are unrelated to gpu behaviour.`,
+    `It establishes performance, because relative timings carry over.`],
+ a:0,
+ e:`<p>The roadmap's own principle is "gloo/cpu first, nccl second". What is still owed: a seq 16k cp run that OOMs without cp, pp's measured bubble against (p - 1) / (m + p - 1), and a first look at bf16 through the ring's fp32 scores and the async ring hop over NCCL.</p>`,
+ r:"notes/ROADMAP.md (phases 5, 7, 8), notes/CHANGES.md round 4"});
+
+// ---------------------------------------------------------------- app
+const KEY = "torchure-quiz-v1";
+let state = {};
+try { state = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch (e) { state = {}; }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* private mode */ } };
+
+const counts = {};
+QS.forEach((q, i) => { counts[q.s] = (counts[q.s] || 0) + 1; q.id = q.s + "-" + counts[q.s]; q.n = i + 1; });
+const TYPE = {mc: "choice", num: "number", open: "open"};
+const el = (tag, cls, html) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (html !== undefined) node.innerHTML = html;
+  return node;
+};
+
+function explainHtml(q) {
+  let html = "";
+  if (q.rubric) {
+    html += "<h4>Rubric: a full answer has these</h4><ul>" + q.rubric.map((r) => "<li>" + r + "</li>").join("") + "</ul>";
+    html += "<h4>Notes</h4>";
+  }
+  return html + q.e + '<div class="ref">Source: <span class="mono">' + q.r + "</span></div>";
+}
+
+function mark(q, card, status) {
+  card.classList.remove("right", "wrong", "partial");
+  if (status) card.classList.add(status);
+}
+
+function renderQuestion(q) {
+  const st = state[q.id] || {};
+  const card = el("div", "q");
+  card.dataset.id = q.id;
+  card.appendChild(el("div", "qhead",
+    '<span class="n">Q' + q.n + '</span><span class="tag">' + TYPE[q.t] + '</span>' +
+    '<span class="tag d' + q.d + '">difficulty ' + q.d + "</span>"));
+  card.appendChild(el("div", "qtext", q.q));
+  const explain = el("div", "explain", explainHtml(q));
+  const verdict = el("span", "verdict");
+  const retry = el("button", "", "try again");
+  retry.onclick = () => { delete state[q.id]; save(); refresh(q, card); };
+
+  const finish = (status, extra) => {
+    state[q.id] = Object.assign({status: status}, extra || {});
+    save(); refresh(q, card);
+  };
+
+  if (q.t === "mc") {
+    const list = el("ul", "opts");
+    // options are shown in a random order, fixed per question until reset
+    let order = (state.order || {})[q.id];
+    if (!order || order.length !== q.o.length) {
+      order = q.o.map((_, i) => i);
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [order[i], order[j]] = [order[j], order[i]];
+      }
+      state.order = Object.assign({}, state.order, {[q.id]: order});
+      save();
+    }
+    order.forEach((i) => {
+      const text = q.o[i];
+      const li = el("li");
+      const label = el("label");
+      const input = el("input");
+      input.type = "radio"; input.name = q.id; input.disabled = !!st.status; input.checked = st.choice === i;
+      input.onchange = () => finish(i === q.a ? "right" : "wrong", {choice: i});
+      label.appendChild(input); label.appendChild(el("span", "", text));
+      li.appendChild(label);
+      if (st.status) {
+        if (i === q.a) li.classList.add("good");
+        else if (i === st.choice) li.classList.add("bad");
+      }
+      list.appendChild(li);
+    });
+    card.appendChild(list);
+  } else if (q.t === "num") {
+    const row = el("div", "row");
+    const input = el("input");
+    input.type = "number"; input.step = "any"; input.placeholder = "your answer";
+    if (st.value !== undefined) input.value = st.value;
+    input.disabled = !!st.status;
+    const check = el("button", "", "check");
+    check.disabled = !!st.status;
+    const go = () => {
+      const v = parseFloat(input.value);
+      if (Number.isNaN(v)) return;
+      finish(Math.abs(v - q.a) <= q.tol ? "right" : "wrong", {value: v});
+    };
+    check.onclick = go;
+    input.onkeydown = (ev) => { if (ev.key === "Enter") go(); };
+    row.appendChild(input); row.appendChild(check);
+    card.appendChild(row);
+  } else {
+    const box = el("textarea");
+    box.placeholder = "Write your answer before revealing the model answer. It is saved in this browser.";
+    box.value = st.text || "";
+    box.oninput = () => { state[q.id] = Object.assign({}, state[q.id], {text: box.value}); save(); };
+    card.appendChild(box);
+    const row = el("div", "row");
+    if (!st.revealed && !st.status) {
+      const show = el("button", "", "show model answer");
+      show.onclick = () => { state[q.id] = Object.assign({}, state[q.id], {revealed: true}); save(); refresh(q, card); };
+      row.appendChild(show);
+    } else if (!st.status) {
+      row.appendChild(el("span", "", "Grade yourself against the rubric:"));
+      [["right", "had all of it"], ["partial", "had part of it"], ["wrong", "missed it"]].forEach(([status, text]) => {
+        const b = el("button", "", text);
+        b.onclick = () => finish(status, {text: box.value, revealed: true});
+        row.appendChild(b);
+      });
+    }
+    card.appendChild(row);
+  }
+
+  if (st.status) {
+    const row = el("div", "row");
+    const words = {right: ["ok", "Correct."], wrong: ["no", "Not this time."], partial: ["half", "Partly."]}[st.status];
+    verdict.className = "verdict " + words[0];
+    verdict.textContent = words[1] + (q.t === "num" && st.status === "wrong" ? " Expected about " + q.a + "." : "");
+    row.appendChild(verdict); row.appendChild(retry);
+    card.appendChild(row);
+  }
+  if (st.status || st.revealed) explain.classList.add("show");
+  card.appendChild(explain);
+  mark(q, card, st.status);
+  return card;
+}
+
+function refresh(q, card) {
+  card.replaceWith(renderQuestion(q));
+  update();
+}
+
+function update() {
+  const fsec = document.getElementById("fsec").value;
+  const fdiff = document.getElementById("fdiff").value;
+  const fstate = document.getElementById("fstate").value;
+  let points = 0, answered = 0;
+  const per = {};
+  QS.forEach((q) => {
+    const st = state[q.id] || {};
+    const p = st.status === "right" ? 1 : st.status === "partial" ? 0.5 : 0;
+    const row = per[q.s] || (per[q.s] = {n: 0, done: 0, points: 0});
+    row.n += 1;
+    if (st.status) { answered += 1; row.done += 1; row.points += p; points += p; }
+    const card = document.querySelector('.q[data-id="' + q.id + '"]');
+    const hide = (fsec && q.s !== fsec) || (fdiff && String(q.d) !== fdiff) ||
+      (fstate === "todo" && st.status) ||
+      (fstate === "missed" && !(st.status === "wrong" || st.status === "partial"));
+    if (card) card.classList.toggle("hidden", !!hide);
+  });
+  SECTIONS.forEach(([id]) => {
+    const head = document.getElementById("sec-" + id);
+    const any = QS.some((q) => q.s === id && !document.querySelector('.q[data-id="' + q.id + '"]').classList.contains("hidden"));
+    head.classList.toggle("hidden", !any);
+  });
+  document.getElementById("score").innerHTML =
+    "<b>" + answered + "</b> / " + QS.length + " answered, <b>" + points + "</b> points";
+  document.getElementById("meter").style.width = (100 * answered / QS.length) + "%";
+  let html = "<tr><th>section</th><th>answered</th><th>points</th><th>of answered</th></tr>";
+  SECTIONS.forEach(([id, title]) => {
+    const row = per[id] || {n: 0, done: 0, points: 0};
+    const pct = row.done ? Math.round(100 * row.points / row.done) + "%" : "";
+    html += "<tr><td>" + title + "</td><td>" + row.done + " / " + row.n + "</td><td>" + row.points + "</td><td>" + pct + "</td></tr>";
+  });
+  document.getElementById("summary").innerHTML = html;
+}
+
+function build() {
+  const root = document.getElementById("quiz");
+  const fsec = document.getElementById("fsec");
+  SECTIONS.forEach(([id, title, note]) => {
+    const wrap = el("div");
+    wrap.id = "sec-" + id;
+    wrap.appendChild(el("h2", "", title));
+    wrap.appendChild(el("p", "secnote", note));
+    root.appendChild(wrap);
+    QS.filter((q) => q.s === id).forEach((q) => root.appendChild(renderQuestion(q)));
+    const opt = el("option", "", title);
+    opt.value = id;
+    fsec.appendChild(opt);
+  });
+  ["fsec", "fdiff", "fstate"].forEach((id) => { document.getElementById(id).onchange = update; });
+  document.getElementById("reset").onclick = () => {
+    if (!confirm("Clear all answers and scores saved in this browser?")) return;
+    state = {}; save();
+    document.getElementById("quiz").innerHTML = "";
+    document.getElementById("fsec").length = 1;
+    build();
+  };
+  update();
+}
+build();
+</script>
+</body>
+</html>
