@@ -1,8 +1,9 @@
 # Optimization Changes
 
 Tracking throughput optimizations to the training stack. Metric: **TPS**
-(tokens/sec) reported by `uv run torchure/train/trainer.py` (steady-state, i.e.
-ignoring step 0 warmup). Config: `configs/qwen3_dense_climbmix.json`
+(tokens/sec) reported by `uv run -m torchure.train.train --config <config>
+--steps N` (steady-state, i.e. ignoring step 0 warmup). Rounds 1 and 2 ran it as
+`uv run torchure/train/trainer.py`; that `__main__` was removed 7/27 (DEV_LOG.md). Config: `configs/qwen3_dense_climbmix.json`
 (qwen3 0.6B dense, seq_len=4096, batch_size=2 => 8192 tok/step). GPU: A40.
 
 Focus: single-GPU throughput now, but **prefer changes that also carry over to
@@ -105,8 +106,8 @@ fused-linear-CE, both better evaluated alongside the distributed work.
 
 Both "future work" items from round 1 done: chunked fused-linear-CE and the
 batch-size scan it unlocks. Same setup (A40, qwen3 0.6B, seq_len=4096,
-`configs/qwen3_dense_climbmix.json`), steady-state TPS from
-`uv run torchure/train/trainer.py`.
+`configs/qwen3_dense_climbmix.json`), steady-state TPS from the same
+benchmark command as round 1.
 
 ## Results
 

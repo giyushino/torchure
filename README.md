@@ -79,8 +79,13 @@ To load pretrained Qwen3 weights instead, no `transformers` install is needed:
 uv run -m torchure.models.hf_import hf://Qwen/Qwen3-0.6B --load-only
 ```
 
+For the fastest **first load**, add `--stream` (Python: `from_hf(repo, stream=True)`).
+It reads only the needed tensor bytes, including large embeddings in parallel
+ranges, while the CPU model is being built. It neither reads nor populates a
+weight cache: use it for a one-off or an ephemeral machine, not repeated loads.
+
 `hf://org/model[@revision]` downloads the safetensors shards into the usual
-Hugging Face cache. If another tool has already downloaded that revision,
+Hugging Face cache by default. If another tool has already downloaded that revision,
 the importer reuses it. Set `HF_HUB_OFFLINE=1` for a fully cached model to
 skip even the metadata requests. Local directories also load by memory map.
 For a one-off run without a disk cache, pass the repo's HTTPS `resolve` URL

@@ -72,15 +72,16 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
 | `parallelism/context_parallel.py` | **done on cpu (phase 5, 12/04).** ring attention over the cp axis with zigzag / contiguous layouts, global rope positions, sliding windows and document masking in the ring; composes with ddp / fsdp, tp and pp. model-agnostic (`cp_plan`: qwen3, llama3, olmo3, looped). kernel is plain matmul + softmax, not flash. never run on a gpu. `tests/context_parallel.py` (gloo, in ci) |
 | `parallelism/pipeline_parallel.py` | **done on cpu (phase 7, 12/04).** gpipe and 1f1b over the pp axis, tied embedding / head shared by the end stages, stages cut by block count or by cost; composes with ddp / fsdp, tp and cp. model-agnostic (`pp_plan`: qwen3, llama3, olmo3, looped, vlm). never run on a gpu, bubble not measured on one. `tests/pipeline_parallel.py` (gloo, in ci) |
 | models | qwen3 dense (0.6B validated, per-block compile, ~13k tps on A40, 73.5k global on 8x A40; 4x h100 nvl on cuda 13: 239k ddp, 245.5k fsdp micro 8 + bf16 reduce, 4B fsdp 50k — beats torchtitan, see TORCHTITAN_COMPARE.md); llama3 landed 12/04 (M2), cpu-tested only, no pretrained weights |
-| trainer | **12/04:** also runs on cpu (fp32, gloo) when there is no cuda, which is what `tests/trainer.py` and `tests/sigterm.py` (both in ci) launch; held-out eval every `eval.every` steps. the "no eval loop" below is out of date. single-gpu and dp through the same path (world_size=1 is not a special case). lifecycle build → parallelize → init → optimizer → data, so sharded init slots in without reordering. grad accumulation (`global_batch_size / (micro_batch_size × dp)` microbatches) and grad-norm clipping both land in `train_step`; `train_step` returns a metrics dict (loss, grad_norm). no eval loop, no metrics logger, `self.parallel` is DDP or FSDP behind one surface (`requires_sync`, `sync()`, `shard_dims`, `shard_dim_of`), so `train_step` and checkpointing never branch on the strategy. torch is seeded from `config.seed`: one shared seed through init, then a per-dp-rank stream (`seed + 1 + dp coord`) |
+| trainer | **12/04:** also runs on cpu (fp32, gloo) when there is no cuda, which is what `tests/trainer.py` and `tests/sigterm.py` (both in ci) launch; held-out eval every `eval.every` steps. single-gpu and dp through the same path (world_size=1 is not a special case). lifecycle build → parallelize → init → optimizer → data, so sharded init slots in without reordering. grad accumulation (`global_batch_size / (micro_batch_size × dp)` microbatches) and grad-norm clipping both land in `train_step`; `train_step` returns a metrics dict (loss, grad_norm). metrics are printed by rank 0 and, with `wandb.enabled`, logged to wandb (`_log_metrics`). `self.parallel` is DDP or FSDP behind one surface (`requires_sync`, `sync()`, `shard_dims`, `shard_dim_of`), so `train_step` and checkpointing never branch on the strategy. torch is seeded from `config.seed`: one shared seed through init, then a per-dp-rank stream (`seed + 1 + dp coord`) |
 | checkpointing | **done (phase 3; multi-axis layout 11/10).** shard layouts are a grid over one or more axes (dp_shard, tp), each piece a box of the full tensor, so any grid loads onto any other. per-step dirs, `resume: null \| "auto" \| <step>`, full state (model/optimizer/scheduler/dataloader/rng/config). sharded: one rank per shard writes `{model,optimizer}_shard{k}.pt`, load reshards any saved shard count onto the current layout (fsdp ↔ hsdp ↔ ddp) via mmap range reads. per-dp-rank dataloader and rng files. per-rank `.done{rank}of{world}` markers instead of a barrier. async by default (`checkpointing.async_save`): cpu snapshot, background-thread write. a mesh change needs `resume_dataloader: false`. the prefetcher's held batch is saved, so resume no longer skips one. SIGTERM → checkpoint at the next log point → exit (second SIGTERM kills). tests: `tests/checkpointer.py`, `tests/sharded_checkpoint.py` (both in ci) |
 | objectives | AR CE, with the chunked fused-linear-CE landed and wired into `ARObjective` (default on). backward scales the stashed grads in place — see DEV_LOG 7/27 |
 | dataloader | **one path (11/19)**, no torch DataLoader / hf `datasets`: `data.source` (one dataset) or `data.mix` (a python schedule, `mixes/*.py`). sources: raw jsonl (byte-range blocks split at newlines, no index), jsonl.zst/.gz (whole-file blocks), parquet (row-group blocks), all tokenized on fetch threads (or `data.workers` processes); image-caption parquet decoded the same way (uint8 pixels); optional pre-tokenized token shards (`tokenize_shards.py`). local / http / `hf://`, kept-alive connections + cached hub redirects. exact per-step counts, rank-disjoint blocks, O(1) resume. loader-only 5.9x the old hf path's text tok/s and 4.5x its coco images/s, first batch in seconds; end-to-end equal to the old path for text and the vlm (vlm with `data.workers`) — DATA_LOADING.md, DATA_MIXING.md, `tests/{data_sources,mixture_loader}.py` (ci). feeds the CUDA prefetcher. packing allows cross-document attention unless `doc_mask` is on (flex attention, qwen3 + olmo3; TORCHTITAN_COMPARE.md) |
 
 ### known correctness debt
 
-- **torch now comes from the cuda 13.0 index (11/19)**, +22% tok/s on h100
-  (TORCHTITAN_COMPARE.md). needs nvidia driver >= 580: the a40 / a6000
+- **torch now comes from the cuda 13.2 index** (13.0 from 11/19, +22% tok/s
+  on h100, TORCHTITAN_COMPARE.md; 13.2 with torch 2.14.1 from 11/23, level
+  with 13.0 on h100, CHANGES.md). needs nvidia driver >= 580: the a40 / a6000
   boxes the older configs target may not have it; drop `[tool.uv.sources]`
   in pyproject there. `uv sync` drops wandb; use `uv sync --extra wandb`.
 - verified 11/19: mixture loader under the trainer (4×h100 ddp, 0.6B): a
@@ -253,8 +254,16 @@ trace showing grad all-reduce overlapped with backward.
 
 **status:** (a) ✅ grad parity on gloo, all bucket shapes, tied embedding
 exercised — **but** at the grad level, not the loss-trajectory level: the
-committed test is synthetic and never touches the dataloader, so the half of
-(a) that was meant to force dp sharding to be right is still unverified.
+committed test is synthetic and never touches the dataloader. **12/05:** the
+dp sharding half of (a) is covered elsewhere, and the literal criterion can't
+be met: the loader deals each epoch's block permutation round-robin by dp
+rank (`SourceStream._my_blocks`), so 2 ranks x bs=1 and 1 rank x bs=2 read
+different rows by design. what is tested instead: the dp ranks cover an epoch
+exactly once and disjointly, and each step's global batch across ranks
+matches the plan with no row twice (`tests/mixture_loader.py`); and the
+trainer's ddp runs read through the real loader keyed by dp coordinate, with
+every other layout on the same data ranks reproducing their loss curve
+(`tests/trainer.py`).
 (b) ✅ 1/2/4/8 A40 table in DDP.md — 73.5k global at 8 gpus, 69% eff.
 (c) ✅ trace captured 7/30 (DDP.md): **65–83% of grad comm is hidden** behind
 backward, GPU idle < 3 ms/step at every scale. exposed comm is 40/66/156 ms per
