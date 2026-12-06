@@ -33,7 +33,8 @@ TINY = Qwen3Config(
 
 
 @torch.no_grad()
-def compare(location: str, reference, vocab: int, device: str, tol: float) -> str:
+def compare(location: str, reference, vocab: int, device: str, tol: float, *,
+            stream: bool = False) -> str:
     reference = reference.float().to(device).eval()
     saved = reference.state_dict()
     tensors = 0
@@ -41,7 +42,7 @@ def compare(location: str, reference, vocab: int, device: str, tol: float) -> st
         assert torch.equal(tensor.float(), saved[name].cpu()), f"{name}: bytes differ"
         tensors += 1
 
-    model = from_hf(location).to(device).eval()
+    model = from_hf(location, stream=stream).to(device).eval()
     torch.manual_seed(0)
     ids = torch.randint(0, vocab, (3, 48), device=device)
     ours, theirs = model(ids), reference(input_ids=ids).logits
@@ -78,7 +79,9 @@ def test_local():
 def test_selective_reads():
     with tempfile.TemporaryDirectory() as path:
         file = "model.safetensors"
-        weights = {k: torch.tensor(float(i)) for i, k in enumerate(("a", "b", "c"))}
+        weights = {"a": torch.tensor(0.), "b": torch.tensor(1.),
+                   "c": torch.arange(255, dtype=torch.float32).reshape(15, 17),
+                   "d": torch.empty(0, 3)}
         save_file(weights, Path(path) / file)
         local = open_repo(path)
         views = dict(read_tensors(local))
@@ -89,15 +92,22 @@ def test_selective_reads():
         # omitted tensor between two tiny tensors must not be coalesced back in.
         ranges = Mock(wraps=local)
         ranges.http = True
-        kept = dict(read_tensors(ranges, threads=1, include=lambda name: name != "b"))
-        assert kept.keys() == {"a", "c"}
+        limit = 37  # splits c across both element and row boundaries
+        kept = dict(read_tensors(ranges, chunk_mb=limit / 2**20, threads=2,
+                                 include=lambda name: name != "b"))
+        assert kept.keys() == {"a", "c", "d"}
         assert all(torch.equal(value, weights[key]) for key, value in kept.items())
         header, base = read_header(local, file)
         lo, hi = (base + offset for offset in header["b"]["data_offsets"])
+        payload = 0
         for call in ranges.read.call_args_list:
             if call.args[0] == file:
                 _, start, length = call.args
                 assert start + length <= lo or start >= hi, "requested an excluded tensor"
+                if start >= base:
+                    assert 0 < length <= limit
+                    payload += length
+        assert payload == sum(t.numel() * t.element_size() for t in kept.values())
 
         # A shard containing only skipped keys need not be on disk at all.
         index = {"weight_map": {**dict.fromkeys(weights, file), "unused": "other.safetensors"}}
@@ -105,20 +115,21 @@ def test_selective_reads():
         assert dict(read_tensors(local, include=lambda k: k != "unused")).keys() == weights.keys()
 
 
-def test_hub(repo: str, device: str):
+def test_hub(repo: str, device: str, *, stream: bool = False):
     name, _, revision = repo.removeprefix("hf://").partition("@")
     reference = AutoModelForCausalLM.from_pretrained(name, revision=revision or "main")
     print(f"{repo} on {device}: "
-          f"{compare(repo, reference, reference.config.vocab_size, device, 2e-3)}")
+          f"{compare(repo, reference, reference.config.vocab_size, device, 2e-3, stream=stream)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default="hf://Qwen/Qwen3-0.6B")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--stream", action="store_true", help="test cold Hub weight streaming")
     args = parser.parse_args()
     test_selective_reads()
     test_local()
     if args.repo != "none":
-        test_hub(args.repo, args.device)
+        test_hub(args.repo, args.device, stream=args.stream)
     print("all hf import tests passed")

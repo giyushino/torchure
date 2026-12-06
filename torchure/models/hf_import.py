@@ -1,7 +1,8 @@
 """
 load pretrained weights from a hugging face model repo, without transformers
 or the safetensors package. hf:// uses the standard Hub download cache;
-cached and local shards are memory-mapped. plain http(s) streams by range.
+cached and local shards are memory-mapped. plain http(s), or hf:// with
+--stream, reads only the needed byte ranges without a weight cache.
 
 a .safetensors file is
 
@@ -35,8 +36,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
 from huggingface_hub.errors import RemoteEntryNotFoundError
+from huggingface_hub.utils import build_hf_headers
 from torch import nn
 
 from torchure.core.meta import materialize
@@ -65,11 +67,18 @@ class _HubReader(Reader):
         return filename
 
 
-def open_repo(location: str) -> Reader:
+def open_repo(location: str, *, stream: bool = False) -> Reader:
     if location.startswith("hf://"):
         repo, _, revision = location[len("hf://"):].partition("@")
         assert len(repo.split("/")) == 2, f"{location!r}: expected hf://<org>/<name>[@<revision>]"
-        return _HubReader(repo, revision or "main")
+        if not stream:
+            return _HubReader(repo, revision or "main")
+        # Resolve once so concurrent requests cannot mix two versions of a branch.
+        commit = HfApi().model_info(repo, revision=revision or "main", expand=["sha"]).sha
+        assert commit is not None
+        reader = Reader(hf_hub_url(repo, "", revision=commit))
+        reader.headers = build_hf_headers()
+        return reader
     return Reader(location)
 
 
@@ -115,7 +124,7 @@ def _mapped_tensors(paths, include):
                 yield name, _tensor(data, 8 + n + entry["data_offsets"][0], entry)
 
 
-def read_tensors(reader: Reader, chunk_mb: float = 64, threads: int = 8, *,
+def read_tensors(reader: Reader, chunk_mb: float = 16, threads: int = 8, *,
                  include: Callable[[str], bool] | None = None):
     """
     an iterator of (name, tensor) over every tensor in the repo, in its
@@ -133,10 +142,12 @@ def read_tensors(reader: Reader, chunk_mb: float = 64, threads: int = 8, *,
             paths = map(reader.local_path, files)
         return _mapped_tensors(paths, include)
 
+    limit = int(chunk_mb * 2**20)
+    if limit < 1:
+        raise ValueError("chunk_mb must allow at least one byte per read")
     chunks = []  # (path, offset, length, [(name, entry, start within the chunk)])
     for path in files:
         header, base = read_header(reader, path)
-        limit = int(chunk_mb * 2**20)
         for name, entry in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
             if include is not None and not include(name):
                 continue
@@ -149,18 +160,23 @@ def read_tensors(reader: Reader, chunk_mb: float = 64, threads: int = 8, *,
             else:
                 chunks.append([path, base + start, end - start, [(name, entry, 0)]])
 
-    def fetch(chunk):
-        path, offset, length, _ = chunk
-        # bytearray: torch.frombuffer wants a writable buffer
-        return bytearray(reader.read(path, offset, length)) if length else bytearray()
-
+    # A single embedding can be hundreds of MB. Stripe that read too, rather
+    # than stalling consumption/refill of the whole window behind one connection.
+    spans = ((path, offset + pos, min(limit, length - pos))
+             for path, offset, length, _ in chunks for pos in range(0, length, limit))
     pool = ThreadPoolExecutor(threads)
-    buffers = pool.map(fetch, chunks, buffersize=threads)
+    buffers = pool.map(lambda span: reader.read(*span), spans, buffersize=2 * threads)
 
     def tensors():
         try:
-            for chunk, data in zip(chunks, buffers, strict=True):
-                for name, entry, start in chunk[3]:
+            for _, _, length, entries in chunks:
+                if 0 < length <= limit:
+                    data = bytearray(next(buffers))
+                else:
+                    data = bytearray(length)
+                    for pos in range(0, length, limit):
+                        data[pos:pos + limit] = next(buffers)
+                for name, entry, start in entries:
                     yield name, _tensor(data, start, entry)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -230,7 +246,7 @@ def _model_tensors(reader: Reader, model_name: str):
 
 @torch.no_grad()
 def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_dense",
-                    tensors=None) -> None:
+                    tensors=None, *, stream: bool = False) -> None:
     """
     copy the repo's weights into `model` (already built, any float dtype).
     every parameter must be filled exactly once, with the stored shape.
@@ -240,7 +256,7 @@ def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_de
     params = dict(model.named_parameters())  # a tied weight appears once
     missing = set(params)
     if tensors is None:
-        tensors = _model_tensors(open_repo(location), model_name)
+        tensors = _model_tensors(open_repo(location, stream=stream), model_name)
     for name, tensor in tensors:
         key = key_of(name)
         if key is None:
@@ -255,13 +271,15 @@ def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_de
     assert not missing, f"{location}: no weights for {sorted(missing)}"
 
 
-def from_hf(location: str, model_name: str = "qwen3_dense") -> nn.Module:
-    """the repo's model, built from its config.json and filled with its weights."""
-    from torchure.models.builder import build_model
-
-    reader = open_repo(location)
+def from_hf(location: str, model_name: str = "qwen3_dense", *, stream: bool = False) -> nn.Module:
+    """Build and fill the model; stream=True bypasses the Hub weight cache."""
+    reader = open_repo(location, stream=stream)
     config = IMPORTERS[model_name][0](json.loads(reader.read("config.json")))
     tensors = _model_tensors(reader, model_name)
+    # Importing the model implementations is appreciable on a cold process;
+    # do it while the first network requests are already in flight.
+    from torchure.models.builder import build_model
+
     # built on meta, then given uninitialized storage: torch's default init
     # in the module constructors is seconds per billion params on cpu, for
     # values the load overwrites. load_hf_weights checks every param is filled
@@ -287,10 +305,12 @@ if __name__ == "__main__":
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--tokens", type=int, default=24)
     parser.add_argument("--load-only", action="store_true", help="time loading without generation")
+    parser.add_argument("--stream", action="store_true",
+                        help="stream required hf:// weight ranges; do not use or populate the cache")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
-    model = from_hf(args.location).eval()
+    model = from_hf(args.location, stream=args.stream).eval()
     params = sum(p.numel() for p in model.parameters())
     print(f"loaded {params / 1e6:.1f}M params in {time.perf_counter() - t0:.1f}s")
     if args.load_only:
