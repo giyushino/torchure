@@ -131,6 +131,44 @@ captions), not only a throughput knob. the text-only archs don't have this
 headroom: ddp micro 4 -> 8 on the 0.6B AR model is noise
 (TORCHTITAN_COMPARE.md), with gemm + attention ~76% of the step.
 
+## text-to-image diffusion (dit + flow matching)
+
+`configs/qwen3_dit_coco.json`. new code: `models/dit/dit.py`,
+`objectives/flow_matching.py`, `inference/image_generate.py`. nothing outside
+its own files changed besides the two registries: the caption rows the vlm
+added, `inputs_embeds`, `causal: false` and the trainer handing the model's
+image spec to the loader were all it needed.
+
+**design.** the vlm's row read the other way around: the caption conditions
+the image. one bidirectional qwen3 sequence holds
+`<|vision_start|> <|image_pad|> x N <|vision_end|> caption eos pad...`; each
+noised 4x4 pixel patch is embedded by a linear layer (+ a learned 2d position
++ the noise-level embedding) into one placeholder, and the final hidden state
+at each placeholder is projected back to a patch (zero-init). pixel space, 64x64, so
+no vae and no pretrained weights. the objective is rectified flow:
+`x_t = (1 - t) x + t e`, t ~ U(0, 1), mse on the velocity `e - x`. 10% of
+rows train with the caption blanked to the pad token, for classifier-free
+guidance. the sampler is euler from t = 1 to 0 with guidance.
+
+**checked.** cpu (`tests/experimental_archs.py`): patchify round trip and
+raster order; caption, image and noise level each move their own row's
+prediction only; the loss equals the hand-written one and caption dropout
+touches only the caption span; euler on an exact velocity field lands on the
+target, with and without guidance; meta build -> init. gpu, 1x H100 NVL
+(shared box), bf16, compile on, micro = global 256, 203M params (117M of
+them the token embedding): loss 1.29 -> 0.170 over 2000 steps, ~280k tok/s
+= ~970 images/s, 27.7 GiB. samples from that 9-minute checkpoint follow the
+caption in colour and layout (food vs a grassy field) and nothing more; not
+a quality claim.
+
+**gaps.** no ema of the weights (every serious diffusion model samples from
+one; needs a trainer hook). no fid or any other eval beyond the held-out
+loss. the noise level is added to the patch embeddings, not dit's adaLN.
+uniform t (sd3 uses logit-normal). pad tokens are attended to (no padding
+mask), the same at sampling. ddp only: tp, cp and pp refuse, fsdp is
+untested (the patch / time modules would sit in the root unit, as the vlm's
+tower). throughput looked loader-bound (bursty gpu utilization), not profiled.
+
 ## open problems / known gaps
 
 - **vlm + tensor parallel: not supported** (`tp_plan` raises). tp's embedding

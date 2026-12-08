@@ -92,6 +92,21 @@ and all-zero are errors. **`weights` must be a pure function of its
 arguments**: every rank calls it independently and a resume calls it
 again. the normalized mix is logged to wandb as `mix/<name>`.
 
+a mix of several sources also logs, per source (12/8):
+
+- `loss/<name>` (wandb and the step line): the training loss over that
+  source's tokens since the last log point, summed over all ranks. each
+  batch carries its rows' source index (`batch["source"]`), the loss
+  returns per-token losses, and the objective sums them by source
+  (`objectives.autoregressive.SourceLoss`; AR and masked diffusion, not flow
+  matching). weighted by the realized mix, the source losses add up to
+  `train/loss` (tested in `tests/trainer.py`, also under cp / tp / pp). a
+  source with no rows in the window logs nothing. with few rows per step
+  (6 at 10% of batch 64) it is noisy: raise `log_every` or smooth it.
+- `epoch/<name>` (wandb; single-source runs too): how far rank 0's stream
+  of the source is through the data, in windows read. past 1.0 the source
+  is repeating.
+
 the script's text is saved in the loader state. changing it mid-run is
 allowed (resume prints a note and the new schedule applies from the resumed
 step), as is adding a source (it starts fresh) or removing one.
@@ -164,9 +179,6 @@ don't remap (same constraint as the hf path; `resume_dataloader: false`).
   loss). `weights` only sees `(step, total_steps)`. adding live inputs
   means logging the realized weights per step and replaying them on resume,
   since the function would no longer be pure.
-- **per-source loss.** the batch doesn't carry each row's source. adding a
-  `source` tensor to the batch and a per-source reduction in the objective
-  is the obvious next step for anyone tuning a mix.
 - rows cut through docs, like the hf path's stream packer. `doc_mask`
   (TORCHTITAN_COMPARE.md) masks across the eos tokens already in each row.
 - **multi-node dedupe.** blocks are rank-disjoint, so nothing is downloaded
