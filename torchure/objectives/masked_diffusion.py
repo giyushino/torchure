@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
-from torchure.objectives.autoregressive import model_inputs
+from torchure.objectives.autoregressive import SourceLoss, model_inputs
 
 
 class MaskedDiffusionObjective:
@@ -39,6 +39,7 @@ class MaskedDiffusionObjective:
         # set by the trainer, as for ARObjective
         self.tp = None
         self.cp = None
+        self.source_loss: SourceLoss | None = None
 
     def target_count(self, labels: torch.Tensor) -> torch.Tensor:
         return (labels != self.ignore_index).sum()
@@ -66,6 +67,9 @@ class MaskedDiffusionObjective:
                 self.cp.local(x) for x in (noised, targets, weights, labels)
             )
         num_tokens = self.target_count(labels)
+        # per-source loss of a mix: each source's 1/t-weighted nll over its
+        # own tokens. a batch held by an older checkpoint has no source
+        source = batch.get("source") if self.source_loss is not None else None
 
         if self.fused_linear_ce:
             hidden = model(noised, return_final_hidden=True, **model_inputs(batch))
@@ -74,6 +78,9 @@ class MaskedDiffusionObjective:
             # the fused loss averages over the masked tokens; rescale so the
             # result averages over all tokens instead
             num_masked = (targets != self.ignore_index).sum().clamp_min(1)
+            token_loss = None
+            if source is not None:
+                token_loss = torch.zeros(targets.numel(), device=targets.device)
             loss = fused_linear_cross_entropy(
                 hidden,
                 model.lm_head.weight,
@@ -82,7 +89,15 @@ class MaskedDiffusionObjective:
                 self.ce_chunk_size,
                 vocab_axis=self.tp.vocab_axis if self.tp is not None else None,
                 weights=weights * (num_masked / num_tokens.clamp_min(1)),
+                softcap=model.logit_softcap,
+                token_loss=token_loss,
             )
+            if token_loss is not None:
+                # undo the rescale folded into the weights
+                self.source_loss.add(
+                    source, token_loss, labels != self.ignore_index,
+                    scale=num_tokens.clamp_min(1) / num_masked,
+                )
             if self.cp is not None:
                 loss = loss * self.cp.loss_scale(num_tokens)
             return loss
@@ -92,4 +107,7 @@ class MaskedDiffusionObjective:
             logits.flatten(0, 1).float(), targets.flatten(),
             ignore_index=self.ignore_index, reduction="none",
         )
-        return (nll * weights.flatten()).sum() / num_tokens.clamp_min(1)
+        nll = nll * weights.flatten()
+        if source is not None:
+            self.source_loss.add(source, nll, labels != self.ignore_index)
+        return nll.sum() / num_tokens.clamp_min(1)
