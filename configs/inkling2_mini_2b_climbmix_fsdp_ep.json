@@ -1,0 +1,12 @@
+{
+  "base": "inkling2_mini_2b_climbmix.json",
+  "mesh": {
+    "dp_shard": 2,
+    "ep": 2
+  },
+  "parallelism": "fsdp",
+  "data": {
+    "global_batch_size": 16
+  },
+  "run_name": "inkling2_mini_2b_climbmix_fsdp_ep"
+}

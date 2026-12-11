@@ -1,0 +1,57 @@
+{
+  "model": {
+    "name": "inkling2_mini",
+    "config": {
+      "emb_dim": 1024,
+      "num_heads": 12,
+      "num_kv_heads": 4,
+      "vocab_size": 151936,
+      "num_experts": 32,
+      "expert_dim": 512,
+      "router_bias_rate": 0.01
+    }
+  },
+  "mesh": {
+    "dp": 1
+  },
+  "activation_checkpointing": true,
+  "optimizer": {
+    "name": "adamw",
+    "config": {
+      "lr": 3e-4,
+      "weight_decay": 0.1,
+      "betas": [0.9, 0.95],
+      "fused": true
+    },
+    "max_norm": 1.0,
+    "scheduler": {
+      "type": "wsd",
+      "warmup_ratio": 0.3,
+      "decay_ratio": 0.1,
+      "total_steps": 100
+    }
+  },
+  "objective": {
+    "name": "AR",
+    "config": {
+      "ignore_index": -100,
+      "fused_linear_ce": true,
+      "ce_chunk_size": 4096
+    }
+  },
+  "data": {
+    "source": "hf://datasets/OptimalScale/ClimbMix",
+    "tokenizer": "Qwen/Qwen3-0.6B",
+    "eos_token": "<|endoftext|>",
+    "pad_token": "<|fim_pad|>",
+    "seed": 42,
+    "global_batch_size": 4,
+    "micro_batch_size": 4,
+    "seq_len": 4096
+  },
+  "checkpointing": {
+    "save_steps": 10000,
+    "resume": null
+  },
+  "run_name": "inkling2_mini_2b_climbmix"
+}
