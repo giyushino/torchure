@@ -11,10 +11,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import (
     BlockMask,
-    create_block_mask,
     create_mask,
     flex_attention,
 )
+
+# flex attention's block size (its default)
+FLEX_BLOCK = 128
 
 
 class LanguageModel(nn.Module):
@@ -46,6 +48,9 @@ class LanguageModel(nn.Module):
     # a vlm's image spec, read by the dataloader for caption sources
     image_size: int | None = None
     num_image_tokens: int | None = None
+    # logits are `logit_softcap * tanh(logits / logit_softcap)`. the model's
+    # forward applies it; the fused loss, which reads lm_head.weight, is told
+    logit_softcap: float | None = None
 
     def init_weights(self) -> None:
         raise NotImplementedError
@@ -194,9 +199,55 @@ def doc_mask(
         def mask_mod(b, h, q, kv):
             keep = (doc[b, q] == doc[b, kv]) & (q >= kv)
             return keep if window is None else keep & (q - kv < window)
-        return create_block_mask(mask_mod, B, None, S, S, device=ids.device, _compile=True)
+        return _doc_block_mask(doc, mask_mod, window)
 
     return position_ids, {w: mask_for(w) for w in windows}
+
+
+def _doc_block_mask(doc: torch.Tensor, mask_mod, window: int | None) -> BlockMask:
+    """
+    the BlockMask create_block_mask(mask_mod, ...) would build for doc_mask's
+    mask_mod, from the doc ids (B, S) directly. create_block_mask evaluates
+    the mask on all S x S pairs under vmap, which torch.compile takes ~10s to
+    trace at every start (the inductor cache doesn't cover tracing).
+
+    doc ids don't decrease along a row, so which blocks see each other
+    follows from the docs at each block's two ends. for query block i and an
+    earlier key block j:
+      some pair attends   block j's last token and block i's first, the
+                          closest pair, are in one doc (and within the window)
+      every pair attends  block j's first token and block i's last, the
+                          farthest pair, are (a "full" block, which flex
+                          attention runs without evaluating mask_mod)
+    the diagonal block always has some pair (a token sees itself) and never
+    every pair (causal).
+    """
+    B, S = doc.shape
+    blocks = -(-S // FLEX_BLOCK)
+    first = torch.arange(blocks, device=doc.device) * FLEX_BLOCK
+    last = (first + FLEX_BLOCK - 1).clamp_max(S - 1)
+    lo, hi = doc[:, first], doc[:, last]                   # (B, blocks)
+    i, j = first[:, None] // FLEX_BLOCK, first[None, :] // FLEX_BLOCK
+    some = (j < i) & (hi[:, None, :] == lo[:, :, None])    # (B, i, j)
+    # a short last block is never full: its padding is masked
+    every = (j < i) & (lo[:, None, :] == hi[:, :, None]) & (last - first + 1 == FLEX_BLOCK)[:, None]
+    if window is not None:
+        some = some & ((i - j - 1) * FLEX_BLOCK + 1 < window)
+        every = every & ((i - j + 1) * FLEX_BLOCK - 1 < window)
+    some = some | (i == j)
+
+    def ordered(dense: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(count, indices) of each query block's key blocks, as BlockMask stores them."""
+        dense = dense[:, None].to(torch.int32)             # one mask for all heads
+        return (
+            dense.sum(dim=-1, dtype=torch.int32),
+            dense.argsort(dim=-1, descending=True, stable=True).to(torch.int32),
+        )
+
+    return BlockMask.from_kv_blocks(
+        *ordered(some & ~every), *ordered(every),
+        BLOCK_SIZE=FLEX_BLOCK, mask_mod=mask_mod, seq_lengths=(S, S),
+    )
 
 
 # compiled once: eager flex_attention materializes the full score matrix

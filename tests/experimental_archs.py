@@ -1,6 +1,7 @@
 """
 cpu tests for the experimental architectures: bidirectional qwen3 + the
-masked diffusion objective, the looped transformer, and the qwen3 + siglip vlm.
+masked diffusion objective, the looped transformer, the qwen3 + siglip vlm,
+and the text-to-image dit + the flow matching objective.
 
 run: uv run tests/experimental_archs.py
 
@@ -26,10 +27,13 @@ from torchure.core.mesh import Mesh
 from torchure.core.meta import materialize
 from torchure.core.placement import Shard
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
+from torchure.inference.image_generate import image_generate
+from torchure.models.dit.dit import Qwen3DiT
 from torchure.models.looped.looped import LoopedQwen3
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.models.vlm.vlm import Qwen3VL
 from torchure.objectives.autoregressive import ARObjective
+from torchure.objectives.flow_matching import FlowMatchingObjective, to_unit_range
 from torchure.objectives.masked_diffusion import MaskedDiffusionObjective
 from torchure.parallelism.fsdp2 import FSDP
 from torchure.parallelism.data_parallel import DDP
@@ -45,6 +49,7 @@ VISION = {
 }
 IMAGE_TOKEN = VOCAB - 1
 VLM = {**QWEN, "num_layers": 2, "image_token_id": IMAGE_TOKEN, "vision": VISION, "pixel_shuffle": 2}
+DIT = {**QWEN, "num_layers": 2, "image_token_id": IMAGE_TOKEN, "image_size": 8, "patch_size": 4}
 
 
 def build(cls, cfg, seed=0):
@@ -254,6 +259,145 @@ def test_vlm_uint8_pixels():
     got = model(x, pixel_values=raw)
     want = model(x, pixel_values=raw.float() / 127.5 - 1.0)
     assert torch.allclose(got, want, atol=1e-5), (got - want).abs().max()
+
+
+# --- dit -------------------------------------------------------------------
+
+
+def dit_batch(batch=2, seed=0):
+    """caption rows: [start, image x 4, end, caption x 3, pad x 3], labels on the caption."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(0, VOCAB - 2, (batch, SEQ), generator=g)
+    x[:, 1:5] = IMAGE_TOKEN
+    labels = torch.full_like(x, -100)
+    labels[:, 6:9] = x[:, 6:9]
+    pixels = torch.randint(0, 256, (batch, 3, 8, 8), dtype=torch.uint8, generator=g)
+    return {"input_ids": x, "labels": labels, "pixel_values": pixels}
+
+
+def build_dit():
+    model = build(Qwen3DiT, DIT)
+    # the output projection starts at zero, which would hide every dependence
+    torch.nn.init.normal_(model.patch_out.weight, std=0.5)
+    return model
+
+
+def test_dit_conditioning():
+    model = build(Qwen3DiT, DIT)
+    assert model.num_image_tokens == 4 and model.image_size == 8 and not model.causal
+    batch = dit_batch()
+    x, images = batch["input_ids"], to_unit_range(batch["pixel_values"])
+    assert torch.equal(model.unpatchify(model.patchify(images)), images)
+    # raster order: patch 1 is the top row's right half
+    assert torch.equal(model.patchify(images)[0, 1].view(3, 4, 4), images[0, :, :4, 4:])
+    t = torch.tensor([0.3, 0.7])
+    assert model(x, noised=images, timesteps=t).abs().max() == 0, "prediction should start at 0"
+
+    model = build_dit()
+    out = model(x, noised=images, timesteps=t)
+    assert out.shape == images.shape
+
+    def moved(**changes):
+        args = {"x": x, "noised": images, "timesteps": t} | changes
+        return (model(**args) - out).abs().amax((1, 2, 3))
+
+    # each of row 1's inputs moves row 1's prediction and leaves row 0's alone
+    other = x.clone()
+    other[1, 7] = (other[1, 7] + 1) % (VOCAB - 2)  # a caption token, after the image
+    noisier = images.clone()
+    noisier[1, :, :4, :4] += 1
+    for name, diff in [
+        ("caption", moved(x=other)),
+        ("image", moved(noised=noisier)),
+        ("timestep", moved(timesteps=torch.tensor([0.3, 0.1]))),
+    ]:
+        assert diff[0] < 1e-6 and diff[1] > 1e-4, (name, diff)
+
+
+def test_flow_matching_loss():
+    model = build_dit()
+    batch = dit_batch(batch=4)
+    objective = FlowMatchingObjective(cond_drop=0.5, null_token_id=VOCAB - 2)
+
+    torch.manual_seed(1)
+    loss = objective.compute_loss(model, batch)
+    loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None]
+    assert not missing, missing
+
+    # the same draws by hand
+    torch.manual_seed(1)
+    x, labels = batch["input_ids"], batch["labels"]
+    drop = torch.rand(4, 1) < 0.5
+    assert drop.any() and not drop.all(), "seed should drop some captions, not all"
+    dropped = torch.where(drop & (labels != -100), VOCAB - 2, x)
+    # only the caption span of the dropped rows changed
+    changed = dropped != x
+    assert torch.equal(changed.any(1), drop.squeeze(1)) and not changed[labels == -100].any()
+    images = to_unit_range(batch["pixel_values"])
+    assert images.min() >= -1 and images.max() <= 1
+    t = torch.rand(4)
+    e = torch.randn(4, 3, 8, 8)
+    t_ = t.view(-1, 1, 1, 1)
+    pred = model(dropped, noised=(1 - t_) * images + t_ * e, timesteps=t)
+    torch.testing.assert_close(loss, ((pred - (e - images)) ** 2).mean())
+
+    # t = 0 is the image, t = 1 the noise
+    torch.manual_seed(0)
+    noised, velocity, t = objective.noise(images)
+    t_ = t.view(-1, 1, 1, 1)
+    torch.testing.assert_close(noised - t_ * velocity, images, atol=1e-6, rtol=0)
+    torch.testing.assert_close(noised + (1 - t_) * velocity, images + velocity, atol=1e-6, rtol=0)
+    # every row counts the same: the trainer's per-token weight comes out as 1
+    assert objective.target_count(labels) == labels.numel()
+
+
+def test_image_generate():
+    """euler on the exact velocity field of a point target lands on the target."""
+    target = torch.rand(2, 3, 8, 8) * 2 - 1
+    calls = []
+
+    class Exact(torch.nn.Module):
+        image_size = 8
+
+        def forward(self, ids, noised, timesteps):
+            calls.append(ids)
+            assert timesteps.shape == (2,)
+            # x_t = (1 - t) * target + t * e  =>  v = e - target = (x_t - target) / t
+            goal = target if ids[0, 0] == 1 else -target
+            return (noised - goal) / timesteps.view(-1, 1, 1, 1)
+
+    cond, uncond = torch.ones(2, 4, dtype=torch.long), torch.zeros(2, 4, dtype=torch.long)
+    want = ((target + 1) * 127.5).round()
+    out = image_generate(Exact(), cond, uncond, steps=5)
+    assert out.dtype == torch.uint8 and len(calls) == 5
+    assert (out.float() - want).abs().max() <= 1
+    # guidance 2: v_uncond + 2 * (v_cond - v_uncond) heads for 2 * target - (-target)
+    out = image_generate(Exact(), cond, uncond, steps=5, guidance=2.0)
+    assert len(calls) == 15
+    assert (out.float() - ((3 * target).clamp(-1, 1) + 1) * 127.5).abs().max() <= 1
+
+
+def test_dit_meta_build():
+    """the sharded paths build on meta, then init: every dit module must get values."""
+    with torch.device("meta"):
+        model = Qwen3DiT(**DIT)
+    materialize(model, torch.device("cpu"))
+    model.init_weights()
+    batch = dit_batch()
+    out = model(batch["input_ids"], noised=to_unit_range(batch["pixel_values"]),
+                timesteps=torch.tensor([0.2, 0.9]))
+    assert out.abs().max() == 0, "prediction should start at 0"
+    for name, p in model.named_parameters():
+        assert torch.isfinite(p).all() and (
+            p.ndim < 2 or name.startswith("patch_out") or p.std() > 0
+        ), name
+    for refuse in (lambda: model.tp_plan(2), model.cp_plan, model.pp_plan):
+        try:
+            refuse()
+        except NotImplementedError:
+            continue
+        raise AssertionError("the dit should refuse tp, cp and pp")
 
 
 # --- fsdp ------------------------------------------------------------------

@@ -145,3 +145,28 @@ def balance_stats(load: torch.Tensor) -> dict[str, torch.Tensor]:
         "moe/max_load": share.max(),
         "moe/dead_experts": (load == 0).sum().float(),
     }
+
+
+@torch.no_grad()
+def balance_router_bias(layers: list[nn.Module], rate: float, reduce=None) -> dict[str, torch.Tensor]:
+    """
+    aux-loss-free load balancing, once per optimizer step. each layer has a
+    `load` buffer (tokens per expert since the last call) and a `router_bias`
+    buffer added to its scores when picking experts; the bias moves by `rate`,
+    up for experts that got fewer tokens than the layer's mean and down for
+    those that got more. returns the spread (see balance_stats).
+
+    `reduce(tensor)` sums a tensor in place over every rank that saw
+    different data, so all ranks apply the same update and the bias stays
+    replicated.
+    """
+    if not layers:
+        return {}
+    load = torch.stack([moe.load for moe in layers])
+    if reduce is not None:
+        load = reduce(load)
+    step = rate * torch.sign(load.mean(dim=-1, keepdim=True) - load)
+    for moe, delta in zip(layers, step, strict=True):
+        moe.router_bias += delta.to(moe.router_bias.dtype)
+        moe.load.zero_()
+    return balance_stats(load)

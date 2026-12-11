@@ -1,5 +1,7 @@
 import torch.nn as nn
 
+from torchure.models.dit.dit import Qwen3DiT
+from torchure.models.inkling2.inkling2 import Inkling2
 from torchure.models.kimi_k31.kimi_k31 import KimiK31
 from torchure.models.llama3.llama3 import Llama3
 from torchure.models.looped.looped import LoopedQwen3
@@ -12,8 +14,10 @@ MODEL_REGISTRY = {
     "olmo3": Olmo3,
     "llama3": Llama3,
     "kimi_k31": KimiK31,
+    "inkling2_mini": Inkling2,
     "looped_qwen3": LoopedQwen3,
     "qwen3_vl": Qwen3VL,
+    "qwen3_dit": Qwen3DiT,
 }
 
 

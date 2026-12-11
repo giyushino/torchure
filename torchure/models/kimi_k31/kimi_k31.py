@@ -58,7 +58,7 @@ from torchure.models.layers import (
     positions,
     to_compute_dtype,
 )
-from torchure.models.moe import ExpertBank, GroupedLinear, balance_stats, sort_by_expert
+from torchure.models.moe import ExpertBank, GroupedLinear, balance_router_bias, sort_by_expert
 
 
 def situ_glu(gate: torch.Tensor, up: torch.Tensor, beta: float, linear_beta: float) -> torch.Tensor:
@@ -686,29 +686,9 @@ class KimiK31(LanguageModel):
         """
         return [moe.experts for moe in self.moe_layers()]
 
-    @torch.no_grad()
     def balance_step(self, reduce=None) -> dict[str, torch.Tensor]:
-        """
-        aux-loss-free load balancing, once per optimizer step. every layer's
-        router bias moves by `router_bias_rate`: up for experts that got fewer
-        tokens than the mean since the last call, down for those that got more.
-        returns the spread (see moe.balance_stats).
-
-        `reduce(tensor)` sums a tensor in place over every rank that saw
-        different data, so all ranks apply the same update and the bias stays
-        replicated.
-        """
-        layers = self.moe_layers()
-        if not layers:
-            return {}
-        load = torch.stack([moe.load for moe in layers])
-        if reduce is not None:
-            load = reduce(load)
-        step = self.router_bias_rate * torch.sign(load.mean(dim=-1, keepdim=True) - load)
-        for moe, delta in zip(layers, step, strict=True):
-            moe.router_bias += delta.to(moe.router_bias.dtype)
-            moe.load.zero_()
-        return balance_stats(load)
+        """router-bias load balancing over every moe layer (moe.balance_router_bias)."""
+        return balance_router_bias(self.moe_layers(), self.router_bias_rate, reduce)
 
     def forward(
         self,
