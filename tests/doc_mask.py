@@ -1,7 +1,9 @@
 """
 document masking (models/layers.py doc_mask): a packed row under doc_mask
 must give the same logits as running each of its documents on its own,
-for qwen3, llama3 and olmo3 (sliding windows shorter than the row).
+for qwen3, llama3 and olmo3 (sliding windows shorter than the row). the
+BlockMask, which doc_mask builds from the doc ids directly, must be the one
+flex attention's create_block_mask builds from the mask function.
 
     uv run tests/doc_mask.py          # cuda if available, else cpu
 
@@ -10,6 +12,7 @@ the flex kernel itself is only exercised on cuda.
 """
 
 import torch
+from torch.nn.attention.flex_attention import create_block_mask
 
 from torchure.models.layers import doc_mask
 from torchure.models.llama3.llama3 import Llama3
@@ -46,6 +49,27 @@ def test_positions() -> None:
     print("ok  positions restart after every eos")
 
 
+def test_block_mask() -> None:
+    gen = torch.Generator().manual_seed(0)
+    cases = 0
+    # rows that end mid-block too, docs from a few tokens to several blocks
+    for S, eos_rate in ((512, 0.004), (512, 0.05), (1000, 0.002), (1000, 0.02), (90, 0.1), (1024, 0)):
+        ids = torch.full((4, S), EOS + 1)
+        ids[torch.rand(4, S, generator=gen) < eos_rate] = EOS
+        ids = ids.to(DEVICE)
+        windows = (None, 1, 60, 128, 129, 200, 257, 400, 2000)
+        _, masks = doc_mask(ids, EOS, windows)
+        for window, mask in masks.items():
+            want = create_block_mask(mask.mask_mod, 4, None, S, S, device=ids.device)
+            for field in ("kv_num_blocks", "kv_indices", "full_kv_num_blocks", "full_kv_indices",
+                          "q_num_blocks", "q_indices", "full_q_num_blocks", "full_q_indices"):
+                got, ref = getattr(mask, field), getattr(want, field)
+                assert got.dtype == ref.dtype and torch.equal(got, ref), (S, eos_rate, window, field)
+            assert mask.seq_lengths == want.seq_lengths and mask.BLOCK_SIZE == want.BLOCK_SIZE
+            cases += 1
+    print(f"ok  block mask: same as create_block_mask's in {cases} cases")
+
+
 def check_model(name: str, model: torch.nn.Module, tol: float) -> None:
     gen = torch.Generator().manual_seed(0)
     model = model.to(DEVICE)
@@ -78,6 +102,7 @@ def main() -> None:
     torch.manual_seed(0)
     tol = 2e-2 if DEVICE == "cuda" else 1e-4
     test_positions()
+    test_block_mask()
     qwen = Qwen3(num_layers=2, num_heads=4, num_kv_heads=2, emb_dim=128, head_dim=32,
                  vocab_size=512)
     qwen.init_weights()

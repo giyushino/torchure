@@ -273,6 +273,9 @@ class MixtureLoader:
                             unshifted; shifting is the objective's job
         pixel_values        uint8 (micro_batch_size, 3, S, S), caption sources
                             only. the model normalizes them
+        source              int64 (micro_batch_size,), mixes of several
+                            sources only: each row's index into `names`
+                            (per-source loss; never a model input)
 
     state_dict / load_state_dict for checkpoints.
 
@@ -371,6 +374,8 @@ class MixtureLoader:
         self._labels_step: int | None = None
         self._labels: np.ndarray | None = None
         self._labels_credit = self._credit
+        # set by load_state_dict: the mix script differs from the checkpoint's
+        self.mix_changed = False
 
     def reseed(self, seed: int, step: int = 0) -> None:
         """a different shuffle (block order, windows, step plans). before the first batch only."""
@@ -427,7 +432,22 @@ class MixtureLoader:
             # uint8: normalizing is the vision model's job (siglip and clip
             # differ), on the gpu, after a 4x smaller host->device copy
             batch["pixel_values"] = stacked("pixel_values", torch.uint8)
+        if len(self.names) > 1:
+            source = torch.empty(self.micro, dtype=torch.int64, pin_memory=self.pin_memory)
+            source.numpy()[:] = labels[start:start + self.micro]
+            batch["source"] = source
         return batch
+
+    def epochs(self) -> dict[str, float]:
+        """
+        how many times this rank's stream of each source has been through its
+        share of the data, counted in windows read (the loader runs a batch
+        or so ahead of training). a source past 1 is repeating itself.
+        """
+        return {
+            name: s.epoch + s.window / s._num_windows(s.epoch)
+            for name, s in self.streams.items()
+        }
 
     def _shape(self) -> dict:
         return {"dp_size": self.dp_size, "global_batch_size": self.global_batch,
@@ -451,7 +471,8 @@ class MixtureLoader:
             assert state[key] == value, (
                 f"mixture state has {key}={state[key]}, this run has {value}"
             )
-        if state["mix_text"] != self.mix_text:
+        self.mix_changed = state["mix_text"] != self.mix_text
+        if self.mix_changed:
             print(f"note: data.{'mix' if self.mix_path else 'source'} "
                   f"({self.mix_path or self.mix_text}) changed since the checkpoint; "
                   "the new schedule applies from here")

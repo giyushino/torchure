@@ -273,7 +273,7 @@ class RawSource:
     def tokenize(self, texts: list[str]) -> np.ndarray:
         """docs -> one flat token array, each doc followed by eos."""
         encodings = self.rows.tokenizer.encode_batch(texts)
-        lengths = np.fromiter((len(e.ids) + 1 for e in encodings), np.int64, len(encodings))
+        lengths = np.fromiter((len(e) + 1 for e in encodings), np.int64, len(encodings))
         flat = np.empty(int(lengths.sum()), dtype=self.dtype)
         end = 0
         for enc, n in zip(encodings, lengths, strict=True):

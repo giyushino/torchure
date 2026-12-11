@@ -83,7 +83,9 @@ def main():
 
     def old(h):
         # The previous no_grad path ran the training autograd.Function forward.
-        return _FusedLinearCE.apply(h.flatten(0, 1), w, labels.flatten(), -100, chunk, None)
+        return _FusedLinearCE.apply(
+            h.flatten(0, 1), w, labels.flatten(), -100, chunk, None, None, None
+        )
 
     def new(h):
         return fused_linear_cross_entropy(h, w, labels, chunk_size=chunk)
