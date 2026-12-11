@@ -4,11 +4,13 @@ loss functions.
 """
 
 from torchure.objectives.autoregressive import ARObjective
+from torchure.objectives.flow_matching import FlowMatchingObjective
 from torchure.objectives.masked_diffusion import MaskedDiffusionObjective
 
 OBJECTIVE_REGISTRY = {
     "AR": ARObjective,
     "masked_diffusion": MaskedDiffusionObjective,
+    "flow_matching": FlowMatchingObjective,
 }
 
 

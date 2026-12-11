@@ -22,6 +22,7 @@ from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.prefetcher import CUDAPrefetcher, move_batch
 from torchure.models.builder import build_model
+from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
 from torchure.parallelism.context_parallel import CP
@@ -40,6 +41,14 @@ except ImportError:
 # i think we can remove this soon, forgot what version
 # of pytorch this is no longer needed for
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+# the tokenizer's thread pool (rayon) defaults to one thread per core, per
+# rank. on a 384-core box that is no faster than 16 threads at tokenizing a
+# 16MB block, and while the loader tokenizes its look-ahead windows at
+# startup those threads slow the training thread, which is tracing for
+# torch.compile: the first step took ~9s instead of ~3s with a warm compile
+# cache. read when the pool is first used, so setting it here is in time
+os.environ.setdefault("RAYON_NUM_THREADS", str(min(16, os.cpu_count() or 16)))
 
 # tf32 for the fp32 matmuls bf16 autocast leaves alone (rope, some reductions)
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -142,6 +151,12 @@ class Trainer:
             f"data sources end docs with token {self.dataloader.eos_id}, but "
             f"data.eos_token is {self.eos_id}"
         )
+        # a mix's loss per source: the loader labels each row with its
+        # source and the objective (one that can) sums the losses by it
+        self.source_loss: SourceLoss | None = None
+        if len(self.dataloader.names) > 1 and hasattr(self.objective, "source_loss"):
+            self.source_loss = SourceLoss(len(self.dataloader.names), self.device)
+            self.objective.source_loss = self.source_loss
         self.global_batch_size = self.config["data"]["global_batch_size"]
         self.micro_batch_size = self.config["data"]["micro_batch_size"]
         # held-out loss every eval_every steps (None = never), on batches
@@ -246,6 +261,8 @@ class Trainer:
                 # The loader planned the just-completed step using its zero-based index.
                 **({f"mix/{name}": w for name, w in self.dataloader.weights(step - 1).items()}
                    if len(self.dataloader.names) > 1 else {}),
+                # rank 0's streams; the other ranks' are within a window of them
+                **{f"epoch/{name}": e for name, e in self.dataloader.epochs().items()},
                 **extra,
             },
             step=step,
@@ -733,6 +750,9 @@ class Trainer:
             if held is not None:
                 self._resumed_batch = held["next_batch"]
             self.checkpointer.load_dataloader(self.dataloader, step, dp_rank)
+            if self.dataloader.mix_changed and self._resumed_batch is not None:
+                # its source labels index the checkpoint's SOURCES, not this mix's
+                self._resumed_batch.pop("source", None)
         else:
             # a fresh shuffle, not the start of the run's own order again
             # (which the same seed would replay). it can still overlap what
@@ -842,7 +862,9 @@ class Trainer:
         with self._autocast():
             if self.pp.is_last:
                 return self.objective.compute_loss(self.model, batch) * scale
-            inputs = {k: v for k, v in batch.items() if k not in ("input_ids", "labels")}
+            inputs = {
+                k: v for k, v in batch.items() if k not in ("input_ids", "labels", "source")
+            }
             ids = batch["input_ids"]
             if self.cp is not None:
                 # what the objective does on the last stage
@@ -915,6 +937,27 @@ class Trainer:
         # loss is this rank's; _run_steps averages it over the sync axis at log points
         return {"loss": loss, "grad_norm": grad_norm, **self._balance_experts()}
 
+    def _source_losses(self) -> dict[str, float]:
+        """
+        a mix's mean training loss per source over the tokens seen since the
+        last call ({} for a single source). a collective: every rank calls it
+        at the same log point. a source with no rows in the window is left out.
+        """
+        if self.source_loss is None:
+            return {}
+        stats = self.source_loss.stats
+        # sums over this rank's tokens; tp peers hold the same ones
+        for axis in ("pp", "dp", "cp"):
+            if self.mesh.sizes.get(axis, 1) > 1:
+                all_reduce(stats, self.mesh, axis, "sum")
+        sums, counts = stats.tolist()
+        stats.zero_()
+        return {
+            f"loss/{name}": total / count
+            for name, total, count in zip(self.dataloader.names, sums, counts, strict=True)
+            if count > 0
+        }
+
     def _balance_experts(self) -> dict[str, torch.Tensor]:
         """
         moe router-bias balancing, once per optimizer step. expert loads are
@@ -979,6 +1022,7 @@ class Trainer:
                 loss = loss_sum.item() / window
                 gnorm = gnorm_sum.item() / window
                 extra = {name: total.item() / window for name, total in extra_sums.items()}
+                extra.update(self._source_losses())
                 elapsed = time.perf_counter() - t0
                 windows.append((done, window, elapsed))
                 step_time = elapsed / window
@@ -988,7 +1032,12 @@ class Trainer:
                         f"step={done} || loss={loss:.4f} || gnorm={gnorm:.3f} "
                         f"|| lr={self.scheduler.get_last_lr()[0]:.2e} "
                         f"|| tps={tokens_per_step / step_time:.0f}"
-                        + "".join(f" || {name}={value:.3g}" for name, value in extra.items())
+                        + "".join(
+                            # a source's loss, like the step's
+                            f" || {name}={value:.4f}" if name.startswith("loss/")
+                            else f" || {name}={value:.3g}"
+                            for name, value in extra.items()
+                        )
                     )
                 loss_sum.zero_()
                 gnorm_sum.zero_()

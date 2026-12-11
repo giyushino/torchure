@@ -75,7 +75,11 @@ def main() -> None:
     # cuda the trainer runs on cpu over gloo (fp32; for tests, not training)
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
-    dist.init_process_group(args.backend, timeout=timedelta(minutes=10))
+    # named, not left to the default: with backend=None torch 2.14 reports
+    # every group's backend as "undefined", and collective.py picks its p2p
+    # and avg paths by backend name (it took the gloo ones on nccl)
+    backend = args.backend or ("nccl" if torch.cuda.is_available() else "gloo")
+    dist.init_process_group(backend, timeout=timedelta(minutes=10))
 
     try:
         trainer = Trainer(
