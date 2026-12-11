@@ -23,7 +23,7 @@ It's meant for:
 | | |
 |---|---|
 | **Models** | Qwen3 (dense), Llama 3, OLMo 3 (sliding-window attention), and a Kimi-style mixture-of-experts model with linear attention |
-| **Experimental** | A masked-diffusion LM, a looped transformer, and a Qwen3 + SigLIP VLM (see [Configs](#configs) and `notes/EXPERIMENTAL_ARCHS.md`) |
+| **Experimental** | A masked-diffusion LM, a looped transformer, a Qwen3 + SigLIP VLM, and a text-to-image diffusion transformer (see [Configs](#configs) and `notes/EXPERIMENTAL_ARCHS.md`) |
 | **Parallelism** | DDP, FSDP (a from-scratch FSDP2), HSDP, tensor + sequence parallel, context parallel (ring attention), expert parallel and pipeline parallel (GPipe, 1F1B), combined on one device mesh ([which combinations](#configs)) |
 | **Data** | Streams datasets straight from the Hugging Face Hub, HTTP or local disk (jsonl, parquet, pre-tokenized shards) and tokenizes on the fly, so there's no preprocessing step. Weighted mixes of several datasets whose weights can change over training |
 | **Training** | bf16, fused linear + cross-entropy loss, `torch.compile`, activation checkpointing, document masking, WSD/cosine schedules, held-out loss during training, optional wandb logging |
@@ -36,7 +36,7 @@ You need Python 3.14, [uv](https://docs.astral.sh/uv/), and an NVIDIA GPU.
 
 ```bash
 git clone <this repo> && cd torchure
-uv sync                      # extras: --extra wandb (logging), --extra vision (the VLM)
+uv sync                      # extras: --extra wandb (logging), --extra vision (the VLM and the image model)
 ```
 
 > **Driver note:** torch is installed from PyTorch's CUDA 13.2 index, which
@@ -113,7 +113,8 @@ Each run is described by one JSON file. A few things to know:
   in any mix (up to `pp` x `dp_shard` x `cp` x `tp`), and with `ep` plus
   `tp` for the MoE model. `ep` does not combine with `cp` or `pp`: the MoE
   model supports neither. Qwen3, Llama 3, OLMo 3 and the looped model
-  support `tp`, `cp` and `pp`; the VLM supports `pp` only. Context and
+  support `tp`, `cp` and `pp`; the VLM supports `pp` only, and the image
+  diffusion model none of the three. Context and
   pipeline parallel are tested on CPU only so far: they have not been run
   or measured on GPUs. A config that asks for something unsupported fails
   at startup with the reason.
@@ -143,6 +144,7 @@ Starting points:
 | `qwen3_diffusion_climbmix.json` | experimental: masked-diffusion LM, sampled with `torchure.inference.diffusion_generate` |
 | `looped_qwen3_climbmix.json` | experimental: looped transformer |
 | `qwen3_vl_coco.json` | experimental: Qwen3 + SigLIP VLM on COCO captions (needs `uv sync --extra vision`) |
+| `qwen3_dit_coco.json` | experimental: text-to-image diffusion transformer (flow matching, 64x64 pixels) on COCO captions, sampled with `torchure.inference.image_generate` (needs `uv sync --extra vision`) |
 
 ## Performance
 
@@ -195,15 +197,15 @@ torchure/
   core/          device mesh, collectives, a minimal DTensor, grad clipping
   parallelism/   ddp, fsdp2, tensor parallel (+ comm overlap), context
                  parallel, expert parallel, pipeline parallel
-  models/        qwen3, llama3, olmo3, kimi_k31, looped, vlm, shared layers and moe
+  models/        qwen3, llama3, olmo3, kimi_k31, looped, vlm, dit, shared layers and moe
   dataloader/    streaming sources, mixing, token shards, prefetch
   checkpoint/    sharded, async, reshardable checkpoints
-  objectives/    autoregressive and masked-diffusion objectives
+  objectives/    autoregressive, masked-diffusion and flow-matching objectives
   loss/          cross entropy and fused linear + cross entropy
   optimizer/     optimizer and lr schedule builders
   train/         entrypoint, trainer
   profiling/     comm / compute overlap profiler
-  inference/     export, perplexity, chat, diffusion sampling
+  inference/     export, perplexity, chat, diffusion sampling (text and image)
   config.py      config loading, inheritance and validation
 configs/         run configs
 mixes/           data mix scripts

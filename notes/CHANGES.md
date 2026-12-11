@@ -452,3 +452,59 @@ itself builds bf16 cuda tensors.
 - cp's attention kernel is still plain matmul + softmax with an fp32
   (S_local x S_local) score matrix per head per ring step: at seq 16k it
   needs `activation_checkpointing`, and it will not be fast.
+
+---
+
+# Round 4 follow-up (2026-12-08): cp / pp first run on gpus (correctness only)
+
+cp and pp had only ever run on cpu / gloo. First gpu runs: 2x H100 NVL, nccl,
+bf16 autocast, torch 2.14.1 (cu132). One of the two gpus was shared with
+another job, so nothing here is a throughput number.
+
+## Bug: every p2p op failed on nccl
+
+`train.py` called `dist.init_process_group(None)`. On torch 2.14.1
+`dist.get_backend(group)` then returns `"undefined"`, and `collective.py`
+picks two paths by backend name:
+
+- `_host_p2p` (`!= "nccl"`) copied p2p tensors to cpu, and
+  `batch_isend_irecv` raised `No backend type associated with device type
+  cpu`. Hit at startup in `PP.finish_init` (`send_recv`); the cp ring
+  (`ring_send_recv`) goes through the same check.
+- `all_reduce` / `reduce_scatter` with `"avg"` took the gloo emulation
+  (divide, then sum) on nccl. Harmless, but every earlier ddp / fsdp gpu
+  number used it.
+
+Fix: `train.py` names the backend (`nccl` with cuda, else `gloo`; `--backend`
+still overrides). `"avg"` on nccl is now the native `ReduceOp.AVG`. Reproduced
+and verified with a 4-layer, 128-wide qwen3: it is a comm error, so model size
+doesn't matter.
+
+## Checked
+
+Same tiny qwen3 (seq 1024, micro batch 4 x 2 accumulated, ClimbMix):
+
+| run | result |
+|---|---|
+| pp=2 (1f1b), 30 steps | runs; loss 11.81 -> 10.49 |
+| pp=2 (gpipe), 30 steps | runs; same losses as 1f1b |
+| dp=1 x cp=2 (zigzag) + activation checkpointing, 30 steps | runs; loss 11.78 -> 10.44 |
+| the same at seq 16384, micro batch 1 | runs; 8.2 GiB peak |
+| pp=2 resumed from a single-gpu step-10 checkpoint, steps 11..30 | single-gpu losses to 1e-4 (the 4 logged decimals), grad norm to 1e-3 |
+| dp=1 x cp=2 resumed the same way | same: 1e-4 / 1e-3 |
+
+The last two rows are the trainer test's method (tests/trainer.py) on gpus:
+the reference's weights, adam state and data stream, on another mesh. So
+bf16 through the ring's fp32 score matrix, the async ring hop and pp's p2p
+pairs all reproduce single-gpu training over nccl.
+
+One warning, pp only, on the first backward: `Attempting to run cuBLAS, but
+there was no current CUDA context` (autograd's worker thread; torch sets the
+context and carries on).
+
+## Not done
+
+- The real configs (`qwen3_dense_climbmix_pp_h100.json`,
+  `qwen3_dense_climbmix_cp_h100.json` at 0.6B): needs two free gpus. No
+  throughput, pp bubble or ring overlap number exists yet.
+- cp or pp together with dp > 1, fsdp or tp on gpus (cpu / gloo only).
