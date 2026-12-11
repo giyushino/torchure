@@ -1,0 +1,67 @@
+{
+  "model": {
+    "name": "qwen3_dit",
+    "config": {
+      "num_layers": 12,
+      "num_heads": 12,
+      "num_kv_heads": 12,
+      "emb_dim": 768,
+      "head_dim": 64,
+      "vocab_size": 151936,
+      "image_token_id": 151655,
+      "image_size": 64,
+      "patch_size": 4
+    }
+  },
+  "mesh": {
+    "dp": 1
+  },
+  "optimizer": {
+    "name": "adamw",
+    "config": {
+      "lr": 0.0002,
+      "weight_decay": 0.0,
+      "betas": [
+        0.9,
+        0.99
+      ],
+      "fused": true
+    },
+    "max_norm": 1.0,
+    "scheduler": {
+      "type": "wsd",
+      "warmup_ratio": 0.01,
+      "decay_ratio": 0.1,
+      "total_steps": 50000
+    }
+  },
+  "objective": {
+    "name": "flow_matching",
+    "config": {
+      "cond_drop": 0.1,
+      "null_token_id": 151662
+    }
+  },
+  "data": {
+    "source": {
+      "path": "hf://datasets/jxie/coco_captions",
+      "files": "data/train-*",
+      "text_field": "caption",
+      "image_field": "image",
+      "window_blocks": 16
+    },
+    "tokenizer": "Qwen/Qwen3-0.6B",
+    "eos_token": "<|endoftext|>",
+    "pad_token": "<|fim_pad|>",
+    "seed": 42,
+    "global_batch_size": 256,
+    "micro_batch_size": 256,
+    "seq_len": 288,
+    "workers": 8
+  },
+  "checkpointing": {
+    "save_steps": 5000,
+    "resume": null
+  },
+  "run_name": "qwen3_dit_coco"
+}
