@@ -1,5 +1,5 @@
 """
-cpu tests for the olmo3, kimi-k3.1 and llama3 model files.
+cpu tests for the olmo3, kimi-k3.1, llama3 and inkling 2 mini model files.
 
 run: uv run tests/models.py
 
@@ -9,7 +9,9 @@ return_final_hidden), the architecture invariants that make them not just
 qwen3 with new names (olmo post-norm + 3:1 sliding:full + yarn; kimi
 kda/mla hybrid + latent moe + situ-glu + block attn-res), and causality
 of the kda scan / sliding window, which are the two places a silent
-future leak would still train.
+future leak would still train. inkling 2 mini: its chunked attention
+against a dense reference, the loop (shared weights, every pass from the
+same input, messages), and the logit softcap in the fused loss.
 """
 
 import math
@@ -18,7 +20,15 @@ import torch
 import torch.nn.functional as F
 
 from torchure.core.meta import materialize
+from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
 from torchure.models.builder import build_model
+from torchure.models.inkling2.inkling2 import (
+    Inkling2,
+    InklingCore,
+    InklingMoE,
+    MessageGate,
+    sink_attention,
+)
 from torchure.models.kimi_k31.kimi_k31 import (
     KimiK31,
     LatentMoE,
@@ -46,6 +56,13 @@ KIMI_CFG = {
 LLAMA_CFG = {
     "num_layers": 4, "num_heads": 4, "num_kv_heads": 2, "emb_dim": 64,
     "vocab_size": 128, "ffn_dim": 128,
+}
+# 4 blocks of 2 layers (sliding, full); the middle two blocks loop
+INKLING_CFG = {
+    "num_layers": 8, "emb_dim": 64, "num_heads": 4, "num_kv_heads": 2, "head_dim": 16,
+    "vocab_size": 128, "block_size": 2, "loop_start": 2, "loop_end": 6, "num_passes": 3,
+    "gate_rank": 8, "sliding_window": 4, "rel_dim": 4, "rel_extent": 6,
+    "num_experts": 8, "experts_per_token": 2, "expert_dim": 32,
 }
 SEQ = 12
 
@@ -315,14 +332,213 @@ def test_moe_dispatch():
     print("kimi_k31: grouped expert dispatch, load counting, bias balancing ok")
 
 
+def dense_sink_attention(q, k, v, rel_logits, sink, window, key_mask):
+    """sink_attention as the reference model writes it: full (S, S) scores, bias by gather."""
+    B, H, S, d = q.shape
+    groups, extent = H // k.shape[1], rel_logits.shape[-1]
+    k, v = k.repeat_interleave(groups, dim=1), v.repeat_interleave(groups, dim=1)
+    position = torch.arange(S)
+    distance = position[:, None] - position[None, :]
+    bias = rel_logits.gather(-1, distance.clamp(0, extent - 1).expand(B, H, S, S))
+    bias = bias.masked_fill((distance < 0) | (distance >= extent), 0.0)
+    scores = q @ k.transpose(-1, -2) * d ** -0.5 + bias
+    allowed = (distance >= 0).expand(B, 1, S, S)
+    if window is not None:
+        allowed = allowed & (distance < window)
+    if key_mask is not None:
+        allowed = allowed & key_mask[:, None, None, :]
+    scores = scores.masked_fill(~allowed, float("-inf"))
+    probs = torch.cat([scores, sink[..., None]], dim=-1).softmax(dim=-1)[..., :-1]
+    return probs @ v
+
+
+def test_inkling_attention():
+    """chunked scoring and the skewed bias are the dense (S, S) computation."""
+    torch.manual_seed(0)
+    B, H, K, S, d = 2, 4, 2, 23, 8
+    q, k, v = torch.randn(B, H, S, d), torch.randn(B, K, S, d), torch.randn(B, K, S, d)
+    sink = torch.randn(B, H, S)
+    mask = torch.ones(B, S, dtype=torch.bool)
+    mask[0, 5:9] = False
+    mask[1, -3:] = False
+    # (window, bias extent, queries per chunk)
+    cases = [
+        (4, 4, None), (4, 4, 3), (4, 4, 7), (6, 6, 6), (30, 30, None),
+        (None, 6, None), (None, 6, 5), (None, 40, None), (None, 40, 4),
+    ]
+    for window, extent, chunk in cases:
+        rel = torch.randn(B, H, S, extent)
+        for key_mask in (None, mask):
+            got = sink_attention(q, k, v, rel, sink, window, key_mask, chunk)
+            want = dense_sink_attention(q, k, v, rel, sink, window, key_mask)
+            assert torch.allclose(got, want, atol=1e-5), (window, extent, chunk)
+    # the sink only takes probability away: a huge one silences the layer
+    out = sink_attention(q, k, v, torch.zeros(B, H, S, 4), torch.full((B, H, S), 50.0), 4)
+    assert out.abs().max() < 1e-6
+    print("inkling2_mini: chunked sink attention == dense reference (windows, bias, masks) ok")
+
+
+def test_inkling():
+    model = build(Inkling2, INKLING_CFG)
+    vocab = INKLING_CFG["vocab_size"]
+    check_trainer_contract(model, vocab, "inkling2_mini")
+    check_meta_init(Inkling2, INKLING_CFG, "inkling2_mini")
+
+    layers = model.layers()
+    assert [layer.attn.window for layer in layers] == [4, None] * 4
+    assert [layer.is_boundary for layer in layers] == [True, False] * 4
+    assert [layer.message_gates is not None for layer in layers] == [False] * 2 + [True] * 4 + [False] * 2
+    assert len(model.blocks) == 5 and isinstance(model.core, InklingCore)
+    assert len(model.core.layers) == 4 and model.depth == 8 + 2 * 4
+    assert model.lm_head.weight is not model.token_emb.weight
+    # looping adds visits, not weights
+    sd = model.state_dict()
+    assert len({v.data_ptr() for v in sd.values()}) == len(sd), "aliased state_dict entries"
+    once = Inkling2(**INKLING_CFG | {"num_passes": 1})
+    assert sum(p.numel() for p in once.parameters()) == sum(p.numel() for p in model.parameters())
+
+    plan = model.tp_plan(2)
+    assert plan["regions"] == [] and plan["vocab"] == [model.token_emb, model.lm_head]
+    assert len(model.ep_plan()) == 8
+    for refuse in (model.cp_plan, model.pp_plan):
+        try:
+            refuse()
+        except NotImplementedError:
+            continue
+        raise AssertionError(f"inkling2.{refuse.__name__} should not exist yet")
+
+    # the depth-mix and message queries start at zero and the gates near
+    # identity; move them so every path below carries signal
+    torch.manual_seed(1)
+    for name, param in model.named_parameters():
+        if name.endswith(("res_q", "message_q", "taps")):
+            torch.nn.init.normal_(param, std=0.5)
+        elif "message_gates" in name:
+            torch.nn.init.normal_(param, std=0.3)
+    ids = torch.randint(0, vocab, (2, SEQ))
+    out = model(ids)
+
+    # causality, through the convs, the attention and three passes
+    changed = ids.clone()
+    changed[:, 8:] = (changed[:, 8:] + 1) % vocab
+    out_changed = model(changed)
+    assert torch.allclose(out[:, :8], out_changed[:, :8], atol=1e-5), "future leak"
+    assert not torch.allclose(out[:, 8:], out_changed[:, 8:]), "change inert"
+
+    # padding is not attended to and is zeros to the convs, and there is no
+    # absolute position: a left-padded row is the row alone
+    padded = torch.cat([torch.zeros(2, 3, dtype=torch.long), ids], dim=1)
+    mask = torch.ones_like(padded, dtype=torch.bool)
+    mask[:, :3] = False
+    assert torch.allclose(model(padded, attention_mask=mask)[:, 3:], out, atol=1e-5), "padding leaks"
+    assert not torch.allclose(model(padded)[:, 3:], out, atol=1e-5), "padding mask inert"
+
+    # the loop: passes change the function; with the messages gated out
+    # every pass is the first one again (each starts from the same input)
+    model.core.num_passes = 1
+    out_once = model(ids)
+    model.core.num_passes = 3
+    assert not torch.allclose(out, out_once, atol=1e-4), "passes inert"
+    with torch.no_grad():
+        for module in model.modules():
+            if isinstance(module, MessageGate):
+                module.forget_proj.weight.zero_()
+                module.write_proj.weight.zero_()
+    assert torch.allclose(model(ids), out_once, atol=1e-5), "a pass didn't restart from the loop's input"
+
+    # activation checkpointing (per layer visit): same loss and grads
+    grads = {}
+    for flag in (False, True):
+        m = build(Inkling2, INKLING_CFG, seed=2)
+        m.activation_checkpointing = flag
+        m(ids).float().square().mean().backward()
+        grads[flag] = {n: p.grad for n, p in m.named_parameters()}
+        # a core layer's load counts every pass (checkpointing counts each
+        # visit twice, forward and re-run; balancing only reads ratios)
+        loads = torch.stack([moe.load.sum() for moe in m.moe_layers()])
+        assert (loads / loads[0]).tolist() == [1.0] * 2 + [3.0] * 4 + [1.0] * 2, loads
+    for n, g in grads[False].items():
+        assert torch.allclose(g, grads[True][n], rtol=1e-4, atol=1e-7), f"checkpointing: {n}"
+    print("inkling2_mini: layer pattern, loop (shared weights, restart, messages), causality, "
+          "padding, checkpointing ok")
+
+
+def test_inkling_moe_and_softcap():
+    torch.manual_seed(0)
+    moe = InklingMoE(
+        emb_dim=16, expert_dim=12, num_experts=6, experts_per_token=2, route_scale=8.0,
+        gate_softcap=4.0, up_softcap=25.0,
+    )
+    moe.router_bias[4:] = -10.0
+    x = torch.randn(2, 9, 16)
+    out = moe(x)
+    z = x.reshape(18, 16)
+    scores = torch.sigmoid(moe.router(z))
+    _, indices = (scores + moe.router_bias).topk(2, dim=-1)
+    picked = scores.gather(-1, indices)
+    weights = 8.0 * picked / picked.sum(dim=-1, keepdim=True)
+    bank = moe.experts
+    naive = torch.zeros_like(z)
+    for n in range(18):
+        for slot in range(2):
+            e = indices[n, slot]
+            gate, up = bank.gate.weight[e] @ z[n], bank.up.weight[e] @ z[n]
+            hidden = 4 * torch.tanh(gate / 4) * torch.sigmoid(gate) * 25 * torch.tanh(up / 25)
+            naive[n] += weights[n, slot] * (bank.down.weight[e] @ hidden)
+    assert torch.allclose(out, naive.reshape(2, 9, 16), atol=1e-5), "dispatch != per-expert loop"
+    assert moe.load.sum() == 36 and (moe.load[4:] == 0).all()
+
+    model = build(Inkling2, INKLING_CFG, seed=3)
+    layer = model.moe_layers()[0]
+    layer.load.copy_(torch.tensor([9.0, 0, 3, 3, 3, 3, 3, 0]))
+    stats = model.balance_step()
+    rate = model.router_bias_rate
+    assert torch.allclose(layer.router_bias, rate * torch.tensor([-1.0, 1, 0, 0, 0, 0, 0, 1]))
+    assert layer.load.sum() == 0 and stats["moe/dead_experts"] >= 2
+
+    # the logit softcap: in the model's logits and, with the same value and
+    # grads, in the fused loss the trainer uses (it reads lm_head.weight)
+    model = build(Inkling2, INKLING_CFG | {"logit_softcap": 1.5}, seed=4)
+    with torch.no_grad():
+        model.lm_head.weight.mul_(40)
+    ids = torch.randint(0, 128, (2, SEQ))
+    logits = model(ids)
+    assert 1.4 < logits.abs().max() <= 1.5, logits.abs().max()
+    labels = ids.clone()
+    labels[0, :3] = -100
+    want = F.cross_entropy(logits.reshape(-1, 128), labels.reshape(-1), ignore_index=-100)
+    want.backward()
+    want_grads = {n: p.grad.clone() for n, p in model.named_parameters()}
+    model.zero_grad()
+    hidden = model(ids, return_final_hidden=True)
+    for chunk in (7, 64):
+        got = fused_linear_cross_entropy(
+            hidden, model.lm_head.weight, labels, -100, chunk, softcap=model.logit_softcap
+        )
+        assert torch.allclose(got, want, atol=1e-5), (got, want)
+        with torch.no_grad():
+            no_grad = fused_linear_cross_entropy(
+                hidden, model.lm_head.weight, labels, -100, chunk, softcap=model.logit_softcap
+            )
+        assert torch.allclose(no_grad, want, atol=1e-5)
+    uncapped = fused_linear_cross_entropy(hidden, model.lm_head.weight, labels, -100, 7)
+    assert (uncapped - want).abs() > 0.1, "the cap should matter in this test"
+    got.backward()
+    for n, p in model.named_parameters():
+        assert torch.allclose(p.grad, want_grads[n], rtol=1e-3, atol=1e-6), f"softcap grad: {n}"
+    print("inkling2_mini: expert dispatch, balancing, logit softcap in the fused loss ok")
+
+
 def test_registry_and_counts():
     for name, cfg in (("olmo3", OLMO_CFG), ("kimi_k31", KIMI_CFG), ("llama3", LLAMA_CFG)):
         model = build_model(name, cfg)
         assert len(model.blocks) == cfg["num_layers"], name
+    assert isinstance(build_model("inkling2_mini", INKLING_CFG), Inkling2)
     with torch.device("meta"):
         olmo = Olmo3()
         kimi = KimiK31()
         llama = Llama3()
+        inkling = Inkling2()
     # llama 3 8B
     llama_total = sum(p.numel() for p in llama.parameters()) / 1e9
     assert 8.0 < llama_total < 8.06, llama_total
@@ -331,8 +547,13 @@ def test_registry_and_counts():
     assert sum(b.attn.sliding_window is not None for b in olmo.blocks) == 24
     kimi_total = sum(p.numel() for p in kimi.parameters()) / 1e9
     assert 3.5 < kimi_total < 4.5, kimi_total
+    # inkling 2 mini's decoder: the release's 26.4B less the vision tower
+    inkling_total = sum(p.numel() for p in inkling.parameters()) / 1e9
+    assert 26.0 < inkling_total < 26.2, inkling_total
+    assert inkling.depth == 48 and len(inkling.blocks) == 13
+    assert sum(layer.attn.window is not None for layer in inkling.layers()) == 20
     print(f"registry ok; defaults: olmo3 {olmo_total:.2f}B, kimi_k31 {kimi_total:.2f}B, "
-          f"llama3 {llama_total:.2f}B")
+          f"llama3 {llama_total:.2f}B, inkling2_mini {inkling_total:.2f}B")
 
 
 if __name__ == "__main__":
@@ -341,5 +562,8 @@ if __name__ == "__main__":
     test_kimi()
     test_kda_chunkwise()
     test_moe_dispatch()
+    test_inkling_attention()
+    test_inkling()
+    test_inkling_moe_and_softcap()
     test_registry_and_counts()
     print("all model tests passed")

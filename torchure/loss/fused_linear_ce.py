@@ -11,7 +11,12 @@ and the GEMM count is the same as the unfused path.
 
 matches F.cross_entropy(reduction="mean", ignore_index=...). optional
 per-token `weights` scale each token's loss (and grad); the mean still
-divides by the number of non-ignored tokens.
+divides by the number of non-ignored tokens. optional `softcap` bounds the
+logits to `softcap * tanh(logits / softcap)` before the loss (a model with a
+logit softcap, e.g. inkling 2); its slope is folded into the stashed grads.
+optional `token_loss`, an (N,) fp32 buffer, is filled with each token's
+(weighted) loss, 0 where ignored: what the mean sums. it carries no grad
+(per-source loss logging, objectives/autoregressive.py).
 """
 
 import torch
@@ -31,16 +36,26 @@ def _compiled(fn, device: torch.device):
     return _COMPILED[fn]
 
 
-def _chunk_stats(hidden, weight, labels, row_weight):
-    logits = (hidden @ weight.t()).float()
+def _softcapped(logits: torch.Tensor, softcap: float | None) -> torch.Tensor:
+    return logits if softcap is None else softcap * torch.tanh(logits / softcap)
+
+
+def _cap_slope(capped: torch.Tensor, softcap: float) -> torch.Tensor:
+    """d(capped) / d(raw logits), from the capped value."""
+    return 1 - (capped / softcap) ** 2
+
+
+def _chunk_stats(hidden, weight, labels, row_weight, softcap):
+    logits = _softcapped((hidden @ weight.t()).float(), softcap)
     safe = labels.clamp_min(0).unsqueeze(1)
     lse = torch.logsumexp(logits, dim=-1)
     target = logits.gather(1, safe).squeeze(1)
-    return ((lse - target) * row_weight).sum(), logits, safe, lse, target
+    losses = (lse - target) * row_weight
+    return losses.sum(), losses, logits, safe, lse, target
 
 
-def _chunk_loss(hidden, weight, labels, row_weight):
-    return _chunk_stats(hidden, weight, labels, row_weight)[0]
+def _chunk_loss(hidden, weight, labels, row_weight, softcap):
+    return _chunk_stats(hidden, weight, labels, row_weight, softcap)[:2]
 
 
 def _chunk_fwd(
@@ -48,19 +63,27 @@ def _chunk_fwd(
     weight: torch.Tensor,      # (V, D) pre-cast to hidden.dtype
     labels: torch.Tensor,      # (C,) long
     row_weight: torch.Tensor,  # (C,) fp32: the token's weight, 0 on ignored rows
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    loss_sum, logits, safe, lse, target = _chunk_stats(hidden, weight, labels, row_weight)
+    softcap: float | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    loss_sum, losses, logits, safe, lse, target = _chunk_stats(
+        hidden, weight, labels, row_weight, softcap
+    )
 
     # d(loss_sum)/d(logits) = (softmax - onehot) * row weight. the softmax is
     # written straight in the activation dtype (no fp32 (C, V) buffer); the
     # target entry, where the onehot's -1 lands, is computed in fp32 and
     # rounded once, so a confident target keeps its small grad
-    grad_logits = (torch.exp(logits - lse.unsqueeze(1)) * row_weight.unsqueeze(1)).to(hidden.dtype)
+    grad_logits = torch.exp(logits - lse.unsqueeze(1)) * row_weight.unsqueeze(1)
     target_grad = (torch.exp(target - lse) - 1) * row_weight
+    if softcap is not None:
+        # through the cap, to the raw logits
+        grad_logits = grad_logits * _cap_slope(logits, softcap)
+        target_grad = target_grad * _cap_slope(target, softcap)
+    grad_logits = grad_logits.to(hidden.dtype)
     grad_logits.scatter_(1, safe, target_grad.to(hidden.dtype).unsqueeze(1))  # (C, V)
     grad_hidden = grad_logits @ weight                   # (C, D)
     # grad_W is accumulated by the caller with one addmm
-    return loss_sum, grad_hidden, grad_logits
+    return loss_sum, losses, grad_hidden, grad_logits
 
 
 def _row_weights(labels, ignore_index, weights) -> torch.Tensor:
@@ -108,7 +131,9 @@ def _scaled_grads(ctx, grad_out) -> tuple[torch.Tensor, torch.Tensor | None]:
 
 class _FusedLinearCE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, labels, ignore_index, chunk_size, weights):
+    def forward(
+        ctx, hidden, weight, labels, ignore_index, chunk_size, weights, softcap, token_loss
+    ):
         N, _ = hidden.shape
         w = weight.to(hidden.dtype)
         row_weight = _row_weights(labels, ignore_index, weights)
@@ -119,10 +144,12 @@ class _FusedLinearCE(torch.autograd.Function):
 
         for s in range(0, N, chunk_size):
             e = min(s + chunk_size, N)
-            chunk_loss, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
-                hidden[s:e], w, labels[s:e], row_weight[s:e]
+            chunk_loss, losses, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
+                hidden[s:e], w, labels[s:e], row_weight[s:e], softcap
             )
             loss_sum += chunk_loss
+            if token_loss is not None:
+                token_loss[s:e] = losses
             grad_hidden[s:e] = gh
             if grad_weight is not None and hidden.is_cuda:
                 # bf16 GEMM accumulating straight into the fp32 buffer: no
@@ -142,7 +169,7 @@ class _FusedLinearCE(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        return (*_scaled_grads(ctx, grad_out), None, None, None, None)
+        return (*_scaled_grads(ctx, grad_out), None, None, None, None, None, None)
 
 
 # vocab-parallel variant.
@@ -160,8 +187,8 @@ class _FusedLinearCE(torch.autograd.Function):
 # the three pieces between the collectives are compiled on cuda, like _chunk_fwd.
 
 
-def _vp_logits(hidden, weight):
-    logits = (hidden @ weight.t()).float()               # (C, V/tp) fp32
+def _vp_logits(hidden, weight, softcap):
+    logits = _softcapped((hidden @ weight.t()).float(), softcap)  # (C, V/tp) fp32
     return logits, logits.max(dim=-1).values
 
 
@@ -171,21 +198,28 @@ def _vp_stats(logits, row_max, safe, owned):
     return torch.stack([sum_exp, target])                # (2, C)
 
 
-def _vp_grads(logits, lse, target, row_weight, safe, owned, weight):
+def _vp_grads(logits, lse, target, row_weight, safe, owned, weight, softcap):
     loss_sum = ((lse - target) * row_weight).sum()
     # (softmax - onehot) * row weight, restricted to this rank's vocab rows;
     # as in _chunk_fwd, only the entry at `safe` is finished in fp32 (for a
     # row whose label another rank owns that is column 0, rewritten as is)
-    grad_logits = (torch.exp(logits - lse.unsqueeze(1)) * row_weight.unsqueeze(1)).to(weight.dtype)
+    grad_logits = torch.exp(logits - lse.unsqueeze(1)) * row_weight.unsqueeze(1)
     at_safe = logits.gather(1, safe).squeeze(1)
     safe_grad = (torch.exp(at_safe - lse) - owned) * row_weight
+    if softcap is not None:
+        grad_logits = grad_logits * _cap_slope(logits, softcap)
+        safe_grad = safe_grad * _cap_slope(at_safe, softcap)
+    grad_logits = grad_logits.to(weight.dtype)
     grad_logits.scatter_(1, safe, safe_grad.to(weight.dtype).unsqueeze(1))
     return loss_sum, grad_logits @ weight, grad_logits
 
 
 class _VocabParallelFusedLinearCE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights, loss_only):
+    def forward(
+        ctx, hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights, loss_only,
+        softcap, token_loss,
+    ):
         N, _ = hidden.shape
         w = weight.to(hidden.dtype)
         rows = weight.shape[0]
@@ -208,18 +242,20 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
             owned = owned_all[s:e].float()
             safe = safe_all[s:e]
 
-            logits, row_max = _compiled(_vp_logits, device)(hidden[s:e], w)
+            logits, row_max = _compiled(_vp_logits, device)(hidden[s:e], w, softcap)
             all_reduce(row_max, mesh, axis, "max")
             stats = _compiled(_vp_stats, device)(logits, row_max, safe, owned)
             all_reduce(stats, mesh, axis, "sum")
             lse = row_max + torch.log(stats[0])
+            if token_loss is not None:
+                token_loss[s:e] = (lse - stats[1]) * row_weight
             if loss_only:
                 loss_sum += ((lse - stats[1]) * row_weight).sum()
                 del logits
                 continue
 
             chunk_loss, gh, grad_logits = _compiled(_vp_grads, device)(
-                logits, lse, stats[1], row_weight, safe, owned, w
+                logits, lse, stats[1], row_weight, safe, owned, w, softcap
             )
             loss_sum += chunk_loss
             grad_hidden[s:e] = gh
@@ -243,7 +279,9 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        return (*_scaled_grads(ctx, grad_out), None, None, None, None, None, None, None)
+        return (
+            *_scaled_grads(ctx, grad_out), None, None, None, None, None, None, None, None, None
+        )
 
 
 def fused_linear_cross_entropy(
@@ -254,6 +292,8 @@ def fused_linear_cross_entropy(
     chunk_size: int = 1024,
     vocab_axis: tuple | None = None,
     weights: torch.Tensor | None = None,  # (B, S) or (N,) per-token loss weights
+    softcap: float | None = None,         # the model's logit softcap, if it has one
+    token_loss: torch.Tensor | None = None,  # (N,) fp32 out: each token's loss
 ) -> torch.Tensor:
     """
     vocab_axis=(mesh, axis): `weight` is this rank's slice of the vocab rows
@@ -274,7 +314,7 @@ def fused_linear_cross_entropy(
         mesh, axis = vocab_axis
         return _VocabParallelFusedLinearCE.apply(
             hidden, weight, labels, ignore_index, chunk_size, mesh, axis, weights,
-            not torch.is_grad_enabled(),
+            not torch.is_grad_enabled(), softcap, token_loss,
         )
     if not torch.is_grad_enabled():
         w = weight.to(hidden.dtype)
@@ -283,6 +323,13 @@ def fused_linear_cross_entropy(
         chunk_loss = _compiled(_chunk_loss, hidden.device)
         for start in range(0, len(labels), chunk_size):
             rows = slice(start, start + chunk_size)
-            loss_sum += chunk_loss(hidden[rows], w, labels[rows], row_weight[rows])
+            chunk_sum, losses = chunk_loss(
+                hidden[rows], w, labels[rows], row_weight[rows], softcap
+            )
+            loss_sum += chunk_sum
+            if token_loss is not None:
+                token_loss[rows] = losses
         return loss_sum / (labels != ignore_index).sum().clamp_min(1)
-    return _FusedLinearCE.apply(hidden, weight, labels, ignore_index, chunk_size, weights)
+    return _FusedLinearCE.apply(
+        hidden, weight, labels, ignore_index, chunk_size, weights, softcap, token_loss
+    )

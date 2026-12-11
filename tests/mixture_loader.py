@@ -135,16 +135,23 @@ def test_plan_and_ranks(mix: str, dp: int = 4, steps: int = 12) -> None:
     credit = np.zeros(3)
     names = loaders[0].names
     for step in range(steps):
-        rows = torch.cat([b for ld in loaders for b in run(ld, per_step)])
+        batches = [next(ld) for ld in loaders for _ in range(per_step)]
+        rows = torch.cat([b["input_ids"] for b in batches])
         ids = rows[:, 0].numpy() // 10**8
+        # each row is labeled with its source's index in `names`
+        source = torch.cat([b["source"] for b in batches]).numpy()
+        assert (source == ids - 1).all(), (step, source, ids)
         got = np.array([(ids == k).sum() for k in (1, 2, 3)])
         w = normalize(loaders[0].mix.weights(step, steps), names, step)
         want, credit = allocate(credit, w, cfg["global_batch_size"])
         assert (got == want).all(), (step, got, want)
         assert len(set(rows[:, 0].tolist())) == len(rows), "no row twice within a step"
+    epochs = loaders[0].epochs()
+    assert list(epochs) == names and all(e >= 0 for e in epochs.values()), epochs
     for ld in loaders:
         ld.close()
-    print("ok  plan: every step's global batch matches the schedule exactly across 4 ranks")
+    print("ok  plan: every step's global batch matches the schedule exactly across 4 ranks, "
+          "rows labeled with their source")
 
 
 def test_resume(mix: str, total: int = 90) -> None:

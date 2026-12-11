@@ -39,6 +39,10 @@ reference without eval must log the same training losses as the one with it
 masked diffusion objective on ddp x cp, whose loss draws noise: its evals
 seed the rng and put it back.
 
+a mix of two sources logs each source's loss (`loss/<name>`): weighted by
+the mix they must add up to the step's loss, also for masked diffusion, and
+a layout with cp, tp or pp resuming the ddp mix run must log the same ones.
+
 pipeline parallel checkpoints hold one set of files per stage. a pp layout
 resumes the (stage-less) reference like any other, and two more ways:
 
@@ -66,6 +70,7 @@ SAVE = 2
 RESUME = 2
 VOCAB = 64
 STEP_LINE = re.compile(r"^step=(\d+) \|\| loss=([\d.]+)")
+SOURCE_LOSS = re.compile(r"loss/(\w+)=([\d.]+)")
 EVAL_LINE = re.compile(r"^eval step=(\d+) \|\| val_loss=([\d.]+)")
 EVAL_EVERY = 4
 # losses are logged to 4 decimals; fp32 on cpu, so layouts differ by rounding
@@ -81,7 +86,8 @@ class Scenario:
     overrides: dict = field(default_factory=dict, hash=False)
     # document masking, in this run and in the reference it is compared with
     doc_mask: bool = False
-    # "qwen3", "llama3" or "kimi" (the moe model, for expert parallel); the reference too
+    # "qwen3", "llama3", "kimi" or "inkling" (the moe models, for expert parallel);
+    # the reference too
     model: str = "qwen3"
 
     @property
@@ -109,6 +115,18 @@ KIMI = {
         "latent_dim": 16, "moe_dim": 16, "num_experts": 8,
         "experts_per_token": 2, "num_shared_experts": 1, "shared_dim": 16,
         "dense_dim": 64, "attn_res_block_size": 2, "router_bias_rate": 0.01,
+    },
+}
+# 3 blocks of 2 layers (sliding, full), the middle one looped twice. a tight
+# softcap, so a loss path that skipped it would not reproduce the reference
+INKLING = {
+    "name": "inkling2_mini",
+    "config": {
+        "num_layers": 6, "emb_dim": 32, "num_heads": 4, "num_kv_heads": 2, "head_dim": 8,
+        "vocab_size": VOCAB, "block_size": 2, "loop_start": 2, "loop_end": 4, "num_passes": 2,
+        "gate_rank": 4, "sliding_window": 8, "rel_dim": 4, "rel_extent": 16,
+        "num_experts": 8, "experts_per_token": 2, "expert_dim": 16,
+        "logit_softcap": 1.0, "router_bias_rate": 0.01,
     },
 }
 SCENARIOS = [
@@ -157,6 +175,12 @@ SCENARIOS = [
     Scenario("kimi: fsdp dp_shard=2 x ep=2", {"dp_shard": 2, "ep": 2}, FSDP, model="kimi"),
     Scenario("kimi: fsdp dp_shard=2 x tp=2 x ep=2", {"dp_shard": 2, "tp": 2, "ep": 2}, FSDP,
              model="kimi"),
+    # the looped moe model: its core is one fsdp unit that runs twice, and
+    # the fused loss (vocab-parallel under tp) applies its logit softcap
+    Scenario("inkling: fsdp dp_shard=2 + activation checkpointing", {"dp_shard": 2},
+             {**FSDP, "activation_checkpointing": True}, model="inkling"),
+    Scenario("inkling: ddp tp=2 x ep=2", {"tp": 2, "ep": 2}, model="inkling"),
+    Scenario("inkling: fsdp dp_shard=2 x ep=2", {"dp_shard": 2, "ep": 2}, FSDP, model="inkling"),
     # 16 ranks
     Scenario("pp=2 x fsdp dp_shard=2 x cp=2 x tp=2 + doc_mask",
              {"pp": 2, "dp_shard": 2, "cp": 2, "tp": 2}, FSDP, doc_mask=True),
@@ -259,8 +283,82 @@ def run(
     return losses, evals
 
 
+def source_losses(tmp: str, name: str) -> dict[int, dict[str, float]]:
+    """{step: {source: loss}} as rank 0 of run `name` logged them."""
+    out = {}
+    with open(os.path.join(tmp, f"{name}.rank0.log")) as f:
+        for line in f:
+            if m := STEP_LINE.match(line):
+                out[int(m.group(1))] = {k: float(v) for k, v in SOURCE_LOSS.findall(line)}
+    return out
+
+
+def check_mix(base: dict, tmp: str, port: int) -> str:
+    """per-source losses of a 2-source mix (see the module docstring)."""
+    rng = random.Random(1)
+    # a second source with another pattern, so the two losses differ
+    code = os.path.join(tmp, "code.jsonl")
+    with open(code, "w") as f:
+        for _ in range(3000):
+            start = rng.randrange(VOCAB - 3)
+            text = " ".join(f"w{(start + 7 * i) % 8}" for i in range(rng.randint(6, 40)))
+            f.write(json.dumps({"text": text}) + "\n")
+    mix = os.path.join(tmp, "mix.py")
+    with open(mix, "w") as f:
+        f.write(
+            f"SOURCES = {{'web': {base['data']['source']!r}, 'code': {code!r}}}\n"
+            "def weights(step, total_steps):\n    return {'web': 0.75, 'code': 0.25}\n"
+        )
+    data = {**base["data"], "source": None, "mix": mix}
+
+    def launch(name: str, world: int, port: int, **config) -> tuple[dict, dict]:
+        ckpt = config.pop("checkpointing", {"dir": os.path.join(tmp, f"{name}_ckpt")})
+        losses, _ = run(tmp, name, {
+            **base, "data": data, "eval": {"every": None}, **config,
+            "checkpointing": {**base["checkpointing"], **ckpt},
+        }, world, port)
+        by_source = source_losses(tmp, name)
+        for step, loss in losses.items():
+            assert sorted(by_source[step]) == ["code", "web"], f"{name} step {step}: {by_source[step]}"
+            total = 0.75 * by_source[step]["web"] + 0.25 * by_source[step]["code"]
+            # every row has the same number of targets and 6 of 8 rows are web
+            assert abs(total - loss) <= 2e-4, (
+                f"{name} step {step}: source losses {by_source[step]} don't add up to {loss}"
+            )
+        return losses, by_source
+
+    _, reference = launch("mix_reference", 2, port, mesh={"dp": 2})
+    last = reference[STEPS]
+    assert abs(last["web"] - last["code"]) > 0.1, f"the sources' losses don't differ: {last}"
+    ref_ckpt = os.path.join(tmp, "mix_reference_ckpt", "run", str(RESUME))
+    for i, (name, mesh, extra) in enumerate((
+        ("mix_fsdp_cp_tp", {"dp_shard": 2, "cp": 2, "tp": 2}, FSDP),
+        ("mix_pp_ddp", {"pp": 2, "dp": 2}, {}),
+    )):
+        world = 1
+        for size in mesh.values():
+            world *= size
+        root = os.path.join(tmp, f"{name}_ckpt")
+        shutil.copytree(ref_ckpt, os.path.join(root, "run", str(RESUME)))
+        _, resumed = launch(name, world, port + 1 + i, mesh=mesh, **extra,
+                            checkpointing={"dir": root, "resume": RESUME})
+        for step in range(RESUME + 1, STEPS + 1):
+            for source, loss in reference[step].items():
+                assert abs(resumed[step][source] - loss) <= TOL, (
+                    f"{name} step {step}: {resumed[step]} vs the ddp run's {reference[step]}"
+                )
+    launch(
+        "mix_diffusion", 4, port + 3, mesh={"dp": 2, "cp": 2},
+        model={**base["model"], "config": {**base["model"]["config"], "causal": False}},
+        objective={"name": "masked_diffusion", "config": {"mask_token_id": 0, "ce_chunk_size": 48}},
+    )
+    return f"web {reference[1]['web']:.3f} -> {last['web']:.3f}, code {reference[1]['code']:.3f} -> {last['code']:.3f}"
+
+
 def with_model(base: dict, model: str) -> dict:
-    return {**base, "model": {"kimi": KIMI, "llama3": LLAMA}[model]} if model != "qwen3" else base
+    if model == "qwen3":
+        return base
+    return {**base, "model": {"kimi": KIMI, "llama3": LLAMA, "inkling": INKLING}[model]}
 
 
 def data_ranks(mesh: dict) -> int:
@@ -433,6 +531,12 @@ def main() -> None:
         assert with_eval == without, f"eval moved the diffusion training stream: {with_eval} vs {without}"
         print(f"[masked diffusion, ddp dp=2 x cp=2] val nll bound {evals[4]:.3f} -> {evals[8]:.3f}; "
               "training losses identical with eval off", flush=True)
+
+        port += 2
+        detail = check_mix(base, tmp, port)
+        port += 4
+        print(f"[mix of 2 sources: loss per source] {detail}; adds up to the step's loss "
+              "(ddp, masked diffusion x cp), same on fsdp x cp x tp and pp x ddp", flush=True)
 
         for sc in scenarios:
             port += 8
