@@ -57,6 +57,7 @@ import re
 import shutil
 import threading
 import uuid
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -65,7 +66,27 @@ from torchure.checkpoint.layout import UNSHARDED, ShardLayout, read_tensor
 from torchure.core.collective import broadcast_string
 
 
-def _legacy_meta(meta: dict, shards: list[dict], pick_of) -> dict:
+class _Shards(Sequence):
+    """shard zero supplies keys; mmap other files only for intersecting boxes."""
+
+    def __init__(self, names: list[str], load):
+        self.names = names
+        self.load = load
+        self.opened = {}
+
+    def __len__(self):
+        return len(self.names)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        name = self.names[index]
+        if name not in self.opened:
+            self.opened[name] = self.load(name)
+        return self.opened[name]
+
+
+def _legacy_meta(meta: dict, shards: Sequence[dict], pick_of) -> dict:
     """
     convert the old single-axis metadata (`num_shards`, `dims`, optional
     `sizes`) to the current form. `pick_of(name, key)` fetches a tensor
@@ -295,7 +316,7 @@ class Checkpointer:
             with open(os.path.join(self._staging, f"{stem}_shards.json"), "w") as f:
                 json.dump(meta, f, indent=1)
 
-    def _load_shards(self, step: int, stem: str, pick_of) -> tuple[list[dict], dict]:
+    def _load_shards(self, step: int, stem: str, pick_of, layout: ShardLayout) -> tuple[Sequence[dict], dict]:
         """
         every shard's saved state (mmapped), and the saved metadata.
         `pick_of` is only needed to upgrade legacy metadata (see _legacy_meta).
@@ -308,7 +329,16 @@ class Checkpointer:
         with open(meta_path) as f:
             meta = json.load(f)
         count = meta["num_shards"] if "num_shards" in meta else math.prod(meta["counts"])
-        shards = [self._load(step, f"{stem}_shard{k}.pt", mmap=True) for k in range(count)]
+        names = [f"{stem}_shard{k}.pt" for k in range(count)]
+        # export and legacy shape discovery need all files anyway
+        if layout.num_shards == 1 or "num_shards" in meta:
+            shards = [self._load(step, name, mmap=True) for name in names]
+        else:
+            # still reject missing files, even if this rank needs none of their bytes
+            missing = set(names).difference(os.listdir(os.path.dirname(meta_path)))
+            if missing:
+                raise FileNotFoundError(f"checkpoint {step} missing shards: {sorted(missing)}")
+            shards = _Shards(names, lambda name: self._load(step, name, mmap=True))
         if "num_shards" in meta:
             meta = _legacy_meta(meta, shards, pick_of)
         return shards, meta
@@ -402,10 +432,10 @@ class Checkpointer:
         if parts is None and not self.part:
             parts = self.parts_for(step, stages=1)
         if parts is None:
-            shards, meta = self._load_shards(step, f"{self.part}model", pick_of)
+            shards, meta = self._load_shards(step, f"{self.part}model", pick_of, layout)
             sources = dict.fromkeys(shards[0], (shards, meta))
         else:
-            saved = [self._load_shards(step, f"{part}model", pick_of) for part in parts]
+            saved = [self._load_shards(step, f"{part}model", pick_of, layout) for part in parts]
             sources = {}
             for name in model.state_dict():
                 holders = [(shards, meta) for shards, meta in saved if name in shards[0]]
@@ -437,7 +467,7 @@ class Checkpointer:
         return [f"pp{i}_" for i in saved] or [""]
 
     def _read_param_state(
-        self, shards: list[dict], meta: dict, idx: int, param: nn.Parameter, layout: ShardLayout
+        self, shards: Sequence[dict], meta: dict, idx: int, param: nn.Parameter, layout: ShardLayout
     ) -> dict:
         """the saved optimizer state at position `idx`, laid out for `param` on this rank."""
         want = layout.splits.get(id(param), ())
@@ -482,7 +512,7 @@ class Checkpointer:
         pick_of = lambda idx, key: (lambda shard: shard["state"][int(idx)][key])  # noqa: E731
         params = [p for group in optimizer.param_groups for p in group["params"]]
         if parts is None:
-            shards, meta = self._load_shards(step, f"{self.part}optimizer", pick_of)
+            shards, meta = self._load_shards(step, f"{self.part}optimizer", pick_of, layout)
             names = shards[0].get("param_names")
             # even within a stage, registration order can change. only rely
             # on positions when names agree or aren't available (legacy).
@@ -498,9 +528,9 @@ class Checkpointer:
             saved = [(shards, meta)]
         else:
             assert model is not None, "loading optimizer state across parts needs the model"
-            saved = [self._load_shards(step, f"{part}optimizer", pick_of) for part in parts]
+            saved = [self._load_shards(step, f"{part}optimizer", pick_of, layout) for part in parts]
         # a param's name -> where its state was saved
-        where: dict[str, tuple[list[dict], dict, int]] = {}
+        where: dict[str, tuple[Sequence[dict], dict, int]] = {}
         for shards, meta in saved:
             assert "param_names" in shards[0], (
                 f"the checkpoint at step {step} was saved before optimizer state recorded "

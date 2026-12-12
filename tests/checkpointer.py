@@ -22,6 +22,7 @@ import random
 import shutil
 import tempfile
 import uuid
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -74,6 +75,24 @@ def train_steps(model, optimizer, scheduler, n: int) -> None:
         optimizer.step()
         optimizer.zero_grad()
         scheduler.step()
+
+
+def check_selective_load(tmp: str) -> None:
+    ckpt = Checkpointer(os.path.join(tmp, "selective"))
+    model = nn.Linear(3, 2, bias=False)
+    key = id(model.weight)
+    for i in range(8):
+        model.weight.data.fill_(i)
+        layout = ShardLayout((8,), (i,), {key: ((0, 0),)}, {key: (16, 3)})
+        ckpt.save_model(model, 1, layout)
+    ckpt.commit(1)
+    model.weight.data.zero_()
+    with patch.object(ckpt, "_load", wraps=ckpt._load) as load:
+        ckpt.load_model(model, 1, layout)
+        assert (model.weight == 7).all()
+        assert [call.args[1] for call in load.call_args_list] == [
+            "model_shard0.pt", "model_shard7.pt",
+        ]
 
 
 def check_layouts() -> None:
@@ -518,6 +537,7 @@ def main() -> None:
     tmp = tempfile.mkdtemp(prefix="torchure_ckpt_test_")
     try:
         check_roundtrip(tmp)
+        check_selective_load(tmp)
         check_optimizer_order(tmp)
         check_no_decay()
         check_completion_marker(tmp)
