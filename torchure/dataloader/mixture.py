@@ -69,12 +69,17 @@ from torchure.dataloader.sources import RowConfig, Vision, open_source
 IMAGE_WORKERS = 8
 
 
-def load_mix(path: str):
+def load_mix(path: str, text: str | None = None):
     """the mix script as a module, checked for SOURCES and weights()."""
     spec = importlib.util.spec_from_file_location("torchure_mix", path)
     assert spec is not None and spec.loader is not None, f"can't load mix script {path!r}"
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if text is None:
+        with open(path) as f:
+            text = f.read()
+    # execute exactly what the checkpoint records, even after a same-size
+    # edit within the timestamp granularity of python's bytecode cache
+    exec(compile(text, path, "exec"), module.__dict__)
     assert isinstance(getattr(module, "SOURCES", None), dict) and module.SOURCES, (
         f"{path}: needs SOURCES = {{name: location}}"
     )
@@ -290,9 +295,9 @@ class MixtureLoader:
                  pin_memory: bool = True):
         if data_cfg.get("mix") is not None:
             self.mix_path = data_cfg["mix"]
-            self.mix = load_mix(self.mix_path)
             with open(self.mix_path) as f:
                 self.mix_text = f.read()
+            self.mix = load_mix(self.mix_path, self.mix_text)
         else:
             spec = data_cfg["source"]
             assert spec is not None, "data needs `source` or `mix`"

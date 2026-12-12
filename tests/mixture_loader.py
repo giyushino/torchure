@@ -154,6 +154,19 @@ def test_plan_and_ranks(mix: str, dp: int = 4, steps: int = 12) -> None:
           "rows labeled with their source")
 
 
+def test_mix_edit(tmp: str, sources: dict) -> None:
+    path = f"{tmp}/edited.py"
+    for weight in (1, 3):
+        write_mix(path, sources, f"def weights(step, total_steps): return dict(web={weight}, code=1)")
+        # timestamp-based bytecode caches can't distinguish these two edits
+        os.utime(path, (1000000000, 1000000000))
+        loader = MixtureLoader(data_cfg(path), 0, 1, 20)
+        try:
+            assert loader.weights(0)["web"] == weight / (weight + 1), loader.mix_text
+        finally:
+            loader.close()
+
+
 def test_resume(mix: str, total: int = 90) -> None:
     cfg = data_cfg(mix)
     ref_loader = MixtureLoader(cfg, 1, 2, total_steps=20)
@@ -282,6 +295,7 @@ def main() -> None:
         test_streams_disjoint(tmp)
         test_plan_and_ranks(mix)
         test_resume(mix)
+        test_mix_edit(tmp, sources)
         cfg = data_cfg(mix)
         a = MixtureLoader(cfg, 0, 1, 20)
         a.reseed(103, step=12)
