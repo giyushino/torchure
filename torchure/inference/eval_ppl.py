@@ -37,6 +37,11 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
+    name = config["objective"]["name"]
+    if name not in ("AR", "masked_diffusion"):
+        raise ValueError(f"{name} has no token nll or nll bound for perplexity")
+    if args.num_batches < 1:
+        raise ValueError("--num-batches must be positive")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, tokenizer = load_model_and_tokenizer(config, args.step, device)
     if config["doc_mask"]:
@@ -47,9 +52,8 @@ def main() -> None:
     if config["eval"]["source"] is not None:
         data_cfg.update(source=config["eval"]["source"], mix=None)
     ignore_index = config["objective"]["config"]["ignore_index"]
-    objective = build_objective(config["objective"]["name"], config["objective"]["config"])
-    # an objective that isn't the token nll reports a bound on it
-    bound = config["objective"]["name"] != "AR"
+    objective = build_objective(name, config["objective"]["config"])
+    bound = name == "masked_diffusion"
     kind = "nll bound" if bound else "loss"
     # the same noise on every run of this script (masked diffusion)
     torch.manual_seed(config["seed"])

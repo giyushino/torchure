@@ -17,6 +17,7 @@ weighted fused loss on the vocab-parallel path.
 import os
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -28,6 +29,7 @@ from torchure.core.meta import materialize
 from torchure.core.placement import Shard
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
 from torchure.inference.image_generate import image_generate
+from torchure.inference import eval_ppl
 from torchure.models.dit.dit import Qwen3DiT
 from torchure.models.looped.looped import LoopedQwen3
 from torchure.models.qwen3.qwen3 import Qwen3
@@ -323,6 +325,20 @@ def test_dit_conditioning():
         ("timestep", moved(timesteps=torch.tensor([0.3, 0.1]))),
     ]:
         assert diff[0] < 1e-6 and diff[1] > 1e-4, (name, diff)
+
+
+def test_flow_has_no_perplexity():
+    path = os.path.join(os.path.dirname(__file__), "..", "configs", "qwen3_dit_coco.json")
+    args = SimpleNamespace(config=path, step=1, num_batches=1)
+    with patch.object(eval_ppl, "parse_args", return_value=args), \
+         patch.object(eval_ppl, "load_model_and_tokenizer") as load:
+        try:
+            eval_ppl.main()
+        except ValueError as e:
+            assert "flow_matching" in str(e), e
+        else:
+            raise AssertionError("flow matching MSE is not a token nll")
+        load.assert_not_called()
 
 
 def test_flow_matching_loss():
