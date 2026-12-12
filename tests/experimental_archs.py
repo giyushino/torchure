@@ -39,6 +39,7 @@ from torchure.objectives.flow_matching import FlowMatchingObjective, to_unit_ran
 from torchure.objectives.masked_diffusion import MaskedDiffusionObjective
 from torchure.parallelism.fsdp2 import FSDP
 from torchure.parallelism.data_parallel import DDP
+from torchure.train.parallelize import ParallelContext
 from torchure.train.trainer import Trainer
 
 VOCAB = 64
@@ -487,13 +488,14 @@ def _check_caption_accumulation(mesh, rank, world):
 
     t = Trainer.__new__(Trainer)
     t.device, t.on_cuda = torch.device("cpu"), False
-    t.mesh, t.dp_size, t.sync_axis, t.parallelism = mesh, world, "dp", "ddp"
+    t.mesh, t.dp_size = mesh, world
     t.seed = 42
-    t.config = {"data": {"seq_len": SEQ}}
+    t.config = {"data": {"seq_len": SEQ}, "seed": t.seed, "parallelism": "ddp"}
     t.micro_batch_size, t.microbatches_per_step = 1, 2
     t.model = build(Qwen3VL, VLM)
-    t.parallel = DDP(t.model, mesh)
-    t.tp = t.cp = t.ep = t.pp = t.max_norm = None
+    t.parallel = ParallelContext(t.config, mesh, t.device)
+    t.parallel.dp = DDP(t.model, mesh)
+    t.max_norm = None
     t.dataloader = SimpleNamespace(keys=tuple(full))
     t.eval_batches = [{k: v[i:i + 1] for k, v in full.items()} for i in (rank, world + rank)]
     t.prefetcher = iter(t.eval_batches)
