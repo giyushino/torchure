@@ -114,6 +114,12 @@ Each run is described by one JSON file. A few things to know:
   models) and `pp` (pipeline parallel: the layers are split across ranks).
   `"parallelism": "ddp"` or `"fsdp"` says how the data parallel axes hold
   the model.
+- **Long-context training on CUDA:** with `mesh.cp > 1`, add `--flex-cp`
+  to the training command to fuse each attention block with FlexAttention.
+  The ring and its merge are unchanged. This trades compilation time and
+  slightly different BF16 rounding for lower memory use and faster steps.
+  The explicit matmul implementation remains the default. See
+  [two-H100 training results](notes/H100_TRAINING_LOG.md).
 - **Most combinations work.** DDP or FSDP combine with `tp`, `cp` and `pp`
   in any mix (up to `pp` x `dp_shard` x `cp` x `tp`), and with `ep` plus
   vocab-only `tp` for Kimi and Inkling2. Neither MoE model supports `cp`

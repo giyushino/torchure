@@ -568,7 +568,7 @@ class KimiK31(LanguageModel):
         router_bias_rate: float = 1e-3,
         # checkpoint only the kda scans (most of the activation memory)
         # instead of whole blocks, so backward doesn't re-run mla and the
-        # moe. use it with activation_checkpointing off; not measured on gpu
+        # moe. use it with activation_checkpointing off; see notes/H100_TRAINING_LOG.md
         checkpoint_kda: bool = False,
     ):
         super().__init__()
