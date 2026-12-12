@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from torchure.core.meta import materialize
+from torchure.inference.kv_cache import CachedDecoder
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
 from torchure.models.builder import build_model
 from torchure.models.inkling2.inkling2 import (
@@ -40,6 +41,7 @@ from torchure.models.kimi_k31.kimi_k31 import (
 )
 from torchure.models.llama3.llama3 import Llama3
 from torchure.models.olmo3.olmo3 import Olmo3
+from torchure.models.qwen3.qwen3 import Qwen3
 
 OLMO_CFG = {
     "num_layers": 8, "num_heads": 4, "num_kv_heads": 2, "emb_dim": 64,
@@ -151,6 +153,26 @@ def test_olmo():
     assert torch.allclose(out_a[0, -1], out_b[0, -1], atol=1e-5), "sliding leak"
     assert not torch.allclose(out_a[0, 1], out_b[0, 1]), "sliding window inert"
     print("olmo3: 3:1 sliding:full, untied head, yarn, tp_plan, sliding locality ok")
+
+
+@torch.no_grad()
+def test_cached_decode():
+    for cls, cfg in ((Qwen3, {**LLAMA_CFG, "head_dim": 16}), (Llama3, LLAMA_CFG)):
+        model = build(cls, cfg).eval()
+        ids = torch.randint(0, cfg["vocab_size"], (2, 13))
+        for prefix in (1, 7):
+            cache = CachedDecoder(model, ids.size(1))
+            for end in range(prefix, ids.size(1) + 1):
+                got = cache(ids[:, cache.length:end])
+                expected = model(ids[:, :end])[:, -1]
+                torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
+                assert torch.equal(got.argmax(-1), expected.argmax(-1))
+            try:
+                cache(ids[:, :1])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("cache grew beyond its allocation")
 
 
 def test_llama():
@@ -559,6 +581,7 @@ def test_registry_and_counts():
 if __name__ == "__main__":
     test_olmo()
     test_llama()
+    test_cached_decode()
     test_kimi()
     test_kda_chunkwise()
     test_moe_dispatch()

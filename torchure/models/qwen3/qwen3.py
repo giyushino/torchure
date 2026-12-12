@@ -92,6 +92,15 @@ class Qwen3GroupQueryAttention(nn.Module):
             attn_mask = causal[None, None] & attn_mask          # (B,1,S,S)
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
 
+    def project_qkv(self, x, cos, sin):
+        Q = self.q_norm(self.split_heads(self.q_proj(x)))
+        K = self.k_norm(self.split_heads(self.k_proj(x)))
+        V = self.split_heads(self.v_proj(x))
+
+        Q = apply_rotary(Q, cos, sin)
+        K = apply_rotary(K, cos, sin)
+        return Q, K, V
+
     def forward(
         self,
         x: torch.Tensor,
@@ -99,13 +108,7 @@ class Qwen3GroupQueryAttention(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        Q = self.q_norm(self.split_heads(self.q_proj(x)))
-        K = self.k_norm(self.split_heads(self.k_proj(x)))
-        V = self.split_heads(self.v_proj(x))
-
-        Q = apply_rotary(Q, cos, sin)
-        K = apply_rotary(K, cos, sin)
-
+        Q, K, V = self.project_qkv(x, cos, sin)
         attn_output = self.scaled_self_attention(Q, K, V, attention_mask)
         return self.o_proj(self.combine_heads(attn_output))
 

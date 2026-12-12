@@ -2,7 +2,7 @@
 interactive text-continuation repl for a checkpoint.
 
 base LM with no chat template, so it continues text rather than answering.
-no kv cache: every token recomputes the full prefix.
+pass --kv-cache for incremental decoding on causal Qwen3 and Llama3.
 
     uv run -m torchure.inference.chat \
         --config configs/qwen3_dense_climbmix_ddp.json --step 42000
@@ -12,6 +12,7 @@ import argparse
 import torch
 
 from torchure.inference.common import load_config, load_model_and_tokenizer
+from torchure.inference.kv_cache import CachedDecoder
 
 
 @torch.no_grad()
@@ -24,14 +25,19 @@ def generate(
     top_k: int,
     device: str,
     eos_id: int | None,
+    kv_cache: bool = False,
 ) -> str:
     ids = tokenizer.encode(prompt).ids
     input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+    decoder = CachedDecoder(model, len(ids) + max_new_tokens) if kv_cache else None
 
     for _ in range(max_new_tokens):
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            logits = model(input_ids)
-        next_logits = logits[0, -1, :].float()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=input_ids.is_cuda):
+            if decoder is None:
+                logits = model(input_ids)[:, -1]
+            else:
+                logits = decoder(input_ids[:, decoder.length:])
+        next_logits = logits[0].float()
 
         if temperature > 0:
             next_logits = next_logits / temperature
@@ -57,6 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-new-tokens", type=int, default=100)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--kv-cache", action="store_true")
     return parser.parse_args()
 
 
@@ -78,7 +85,8 @@ def main() -> None:
         if not prompt:
             continue
         completion = generate(
-            model, tokenizer, prompt, args.max_new_tokens, args.temperature, args.top_k, device, eos_id
+            model, tokenizer, prompt, args.max_new_tokens, args.temperature, args.top_k, device, eos_id,
+            kv_cache=args.kv_cache,
         )
         print(completion)
         print()

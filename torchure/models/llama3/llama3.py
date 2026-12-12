@@ -78,6 +78,12 @@ class Llama3Attention(nn.Module):
         attn_mask = causal[None, None] & attention_mask[:, None, None, :].bool()
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
 
+    def project_qkv(self, x, cos, sin):
+        Q = apply_rotary(self.split_heads(self.q_proj(x)), cos, sin)
+        K = apply_rotary(self.split_heads(self.k_proj(x)), cos, sin)
+        V = self.split_heads(self.v_proj(x))
+        return Q, K, V
+
     def forward(
         self,
         x: torch.Tensor,
@@ -85,9 +91,7 @@ class Llama3Attention(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        Q = apply_rotary(self.split_heads(self.q_proj(x)), cos, sin)
-        K = apply_rotary(self.split_heads(self.k_proj(x)), cos, sin)
-        V = self.split_heads(self.v_proj(x))
+        Q, K, V = self.project_qkv(x, cos, sin)
         out = self.scaled_self_attention(Q, K, V, attention_mask)
         return self.o_proj(self.combine_heads(out))
 
