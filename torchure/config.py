@@ -244,6 +244,12 @@ def _check_values(config: dict) -> None:
         if not ok:
             raise ConfigError(message)
 
+    def positive(key: str, value) -> None:
+        # json booleans are ints in python, but not valid step counts
+        expect(type(value) is int and value > 0, f"{key} must be a positive integer, got {value!r}")
+
+    positive("log_every", config["log_every"])
+    positive("optimizer.scheduler.total_steps", config["optimizer"]["scheduler"]["total_steps"])
     expect(config["parallelism"] in ("ddp", "fsdp"),
            f"parallelism {config['parallelism']!r}: expected 'ddp' or 'fsdp'")
     expect(config["tp"]["sp_dim"] in ("seq", "batch"),
@@ -253,20 +259,23 @@ def _check_values(config: dict) -> None:
     expect(config["pp"]["schedule"] in ("1f1b", "gpipe"),
            f"pp.schedule {config['pp']['schedule']!r}: expected '1f1b' or 'gpipe'")
     ckpt = config["checkpointing"]
-    expect(ckpt["resume"] in (None, "auto") or isinstance(ckpt["resume"], int),
+    positive("checkpointing.save_steps", ckpt["save_steps"])
+    expect(ckpt["resume"] in (None, "auto") or
+           (type(ckpt["resume"]) is int and ckpt["resume"] >= 0),
            f"checkpointing.resume {ckpt['resume']!r}: expected null, 'auto' or a step")
-    expect(ckpt["keep_last_n"] is None or ckpt["keep_last_n"] >= 1,
-           f"checkpointing.keep_last_n {ckpt['keep_last_n']}: expected null or >= 1")
-    expect(ckpt["stop_check_every"] is None or ckpt["stop_check_every"] >= 1,
-           "checkpointing.stop_check_every: expected null or >= 1")
+    for key in ("keep_last_n", "stop_check_every"):
+        if ckpt[key] is not None:
+            positive(f"checkpointing.{key}", ckpt[key])
     ev = config["eval"]
-    expect(ev["every"] is None or (isinstance(ev["every"], int) and ev["every"] >= 1),
-           f"eval.every {ev['every']!r}: expected null or a step count >= 1")
-    expect(isinstance(ev["batches"], int) and ev["batches"] >= 1, "eval.batches: expected >= 1")
+    if ev["every"] is not None:
+        positive("eval.every", ev["every"])
+    positive("eval.batches", ev["batches"])
     expect(ev["every"] is None or isinstance(ev["source"], (str, dict)),
            "eval.every needs eval.source: a held-out dataset (a location string or an "
            "object with `path`), not the training data")
     data = config["data"]
+    for key in ("global_batch_size", "micro_batch_size", "seq_len", "window_blocks", "fetch_threads"):
+        positive(f"data.{key}", data[key])
     expect((data["source"] is None) != (data["mix"] is None),
            "data needs exactly one of `source` (one dataset) or `mix` (a mix script)")
     expect(data["source"] is None or isinstance(data["source"], (str, dict)),
@@ -277,7 +286,7 @@ def _check_values(config: dict) -> None:
            f"data.global_batch_size {data['global_batch_size']} must be a multiple of "
            f"data.micro_batch_size {data['micro_batch_size']}")
     for axis, size in config["mesh"].items():
-        expect(isinstance(size, int) and size >= 1, f"mesh.{axis} must be a positive integer")
+        positive(f"mesh.{axis}", size)
 
 
 def validate(config: dict, world_size: int) -> None:

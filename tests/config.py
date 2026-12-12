@@ -1,5 +1,7 @@
 """config validation before any workers, model or data are built."""
 
+import json
+import tempfile
 from pathlib import Path
 
 from torchure.config import ConfigError, load_config, validate
@@ -24,5 +26,28 @@ def check_split_dimension():
     validate(config, 2)
 
 
+def check_counts():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "invalid.json"
+        for key, value in (
+            ("data.micro_batch_size", 0), ("data.global_batch_size", -2),
+            ("data.seq_len", 0), ("log_every", False),
+            ("checkpointing.save_steps", 0), ("checkpointing.resume", True),
+            ("checkpointing.keep_last_n", 1.5), ("optimizer.scheduler.total_steps", 0),
+            ("mesh.tp", True), ("eval.batches", True),
+        ):
+            override = value
+            for part in reversed(key.split(".")):
+                override = {part: override}
+            path.write_text(json.dumps({"base": str(BASE), **override}))
+            try:
+                load_config(str(path))
+            except ConfigError as e:
+                assert key in str(e), e
+            else:
+                raise AssertionError(f"accepted {key}={value}")
+
+
 if __name__ == "__main__":
     check_split_dimension()
+    check_counts()
