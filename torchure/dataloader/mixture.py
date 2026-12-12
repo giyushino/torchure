@@ -414,10 +414,15 @@ class MixtureLoader:
         return self
 
     def __next__(self) -> dict[str, torch.Tensor]:
-        step, m = divmod(self.micro_index, self.micro_per_step)
-        labels = self._plan(step)
-        start = (m * self.dp_size + self.dp_rank) * self.micro
-        rows = [self.streams[self.names[s]].take() for s in labels[start:start + self.micro]]
+        if self.mix_path is None:
+            # the single source's plan is always all zeros, with no rounding credit
+            stream = self.streams["data"]
+            rows = [stream.take() for _ in range(self.micro)]
+        else:
+            step, m = divmod(self.micro_index, self.micro_per_step)
+            labels = self._plan(step)
+            start = (m * self.dp_size + self.dp_rank) * self.micro
+            rows = [self.streams[self.names[s]].take() for s in labels[start:start + self.micro]]
         self.micro_index += 1
 
         def stacked(key: str, dtype: torch.dtype) -> torch.Tensor:

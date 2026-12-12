@@ -154,6 +154,25 @@ def test_plan_and_ranks(mix: str, dp: int = 4, steps: int = 12) -> None:
           "rows labeled with their source")
 
 
+def test_single_source(tmp: str, path: str) -> None:
+    # a one-entry mix goes through the full planner and uses the same stream key
+    mix = write_mix(f"{tmp}/single.py", {"data": path},
+                    "def weights(step, total_steps): return {'data': 1}")
+    for rank in range(2):
+        reference = MixtureLoader(data_cfg(mix), rank, 2, 40)
+        cfg = data_cfg(None, source=path)
+        single = MixtureLoader(cfg, rank, 2, 40)
+        for i in range(120):
+            assert torch.equal(next(single)["input_ids"], next(reference)["input_ids"])
+            if i in (0, 3, 18, 73, 104):
+                state = roundtrip(single.state_dict())
+                single.close()
+                single = MixtureLoader(cfg, rank, 2, 40)
+                single.load_state_dict(state)
+        single.close()
+        reference.close()
+
+
 def test_mix_edit(tmp: str, sources: dict) -> None:
     path = f"{tmp}/edited.py"
     for weight in (1, 3):
@@ -296,6 +315,7 @@ def main() -> None:
         test_plan_and_ranks(mix)
         test_resume(mix)
         test_mix_edit(tmp, sources)
+        test_single_source(tmp, sources["tiny"])
         cfg = data_cfg(mix)
         a = MixtureLoader(cfg, 0, 1, 20)
         a.reseed(103, step=12)
