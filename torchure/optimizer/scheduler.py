@@ -26,7 +26,7 @@ class WarmupStableDecayScheduler(LRScheduler):
         # strict <: step W-1 already reaches scale 1.0
         if step < warmup_steps:
             scale = (step + 1) / warmup_steps
-        elif step >= decay_phase_start:
+        elif self.decay_ratio > 0 and step >= decay_phase_start:
             num_decay_steps = self.decay_ratio * self.total_steps
             scale = 1 - ((step - decay_phase_start) / num_decay_steps)
             scale = max(0, scale)

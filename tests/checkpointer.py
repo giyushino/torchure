@@ -73,6 +73,19 @@ def train_steps(model, optimizer, scheduler, n: int) -> None:
         scheduler.step()
 
 
+def check_no_decay() -> None:
+    model = build_model(0)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    scheduler = WarmupStableDecayScheduler(optimizer, 4, warmup_ratio=0.5, decay_ratio=0)
+    rates = []
+    for _ in range(4):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert rates == [0.05, 0.1, 0.1, 0.1]
+    assert scheduler.get_last_lr() == [0.1]
+
+
 def check_optimizer_order(tmp: str) -> None:
     ckpt = Checkpointer(os.path.join(tmp, "order"))
     model = nn.ModuleDict({key: nn.Linear(2, 2) for key in ("a", "b")})
@@ -470,6 +483,7 @@ def main() -> None:
     try:
         check_roundtrip(tmp)
         check_optimizer_order(tmp)
+        check_no_decay()
         check_completion_marker(tmp)
         check_per_rank_markers(tmp)
         check_async(tmp)
