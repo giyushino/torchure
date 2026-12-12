@@ -56,6 +56,8 @@ jobs:
           uv venv -p 3.14
           uv export --frozen --no-hashes --no-emit-project --no-emit-package torch --extra vision --extra hf -o constraints.txt
           uv pip install --no-sources --torch-backend=cpu -e '.[vision,hf]' -c constraints.txt
+      - name: config validation
+        run: uv run --no-sync tests/config.py
       - name: placement types (no process group)
         run: uv run --no-sync tests/placement.py
       - name: collective ops (gloo, 4 ranks)

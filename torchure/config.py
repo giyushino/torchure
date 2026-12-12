@@ -311,10 +311,6 @@ def validate(config: dict, world_size: int) -> None:
         expect(seq_len % chunks == 0,
                f"cp.layout {layout!r} at mesh.cp {cp} needs data.seq_len {seq_len} "
                f"divisible by {chunks}")
-        if tp > 1 and config["tp"]["sequence_parallel"] and config["tp"]["sp_dim"] == "seq":
-            expect((seq_len // cp) % tp == 0,
-                   f"sequence parallel under cp needs data.seq_len / cp = {seq_len // cp} "
-                   f"divisible by tp {tp}")
     if pp > 1:
         # no moe model has a pipeline plan
         expect(ep == 1, "pipeline parallel together with expert parallel is not supported yet")
@@ -331,11 +327,12 @@ def validate(config: dict, world_size: int) -> None:
     expect(data["global_batch_size"] % per_backward == 0,
            f"data.global_batch_size {data['global_batch_size']} must be divisible by "
            f"micro_batch_size {data['micro_batch_size']} x {data_ranks} data ranks = {per_backward}")
-    if tp > 1:
-        if config["tp"]["sequence_parallel"] and cp == 1:
-            expect(data["seq_len"] % tp == 0,
-                   f"sequence parallel needs data.seq_len {data['seq_len']} divisible by tp {tp}")
-        if config["tp"]["sp_dim"] == "batch":
+    if tp > 1 and config["tp"]["sequence_parallel"]:
+        if config["tp"]["sp_dim"] == "seq":
+            local_seq = data["seq_len"] // cp
+            expect(local_seq % tp == 0,
+                   f"sequence parallel needs data.seq_len / cp = {local_seq} divisible by tp {tp}")
+        else:
             expect(data["micro_batch_size"] % tp == 0,
                    f"tp.sp_dim 'batch' needs data.micro_batch_size divisible by tp {tp}")
     if ep > 1:
