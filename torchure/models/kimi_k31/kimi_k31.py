@@ -213,11 +213,15 @@ def _kda_scan(
     end_decay = g[..., -1, :].exp().unsqueeze(-1)                  # (B, H, N, D, 1)
 
     state = q.new_zeros(B, H, D, D)
-    states = []
-    for c in range(n):
+    # unbind once: indexing each chunk separately makes backward scatter
+    # into a fresh full-sequence gradient for every chunk. only the incoming
+    # states are needed, so skip the last chunk's outgoing update.
+    writes, reads, keys, decays = (t.unbind(2) for t in (u0, wk, kl, end_decay))
+    states = [state]
+    for c in range(n - 1):
+        u = writes[c] - reads[c] @ state
+        state = decays[c] * state + keys[c].transpose(-1, -2) @ u
         states.append(state)
-        u = u0[:, :, c] - wk[:, :, c] @ state
-        state = end_decay[:, :, c] * state + kl[:, :, c].transpose(-1, -2) @ u
     out = out0 + p @ torch.stack(states, dim=2)                    # (B, H, N, C, D)
     out = out.reshape(B, H, n * chunk, -1)[:, :, :S]
     return out.transpose(1, 2)
@@ -761,4 +765,3 @@ if __name__ == "__main__":
     print(f"kimi-k3.1 scaled: {total / 1e9:.2f}B total, "
           f"{(total - inactive) / 1e9:.2f}B active (excl. token embedding)")
     print(f"layers: {len(model.blocks)} ({len(model.blocks) - mla} kda + {mla} mla)")
-
