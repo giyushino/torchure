@@ -16,7 +16,9 @@ cpu-only, no gpu or dataset download needed:
     uv run tests/checkpointer.py
 """
 
+import itertools
 import os
+import random
 import shutil
 import tempfile
 import uuid
@@ -25,6 +27,7 @@ import torch
 import torch.nn as nn
 
 from torchure.checkpoint.checkpointer import Checkpointer, ShardLayout
+from torchure.checkpoint.layout import read_tensor
 from torchure.optimizer.scheduler import WarmupStableDecayScheduler
 
 
@@ -71,6 +74,38 @@ def train_steps(model, optimizer, scheduler, n: int) -> None:
         optimizer.step()
         optimizer.zero_grad()
         scheduler.step()
+
+
+def check_layouts() -> None:
+    """rebuild arbitrary target shards; derive the oracle by splitting real tensors."""
+    rng = random.Random(42)
+
+    def grid():
+        counts = tuple(rng.randint(2, 4) for _ in range(rng.randrange(3)))
+        dims = rng.sample([0, 1], len(counts))
+        splits = tuple((i, dim) for i, dim in enumerate(dims) if rng.random() < 0.8)
+        return counts, splits
+
+    def pieces(full, counts, splits):
+        for coords in itertools.product(*(range(n) for n in counts)):
+            x = full
+            for axis, dim in splits:
+                width = -(-x.size(dim) // counts[axis])
+                padding = list(x.shape)
+                padding[dim] = width * counts[axis] - x.size(dim)
+                x = torch.cat((x, x.new_zeros(padding)), dim).chunk(counts[axis], dim)[coords[axis]]
+            yield coords, x
+
+    for _ in range(200):
+        rows, cols = rng.randint(1, 17), rng.randint(1, 11)
+        full = torch.arange(1, rows * cols + 1).view(rows, cols)
+        counts, splits = grid()
+        saved = [{"p": x} for _, x in pieces(full, counts, splits)]
+        target, want = grid()
+        for coords, expected in pieces(full, target, want):
+            result = read_tensor(saved, lambda s: s["p"], tuple(full.shape), splits,
+                                 counts, want, ShardLayout(target, coords))
+            assert torch.equal(result, expected), (full.shape, counts, splits, target, want, coords)
 
 
 def check_no_decay() -> None:
@@ -479,6 +514,7 @@ def check_inference_load(tmp: str) -> None:
 
 
 def main() -> None:
+    check_layouts()
     tmp = tempfile.mkdtemp(prefix="torchure_ckpt_test_")
     try:
         check_roundtrip(tmp)
