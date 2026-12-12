@@ -73,6 +73,11 @@ uv run -m torchure.inference.chat --config <config> --step <step>
 uv run -m torchure.inference.export --help
 ```
 
+For unsharded causal Qwen3 and Llama3, add `--kv-cache` to the chat command.
+It reserves key/value storage for the prompt plus `--max-new-tokens` and
+processes one new token at a time after prefill. The default recomputes the
+full prefix and works without that reservation.
+
 To load pretrained Qwen3 weights instead, no `transformers` install is needed:
 
 ```bash
@@ -202,11 +207,11 @@ torchure/
                  parallel, expert parallel, pipeline parallel
   models/        qwen3, llama3, olmo3, kimi_k31, inkling2, looped, vlm, dit, shared layers and moe
   dataloader/    streaming sources, mixing, token shards, prefetch
-  checkpoint/    sharded, async, reshardable checkpoints
+  checkpoint/    checkpointer.py for storage, layout.py for tensor resharding
   objectives/    autoregressive, masked-diffusion and flow-matching objectives
   loss/          cross entropy and fused linear + cross entropy
   optimizer/     optimizer and lr schedule builders
-  train/         entrypoint, trainer
+  train/         entrypoint, trainer, parallelize.py for model setup and gradient sync
   profiling/     comm / compute overlap profiler
   inference/     export, perplexity, chat, diffusion sampling (text and image)
   config.py      config loading, inheritance and validation
@@ -234,6 +239,22 @@ its worker processes off them.
 
 `.github/workflows/ci.yml` has the full list CI runs. `tests/fused_linear_ce.py`
 needs CUDA, so it isn't in CI. Lint with `uvx ruff@0.14.0 check .`.
+
+For a network-free two-rank smoke check, select two idle GPUs, or hide
+CUDA for CPU/gloo. For a paired benchmark, select enough GPUs for both
+meshes and use configs with matching logging intervals:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 uv run tests/bench_train.py --smoke --out smoke.json
+uv run tests/bench_train.py --config A.json --compare B.json \
+    --steps 40 --warmup 20 --repeats 5 --out runs.json
+```
+
+The smoke check compares context layouts and pipeline schedules separately.
+The benchmark alternates run order, starts fresh in temporary directories
+and records logged loss differences, steady throughput and rank-zero peak
+memory. Use a new output path each time. See `notes/DESIGN_LOG.md` for
+the measurements and their limits.
 
 ## License
 

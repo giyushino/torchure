@@ -6,6 +6,15 @@ way, and how the pieces meet. Written against the working tree on top of
 in `notes/CHANGES.md`. Where a behaviour is new or not yet measured on GPUs,
 the text says so.
 
+**Reading this against the newer tree:** this is a historical walkthrough.
+`train/parallelize.py` now owns model construction and compilation, with
+`trainer.parallel.dp` for DDP/FSDP and `.tp`, `.pp`, `.cp`, `.ep` for
+the other strategies. `finish_backward` synchronizes DP, PP, TP then EP.
+See `models/dense.py` for shared decoder execution and
+`checkpoint/layout.py:read_tensor` for the former `_read`. Sharded resume
+now opens intersecting files on demand. Chat has an opt-in `--kv-cache`.
+See [the design work log](DESIGN_LOG.md) for scope and verification.
+
 Reading order follows a training step from the outside in. Each section names
 the files it covers, so you can read the code alongside.
 
