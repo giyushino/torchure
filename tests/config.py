@@ -26,6 +26,24 @@ def check_split_dimension():
     validate(config, 2)
 
 
+def check_model_axes():
+    for name in ("kimi_k31_4b_climbmix", "inkling2_mini_2b_climbmix"):
+        cfg = load_config(str(BASE.with_name(name + ".json")))
+        cfg["mesh"] = {"tp": 2}
+        cfg["data"]["seq_len"] = 15
+        validate(cfg, 2)  # vocab-only tp never splits the sequence
+    for name, axis in (("qwen3_dense_climbmix", "ep"), ("qwen3_vl_coco", "tp"),
+                       ("inkling2_mini_2b_climbmix", "cp"), ("qwen3_dit_coco", "pp")):
+        cfg = load_config(str(BASE.with_name(name + ".json")))
+        cfg["mesh"] = {axis: 2}
+        try:
+            validate(cfg, 2)
+        except ConfigError as e:
+            assert cfg["model"]["name"] in str(e) and axis in str(e), e
+        else:
+            raise AssertionError(f"{name} can't use {axis}")
+
+
 def check_optimizer():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "optimizer.json"
@@ -69,3 +87,4 @@ if __name__ == "__main__":
     check_split_dimension()
     check_counts()
     check_optimizer()
+    check_model_axes()

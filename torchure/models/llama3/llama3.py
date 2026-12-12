@@ -119,6 +119,7 @@ class Llama3TransformerBlock(nn.Module):
 
 
 class Llama3(LanguageModel):
+    parallel_axes = frozenset(("tp", "sp", "cp", "pp"))
     supports_doc_mask = True
 
     def __init__(

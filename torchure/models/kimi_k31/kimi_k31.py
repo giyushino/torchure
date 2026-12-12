@@ -532,6 +532,8 @@ def _is_mla_layer(idx: int, num_layers: int) -> bool:
 
 
 class KimiK31(LanguageModel):
+    parallel_axes = frozenset(("tp", "ep"))
+
     def __init__(
         self,
         num_layers: int = 28,
@@ -759,5 +761,4 @@ if __name__ == "__main__":
     print(f"kimi-k3.1 scaled: {total / 1e9:.2f}B total, "
           f"{(total - inactive) / 1e9:.2f}B active (excl. token embedding)")
     print(f"layers: {len(model.blocks)} ({len(model.blocks) - mla} kda + {mla} mla)")
-
 

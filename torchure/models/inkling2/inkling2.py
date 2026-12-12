@@ -516,6 +516,8 @@ class InklingCore(nn.Module):
 
 
 class Inkling2(LanguageModel):
+    parallel_axes = frozenset(("tp", "ep"))
+
     def __init__(
         self,
         num_layers: int = 24,

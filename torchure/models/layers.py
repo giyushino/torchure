@@ -38,6 +38,14 @@ class LanguageModel(nn.Module):
     them on.
     """
 
+    # model-dependent strategies, checked before allocating any weights.
+    # vocab-only tp has no regions between which to shard the residual stream.
+    parallel_axes: frozenset[str] = frozenset()
+
+    @classmethod
+    def sequence_parallel(cls, tp_config: dict) -> bool:
+        return "sp" in cls.parallel_axes and tp_config["sequence_parallel"]
+
     # recompute each block's activations in backward instead of storing them:
     # trades roughly one extra forward for most activation memory
     activation_checkpointing: bool = False

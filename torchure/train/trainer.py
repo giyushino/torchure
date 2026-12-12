@@ -445,15 +445,14 @@ class Trainer:
         if self.tp_size == 1:
             return None
         tp_cfg = self.config["tp"]
-        sequence_parallel = tp_cfg["sequence_parallel"]
+        sequence_parallel = model.sequence_parallel(tp_cfg)
         plan = model.tp_plan(self.tp_size, vocab_parallel=tp_cfg["vocab_parallel"])
         # under pipeline parallel a stage holds only some of the modules
         plan = {
             role: [m for m in modules if not isinstance(m, nn.Identity)]
             for role, modules in plan.items()
         }
-        # no regions (kimi shards only the vocab): nothing for sp to shard between
-        sequence_parallel = sequence_parallel and bool(plan["regions"])
+        assert not sequence_parallel or plan["regions"], "sequence parallel needs tp regions"
         # "batch" keeps each rank's chunk contiguous (no copies around the
         # collectives) but needs micro_batch_size % tp == 0
         sp_dim = tp_cfg["sp_dim"]

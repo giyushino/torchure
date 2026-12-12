@@ -304,6 +304,9 @@ def validate(config: dict, world_size: int) -> None:
     the rules that depend on how many ranks were launched. everything here
     would otherwise surface as a hang or a shape error at step 0.
     """
+    from torchure.core.mesh import AXIS_ORDER
+    from torchure.models.builder import MODEL_REGISTRY
+
     def expect(ok: bool, message: str) -> None:
         if not ok:
             raise ConfigError(message)
@@ -313,6 +316,15 @@ def validate(config: dict, world_size: int) -> None:
            f"mesh {mesh}: `dp` is shorthand for `dp_shard`; don't mix it with the explicit axes")
     if "dp" in mesh:
         mesh["dp_shard"] = mesh.pop("dp")
+    name = config["model"]["name"]
+    model = MODEL_REGISTRY[name]
+    for axis, size in mesh.items():
+        expect(axis in AXIS_ORDER, f"unknown mesh axis {axis!r}; expected one of {AXIS_ORDER}")
+        if size > 1 and axis not in ("dp_shard", "dp_replicate"):
+            expect(axis in model.parallel_axes, f"model {name!r} does not support mesh.{axis}")
+    if config["doc_mask"]:
+        expect(model.supports_doc_mask, f"model {name!r} does not support doc_mask")
+        expect(config["model"]["config"].get("causal", True), "doc_mask needs causal attention")
     ranks = math.prod(mesh.values())
     expect(ranks == world_size,
            f"mesh {config['mesh']} needs {ranks} ranks, but {world_size} were launched")
@@ -346,7 +358,7 @@ def validate(config: dict, world_size: int) -> None:
     expect(data["global_batch_size"] % per_backward == 0,
            f"data.global_batch_size {data['global_batch_size']} must be divisible by "
            f"micro_batch_size {data['micro_batch_size']} x {data_ranks} data ranks = {per_backward}")
-    if tp > 1 and config["tp"]["sequence_parallel"]:
+    if tp > 1 and model.sequence_parallel(config["tp"]):
         if config["tp"]["sp_dim"] == "seq":
             local_seq = data["seq_len"] // cp
             expect(local_seq % tp == 0,

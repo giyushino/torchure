@@ -42,6 +42,8 @@ def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10_000) ->
 
 
 class Qwen3DiT(Qwen3):
+    parallel_axes = frozenset()
+
     def __init__(
         self,
         num_layers: int,

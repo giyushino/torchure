@@ -218,6 +218,7 @@ def _layer_types(num_layers: int, sliding_window: int | None) -> list[bool]:
 
 
 class Olmo3(LanguageModel):
+    parallel_axes = frozenset(("tp", "sp", "cp", "pp"))
     supports_doc_mask = True
 
     def __init__(
@@ -378,4 +379,3 @@ if __name__ == "__main__":
     print(f"olmo3-7b shape: {total / 1e9:.2f}B params, {len(model.blocks)} layers")
     sliding = sum(b.attn.sliding_window is not None for b in model.blocks)
     print(f"sliding layers: {sliding}, full layers: {len(model.blocks) - sliding}")
-

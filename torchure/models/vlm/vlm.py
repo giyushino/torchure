@@ -43,6 +43,8 @@ class Projector(nn.Module):
 
 
 class Qwen3VL(Qwen3):
+    parallel_axes = frozenset(("pp",))
+
     def __init__(
         self,
         num_layers: int,
