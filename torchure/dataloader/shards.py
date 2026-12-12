@@ -169,8 +169,13 @@ class Reader:
                 conn = self._conn(parts.scheme, parts.netloc)
                 conn.request("GET", path, headers=headers)
                 response = conn.getresponse()
-                body = response.read()
                 status = response.status
+                # don't buffer a whole shard just to reject an ignored range
+                if rng and status == 200:
+                    self._drop_conn(parts.scheme, parts.netloc)
+                    response.close()
+                else:
+                    body = response.read()
             except (OSError, http.client.HTTPException) as e:
                 self._drop_conn(parts.scheme, parts.netloc)
                 status, error = None, e
@@ -194,6 +199,12 @@ class Reader:
                     raise OSError(f"{url}: server ignored the Range header (status {status})")
                 if length is not None and len(body) != length:
                     error = OSError(f"short body: {len(body)} of {length} bytes")
+                elif rng and response.getheader("Content-Range", "").lower().partition("/")[0] != (
+                    f"bytes {offset}-{offset + len(body) - 1}"
+                ):
+                    # a cache can serve another block of exactly the same size
+                    raise OSError(f"{url}: unexpected Content-Range "
+                                  f"{response.getheader('Content-Range')!r} for {rng['Range']}")
                 else:
                     return body
             if attempt == self.retries:

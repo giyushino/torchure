@@ -23,7 +23,7 @@ import torch
 from torchure.config import ConfigError, load_config
 from torchure.dataloader.mixture import MixtureLoader, SourceStream, allocate, normalize
 from torchure.dataloader.prefetcher import move_batch
-from torchure.dataloader.shards import TokenSource, write_index
+from torchure.dataloader.shards import Reader, TokenSource, write_index
 
 SEQ_LEN = 16
 TOKENIZER = "test/tokenizer"
@@ -197,6 +197,9 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
         if rng:
             lo, hi = rng.removeprefix("bytes=").split("-")
             lo, hi = int(lo), (int(hi) if hi else len(data) - 1)
+            if self.path.endswith("?stale"):
+                # cached first block instead of the requested second block
+                lo, hi = 0, hi - lo
             body = data[lo:hi + 1]
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
@@ -216,6 +219,12 @@ def test_http(tmp: str, local_mix: str) -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
+        try:
+            Reader(base).read("web/000000.bin?stale", 16, 16)
+        except OSError as e:
+            assert "Content-Range" in str(e), e
+        else:
+            raise AssertionError("accepted a different block of the same length")
         http_mix = write_mix(
             f"{tmp}/http_mix.py",
             {"web": f"{base}/web", "code": f"{base}/code", "tiny": f"{base}/tiny"},
