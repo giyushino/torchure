@@ -22,7 +22,7 @@ It's meant for:
 
 | | |
 |---|---|
-| **Models** | Qwen3 (dense), Llama 3, OLMo 3 (sliding-window attention), and a Kimi-style mixture-of-experts model with linear attention |
+| **Models** | Qwen3 (dense), Llama 3, OLMo 3 (sliding-window attention), Kimi-style mixture of experts with linear attention, and Inkling2 Mini (looped MoE) |
 | **Experimental** | A masked-diffusion LM, a looped transformer, a Qwen3 + SigLIP VLM, and a text-to-image diffusion transformer (see [Configs](#configs) and `notes/EXPERIMENTAL_ARCHS.md`) |
 | **Parallelism** | DDP, FSDP (a from-scratch FSDP2), HSDP, tensor + sequence parallel, context parallel (ring attention), expert parallel and pipeline parallel (GPipe, 1F1B), combined on one device mesh ([which combinations](#configs)) |
 | **Data** | Streams datasets straight from the Hugging Face Hub, HTTP or local disk (jsonl, parquet, pre-tokenized shards) and tokenizes on the fly, so there's no preprocessing step. Weighted mixes of several datasets whose weights can change over training |
@@ -111,12 +111,14 @@ Each run is described by one JSON file. A few things to know:
   the model.
 - **Most combinations work.** DDP or FSDP combine with `tp`, `cp` and `pp`
   in any mix (up to `pp` x `dp_shard` x `cp` x `tp`), and with `ep` plus
-  `tp` for the MoE model. `ep` does not combine with `cp` or `pp`: the MoE
-  model supports neither. Qwen3, Llama 3, OLMo 3 and the looped model
+  vocab-only `tp` for Kimi and Inkling2. Neither MoE model supports `cp`
+  or `pp`. Qwen3, Llama 3, OLMo 3 and LoopedQwen3
   support `tp`, `cp` and `pp`; the VLM supports `pp` only, and the image
-  diffusion model none of the three. Context and
-  pipeline parallel are tested on CPU only so far: they have not been run
-  or measured on GPUs. A config that asks for something unsupported fails
+  diffusion model none of the three. Context and pipeline parallel each
+  matched single-GPU training on a small Qwen3 across two H100s
+  (see `notes/CHANGES.md`, December 8). Their combined layouts are tested
+  on CPU; those GPU checks didn't measure throughput.
+  A config that asks for something unsupported fails
   at startup with the reason.
 - **`eval` reports held-out loss during training**: `"eval": {"every": 500,
   "source": <a held-out dataset>}`.
@@ -141,6 +143,7 @@ Starting points:
 | `olmo3_7b_dolma.json` | OLMo 3 7B |
 | `llama3_1b_climbmix.json` | Llama 3 at the 3.2 1B shape (tied embeddings), trained from scratch with the Qwen tokenizer |
 | `kimi_k31_4b_climbmix_fsdp_ep.json` | 4B mixture-of-experts with FSDP + expert parallel |
+| `inkling2_mini_2b_climbmix.json` | Inkling2 Mini with activation checkpointing |
 | `qwen3_diffusion_climbmix.json` | experimental: masked-diffusion LM, sampled with `torchure.inference.diffusion_generate` |
 | `looped_qwen3_climbmix.json` | experimental: looped transformer |
 | `qwen3_vl_coco.json` | experimental: Qwen3 + SigLIP VLM on COCO captions (needs `uv sync --extra vision`) |
@@ -178,15 +181,15 @@ runs with tok/s averaged over steps 21–40:
 That is about 31k tok/s per GPU, 2.3× an H100 NVL on the same model
 (54.1k on 4 GPUs with document masking). MFU is against 2,250 TFLOP/s dense
 bf16 and counts full causal attention, which document masking partly skips,
-so it reads a little high. Run with `scripts/modal_launch.py` and
-`scripts/sweeps/b300.json`.
+so it reads a little high. The Modal launcher and sweep used for these
+numbers aren't included in this checkout.
 
 **Document masking** (`"doc_mask": true`) stops tokens from attending across
 packed documents. On short-document data it's also faster: 0.6B FSDP goes
 from 246k to 276k tok/s. It changes what the model learns, though, so loss
 curves aren't comparable with plain causal runs.
 
-The old README (`readme_old.md`) has the full tables, and `notes/` has
+The old README (`notes/OLD_README.md`) has the full tables, and `notes/` has
 the write-ups: the torchtitan comparison, DDP/FSDP/TP sweeps on several GPU
 types, the MoE work, and the data loader design.
 
@@ -197,7 +200,7 @@ torchure/
   core/          device mesh, collectives, a minimal DTensor, grad clipping
   parallelism/   ddp, fsdp2, tensor parallel (+ comm overlap), context
                  parallel, expert parallel, pipeline parallel
-  models/        qwen3, llama3, olmo3, kimi_k31, looped, vlm, dit, shared layers and moe
+  models/        qwen3, llama3, olmo3, kimi_k31, inkling2, looped, vlm, dit, shared layers and moe
   dataloader/    streaming sources, mixing, token shards, prefetch
   checkpoint/    sharded, async, reshardable checkpoints
   objectives/    autoregressive, masked-diffusion and flow-matching objectives
@@ -209,7 +212,6 @@ torchure/
   config.py      config loading, inheritance and validation
 configs/         run configs
 mixes/           data mix scripts
-scripts/         Modal launcher and sweeps, torchtitan comparison recipe
 tests/           standalone test scripts
 notes/           design notes, benchmarks, roadmap
 ```
