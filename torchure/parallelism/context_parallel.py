@@ -57,12 +57,11 @@ grad sync runs over the dp axes x cp (the mesh's `dp_cp` axis; core/mesh.py),
 and `loss_scale` weights each rank's mean loss so that the average over that
 axis is the mean over all tokens. CP itself has nothing to sync.
 
-attention kernel: `_block_attention` is plain matmul + softmax, fp32 scores.
-it stores an (S_local x S_local) score matrix per head per ring step for
-backward, where flash stores none. the flash kernel
-(aten._scaled_dot_product_flash_attention) does return the lse, but as a
-non-differentiable output, so using it needs a hand-written backward (flash
-backward called with the MERGED out / lse). not built.
+attention kernel: the default `_block_attention` is plain matmul + softmax.
+it stores an (S_local x S_local) fp32 score matrix per head per ring step.
+`--flex-cp` instead fuses the block on cuda, keeping the same ring and
+merge. it still builds the boolean mask but not the per-head scores. the
+different reduction order changes bf16 rounding.
 
 compile: the ring is opaque to torch.compile, so a compiled block splits into
 graphs around its attention.
@@ -75,6 +74,7 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+from torch.nn.attention.flex_attention import AuxRequest, flex_attention
 
 from torchure.core.collective import MeshLike, all_reduce, ring_send_recv
 
@@ -154,6 +154,25 @@ def _block_attention(
     return probs.to(V.dtype) @ V, lse
 
 
+_flex = torch.compile(flex_attention, dynamic=False)
+
+
+def _flex_block(Q, K, V, mask):
+    # unlike flash SDPA, flex exposes a differentiable log denominator:
+    # the ring merge sends gradients through both outputs.
+    def masked(score, batch, head, q, k):
+        allowed = mask[q, k] if mask.ndim == 2 else mask[batch, 0, q, k]
+        return torch.where(allowed, score, -float("inf"))
+
+    out, aux = _flex(
+        Q, K, V, score_mod=masked if mask is not None else None,
+        enable_gqa=True, return_aux=AuxRequest(lse=True),
+    )
+    # a fully masked block row gets -inf and thus zero merge weight.
+    # every query sees at least itself in its own block.
+    return out, aux.lse
+
+
 class CP:
     """
     usage:
@@ -183,6 +202,7 @@ class CP:
         self.group_size = mesh.size(dim)
         self.coord = mesh.coordinate(dim)
         self.causal = causal
+        self.flex = False
         self.layout = layout or ("zigzag" if causal else "contiguous")
         assert self.layout in LAYOUTS, f"cp layout {self.layout!r}: expected one of {LAYOUTS}"
         # (local seq len, coordinate, device) -> global positions
@@ -289,6 +309,7 @@ class CP:
             q_doc = self._doc[:, q_pos]
 
         kv = torch.stack((K, V))
+        attention = _flex_block if self.flex else _block_attention
         outs, lses = [], []
         for step in range(g):
             # launch the next hop first: it flies while this block computes
@@ -306,7 +327,7 @@ class CP:
                     # (B, 1, Sq, Sk): same document, per row
                     same = q_doc[:, :, None] == self._doc[:, k_pos][:, None, :]
                     mask = mask[None, None] & same[:, None]
-            out, lse = _block_attention(Q, kv[0], kv[1], mask)
+            out, lse = attention(Q, kv[0], kv[1], mask)
             outs.append(out)
             lses.append(lse)
 

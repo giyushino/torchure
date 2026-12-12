@@ -51,6 +51,7 @@ def parse_args() -> argparse.Namespace:
              "one gpu, for smoke-testing a mesh on a single-gpu box: launch each rank "
              "by hand with RANK=i LOCAL_RANK=0 WORLD_SIZE=n",
     )
+    parser.add_argument("--flex-cp", action="store_true", help="use compiled FlexAttention for CUDA ring blocks")
     return parser.parse_args()
 
 
@@ -89,6 +90,10 @@ def main() -> None:
             world_size=world_size,
             benchmark=args.steps is not None,
         )
+        if args.flex_cp:
+            if trainer.parallel.cp is None or not trainer.on_cuda:
+                raise ValueError("--flex-cp requires CUDA and mesh.cp > 1")
+            trainer.parallel.cp.flex = True
         if args.steps is not None:
             trainer.train_n_step_test(args.steps, args.warmup_steps)
         else:
