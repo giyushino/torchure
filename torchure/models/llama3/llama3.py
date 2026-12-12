@@ -23,18 +23,14 @@ trainer contract, same as qwen3: `blocks`, `norm`, `lm_head.weight`,
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
+from torchure.models.dense import BlockLayout, DenseDecoder
 from torchure.models.layers import (
     BlockMask,
-    LanguageModel,
     RotaryEmbedding,
     SwiGLU,
     apply_rotary,
-    doc_mask,
     masked_attention,
-    positions,
-    to_compute_dtype,
 )
 
 
@@ -117,11 +113,13 @@ class Llama3TransformerBlock(nn.Module):
         x = x + self.ffn(self.norm2(x))
         return x
 
+    def tp_layout(self) -> BlockLayout:
+        return BlockLayout(
+            self.attn, self.ffn, seq_local=(self.norm1, self.norm2),
+        )
 
-class Llama3(LanguageModel):
-    parallel_axes = frozenset(("tp", "sp", "cp", "pp"))
-    supports_doc_mask = True
 
+class Llama3(DenseDecoder):
     def __init__(
         self,
         num_layers: int = 32,
@@ -162,37 +160,6 @@ class Llama3(LanguageModel):
             block.attn.o_proj.weight.data.mul_(residual_scale)
             block.ffn.down_proj.weight.data.mul_(residual_scale)
 
-    def transformer_blocks(self) -> list[Llama3TransformerBlock]:
-        """this rank's blocks: under pipeline parallel the other stages' are nn.Identity."""
-        return [block for block in self.blocks if not isinstance(block, nn.Identity)]
-
-    def tp_plan(self, tp_size: int, vocab_parallel: bool = True) -> dict[str, list[nn.Module]]:
-        """
-        same vocabulary as qwen3.tp_plan: attention (q/k/v column, o row) and
-        the mlp (gate/up column, down row) are the two regions per block.
-        there is no per-head norm, so nothing is `shared`. a tied weight is
-        listed under both the embedding and the head and sharded once.
-        """
-        attn = self.transformer_blocks()[0].attn
-        assert attn.num_kv_heads % tp_size == 0, (
-            f"tp={tp_size} must divide num_kv_heads={attn.num_kv_heads}: shards "
-            "hold whole kv heads together with their q heads"
-        )
-        plan: dict[str, list[nn.Module]] = {
-            "column": [], "row": [], "regions": [], "shared": [],
-            "embeddings": [self.token_emb],
-            "heads": [self.lm_head],
-            "vocab": [self.token_emb, self.lm_head] if vocab_parallel else [],
-            "seq_local": [self.norm],
-        }
-        for block in self.transformer_blocks():
-            attn, ffn = block.attn, block.ffn
-            plan["column"] += [attn.q_proj, attn.k_proj, attn.v_proj, ffn.gate_proj, ffn.up_proj]
-            plan["row"] += [attn.o_proj, ffn.down_proj]
-            plan["regions"] += [attn, ffn]
-            plan["seq_local"] += [block.norm1, block.norm2]
-        return plan
-
     def cp_plan(self) -> dict:
         """what context parallel hooks (parallelism/context_parallel.py)."""
         return {
@@ -200,56 +167,6 @@ class Llama3(LanguageModel):
             "positions": [self.rope],
             "causal": True,
         }
-
-    def pp_plan(self) -> dict:
-        """how pipeline parallel cuts the model (parallelism/pipeline_parallel.py)."""
-        return {
-            "blocks": self.blocks,
-            "first": ["token_emb"],
-            "last": ["norm", "lm_head"],
-            "hidden_dim": self.emb_dim,
-        }
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        return_hidden_states: bool = False,
-        return_final_hidden: bool = False,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        """
-        x: token ids (B, S). inputs_embeds, if given, replaces token_emb(x)
-        (a pipeline stage's input); x still sets the positions.
-        """
-        if self.doc_mask_eos is not None and attention_mask is None:
-            position_ids, masks = doc_mask(x, self.doc_mask_eos)
-            attention_mask, cacheable = masks[None], False
-        else:
-            position_ids, attention_mask, cacheable = positions(x, attention_mask)
-
-        x = to_compute_dtype(self.token_emb(x) if inputs_embeds is None else inputs_embeds)
-        cos, sin = self.rope(position_ids, cacheable=cacheable)
-        hidden_states: list[torch.Tensor] = [x] if return_hidden_states else []
-
-        use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
-        for block in self.blocks:
-            # an Identity is a block another pipeline stage holds
-            if use_checkpoint and not isinstance(block, nn.Identity):
-                x = checkpoint(block, x, cos, sin, attention_mask, use_reentrant=False)
-            else:
-                x = block(x, cos, sin, attention_mask)
-            if return_hidden_states:
-                hidden_states.append(x)
-
-        # for fused lm_head + cross-entropy (torchure/loss/fused_linear_ce.py)
-        if return_final_hidden:
-            return self.norm(x)
-
-        logits = self.lm_head(self.norm(x))
-        if return_hidden_states:
-            return logits, hidden_states
-        return logits
 
 
 if __name__ == "__main__":

@@ -28,18 +28,15 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
+from torchure.models.dense import BlockLayout, DenseDecoder
 from torchure.models.layers import (
-    LanguageModel,
     RotaryEmbedding,
     SwiGLU,
     apply_rotary,
     doc_mask,
     masked_attention,
-    positions,
     swiglu_ffn_dim,
-    to_compute_dtype,
 )
 
 
@@ -209,6 +206,12 @@ class Olmo3TransformerBlock(nn.Module):
         x = x + self.post_ffn_norm(self.ffn(x))
         return x
 
+    def tp_layout(self) -> BlockLayout:
+        return BlockLayout(
+            self.attn, self.ffn, seq_local=(self.post_attn_norm, self.post_ffn_norm),
+            shared=(self.attn.q_norm, self.attn.k_norm),
+        )
+
 
 def _layer_types(num_layers: int, sliding_window: int | None) -> list[bool]:
     """is_sliding per layer: 3 sliding : 1 full, repeating (hf layer_types)."""
@@ -217,10 +220,7 @@ def _layer_types(num_layers: int, sliding_window: int | None) -> list[bool]:
     return [(i + 1) % 4 != 0 for i in range(num_layers)]
 
 
-class Olmo3(LanguageModel):
-    parallel_axes = frozenset(("tp", "sp", "cp", "pp"))
-    supports_doc_mask = True
-
+class Olmo3(DenseDecoder):
     def __init__(
         self,
         num_layers: int = 32,
@@ -274,37 +274,6 @@ class Olmo3(LanguageModel):
             block.attn.o_proj.weight.data.mul_(residual_scale)
             block.ffn.down_proj.weight.data.mul_(residual_scale)
 
-    def tp_plan(self, tp_size: int, vocab_parallel: bool = True) -> dict[str, list[nn.Module]]:
-        """
-        same vocabulary as qwen3.tp_plan. attention (q/k/v column, o row)
-        and mlp (gate/up column, down row) are the two regions per block;
-        per-head q/k norms are shared; the post-norms sit between regions,
-        so they are seq_local under sequence parallel.
-
-        untied head: embedding and lm_head are different params, each
-        vocab-sharded on its own (the tp engine's tied-weight dedup simply
-        never triggers).
-        """
-        attn = self.transformer_blocks()[0].attn
-        assert attn.num_kv_heads % tp_size == 0, (
-            f"tp={tp_size} must divide num_kv_heads={attn.num_kv_heads}"
-        )
-        plan: dict[str, list[nn.Module]] = {
-            "column": [], "row": [], "regions": [], "shared": [],
-            "embeddings": [self.token_emb],
-            "heads": [self.lm_head],
-            "vocab": [self.token_emb, self.lm_head] if vocab_parallel else [],
-            "seq_local": [self.norm],
-        }
-        for block in self.transformer_blocks():
-            attn, ffn = block.attn, block.ffn
-            plan["column"] += [attn.q_proj, attn.k_proj, attn.v_proj, ffn.gate_proj, ffn.up_proj]
-            plan["row"] += [attn.o_proj, ffn.down_proj]
-            plan["regions"] += [attn, ffn]
-            plan["shared"] += [attn.q_norm, attn.k_norm]
-            plan["seq_local"] += [block.post_attn_norm, block.post_ffn_norm]
-        return plan
-
     def cp_plan(self) -> dict:
         """what context parallel hooks; the ring applies each layer's sliding window."""
         attention = [block.attn for block in self.transformer_blocks()]
@@ -315,61 +284,11 @@ class Olmo3(LanguageModel):
             "windows": [attn.sliding_window for attn in attention],
         }
 
-    def pp_plan(self) -> dict:
-        """how pipeline parallel cuts the model. the head is untied: nothing is shared."""
-        return {
-            "blocks": self.blocks,
-            "first": ["token_emb"],
-            "last": ["norm", "lm_head"],
-            "hidden_dim": self.emb_dim,
-        }
-
-    def transformer_blocks(self) -> list[Olmo3TransformerBlock]:
-        """this rank's blocks: under pipeline parallel the other stages' are nn.Identity."""
-        return [block for block in self.blocks if not isinstance(block, nn.Identity)]
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        return_hidden_states: bool = False,
-        return_final_hidden: bool = False,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        """
-        x: token ids (B, S). inputs_embeds, if given, replaces token_emb(x)
-        (a pipeline stage's input); x still sets the positions.
-        """
-        if self.doc_mask_eos is not None and attention_mask is None:
-            windows = {None} | {b.attn.sliding_window for b in self.transformer_blocks()
-                                if b.attn.sliding_window and x.size(1) > b.attn.sliding_window}
-            # every block gets the whole dict and picks its own window
-            position_ids, attention_mask = doc_mask(x, self.doc_mask_eos, windows)
-            cacheable = False
-        else:
-            position_ids, attention_mask, cacheable = positions(x, attention_mask)
-
-        x = to_compute_dtype(self.token_emb(x) if inputs_embeds is None else inputs_embeds)
-        cos, sin = self.rope(position_ids, cacheable=cacheable)
-        hidden_states: list[torch.Tensor] = [x] if return_hidden_states else []
-
-        use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
-        for block in self.blocks:
-            # an Identity is a block another pipeline stage holds
-            if use_checkpoint and not isinstance(block, nn.Identity):
-                x = checkpoint(block, x, cos, sin, attention_mask, use_reentrant=False)
-            else:
-                x = block(x, cos, sin, attention_mask)
-            if return_hidden_states:
-                hidden_states.append(x)
-
-        if return_final_hidden:
-            return self.norm(x)
-
-        logits = self.lm_head(self.norm(x))
-        if return_hidden_states:
-            return logits, hidden_states
-        return logits
+    def document_mask(self, ids: torch.Tensor):
+        windows = {None} | {b.attn.sliding_window for b in self.transformer_blocks()
+                            if b.attn.sliding_window and ids.size(1) > b.attn.sliding_window}
+        # every block gets the whole dict and picks its own window
+        return doc_mask(ids, self.doc_mask_eos, windows)
 
 
 if __name__ == "__main__":

@@ -7,19 +7,15 @@ TODO: maybe remove the rope cache, it doesn't seem to give any speedup
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
+from torchure.models.dense import BlockLayout, DenseDecoder
 from torchure.models.layers import (
     BlockMask,
-    LanguageModel,
     RotaryEmbedding,
     SwiGLU,
     apply_rotary,
-    doc_mask,
     masked_attention,
-    positions,
     swiglu_ffn_dim,
-    to_compute_dtype,
 )
 
 
@@ -147,11 +143,14 @@ class Qwen3TransformerBlock(nn.Module):
         x = x + self.ffn(self.norm2(x))
         return x
 
+    def tp_layout(self) -> BlockLayout:
+        return BlockLayout(
+            self.gqa, self.ffn, seq_local=(self.norm1, self.norm2),
+            shared=(self.gqa.q_norm, self.gqa.k_norm),
+        )
 
-class Qwen3(LanguageModel):
-    parallel_axes = frozenset(("tp", "sp", "cp", "pp"))
-    supports_doc_mask = True
 
+class Qwen3(DenseDecoder):
     def __init__(
         self,
         num_layers: int,
@@ -210,43 +209,6 @@ class Qwen3(LanguageModel):
             block.gqa.o_proj.weight.data.mul_(residual_scale)
             block.ffn.down_proj.weight.data.mul_(residual_scale)
 
-    def tp_plan(self, tp_size: int, vocab_parallel: bool = True) -> dict[str, list[nn.Module]]:
-        """
-        which modules tensor parallel splits and how (see
-        parallelism/tensor_parallel.py for the vocabulary). two regions per
-        block: attention (q/k/v column, o row) and the mlp (gate/up column,
-        down row).
-
-        q/k/v split by whole heads, and a kv head must stay with the q heads
-        that share it, so tp has to divide num_kv_heads. q_norm/k_norm are one
-        weight shared by every head: replicated, but each rank only sees its
-        own heads.
-
-        vocab_parallel shards the tied embedding / lm_head weight by vocab
-        rows; otherwise it is replicated. the norms on the residual stream
-        are always replicated.
-        """
-        gqa = self.transformer_blocks()[0].gqa
-        assert gqa.num_kv_heads % tp_size == 0, (
-            f"tp={tp_size} must divide num_kv_heads={gqa.num_kv_heads}: shards "
-            "hold whole kv heads together with their q heads"
-        )
-        plan: dict[str, list[nn.Module]] = {
-            "column": [], "row": [], "regions": [], "shared": [],
-            "embeddings": [self.token_emb],
-            "heads": [self.lm_head],
-            "vocab": [self.token_emb, self.lm_head] if vocab_parallel else [],
-            "seq_local": [self.norm],
-        }
-        for block in self.transformer_blocks():
-            gqa, ffn = block.gqa, block.ffn
-            plan["column"] += [gqa.q_proj, gqa.k_proj, gqa.v_proj, ffn.gate_proj, ffn.up_proj]
-            plan["row"] += [gqa.o_proj, ffn.down_proj]
-            plan["regions"] += [gqa, ffn]
-            plan["shared"] += [gqa.q_norm, gqa.k_norm]
-            plan["seq_local"] += [block.norm1, block.norm2]
-        return plan
-
     def cp_plan(self) -> dict:
         """what context parallel hooks (parallelism/context_parallel.py)."""
         return {
@@ -254,68 +216,6 @@ class Qwen3(LanguageModel):
             "positions": [self.rope],
             "causal": self.causal,
         }
-
-    def pp_plan(self) -> dict:
-        """how pipeline parallel cuts the model (parallelism/pipeline_parallel.py)."""
-        return {
-            "blocks": self.blocks,
-            "first": ["token_emb"],
-            "last": ["norm", "lm_head"],
-            "hidden_dim": self.emb_dim,
-        }
-
-    def transformer_blocks(self) -> list[Qwen3TransformerBlock]:
-        """
-        every distinct transformer block (what init and tp touch). under
-        pipeline parallel only this stage's: the rest are nn.Identity.
-        """
-        return [block for block in self.blocks if not isinstance(block, nn.Identity)]
-
-    def run_block(self, block: nn.Module, x: torch.Tensor, *args) -> torch.Tensor:
-        # an Identity is a block another pipeline stage holds
-        if (
-            self.activation_checkpointing and torch.is_grad_enabled()
-            and not isinstance(block, nn.Identity)
-        ):
-            return checkpoint(block, x, *args, use_reentrant=False)
-        return block(x, *args)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        return_hidden_states: bool = False,
-        return_final_hidden: bool = False,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        """
-        x: token ids (B, S). inputs_embeds, if given, replaces token_emb(x)
-        (the vlm splices image features in); x still sets the positions.
-        """
-        if self.doc_mask_eos is not None and attention_mask is None:
-            position_ids, masks = doc_mask(x, self.doc_mask_eos)
-            attention_mask, cacheable = masks[None], False
-        else:
-            position_ids, attention_mask, cacheable = positions(x, attention_mask)
-
-        x = to_compute_dtype(self.token_emb(x) if inputs_embeds is None else inputs_embeds)
-        cos, sin = self.rope(position_ids, cacheable=cacheable)
-        hidden_states: list[torch.Tensor] = [x] if return_hidden_states else []
-
-        for block in self.blocks:
-            x = self.run_block(block, x, cos, sin, attention_mask)
-            if return_hidden_states:
-                hidden_states.append(x)
-
-        # for fused lm_head + cross-entropy (torchure/loss/fused_linear_ce.py)
-        if return_final_hidden:
-            return self.norm(x)
-
-        logits = self.lm_head(self.norm(x))
-        if return_hidden_states:
-            return logits, hidden_states
-
-        return logits
 
 
 if __name__ == "__main__":
