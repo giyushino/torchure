@@ -206,7 +206,7 @@ def load_config(path: str) -> dict:
     # the free-form blocks are kwargs; check them against what takes them
     from torchure.models.builder import MODEL_REGISTRY
     from torchure.objectives.builder import OBJECTIVE_REGISTRY
-    from torchure.optimizer.builder import SCHEDULER_REGISTRY
+    from torchure.optimizer.builder import OPTIMIZER_REGISTRY, SCHEDULER_REGISTRY
 
     name = config["model"]["name"]
     if name not in MODEL_REGISTRY:
@@ -221,7 +221,17 @@ def load_config(path: str) -> dict:
     )
     config["objective"]["config"].setdefault("ignore_index", -100)
 
-    scheduler = config["optimizer"]["scheduler"]
+    optimizer = config["optimizer"]
+    name = optimizer["name"]
+    if name not in OPTIMIZER_REGISTRY:
+        raise ConfigError(f"unknown optimizer {name!r}; registry: {list(OPTIMIZER_REGISTRY)}")
+    if "params" in optimizer["config"]:
+        raise ConfigError("optimizer.config.params is supplied by the trainer")
+    _check_kwargs(
+        OPTIMIZER_REGISTRY[name].__init__, {"params": None, **optimizer["config"]},
+        f"optimizer {name!r}",
+    )
+    scheduler = optimizer["scheduler"]
     if scheduler.get("type") not in SCHEDULER_REGISTRY:
         raise ConfigError(
             f"optimizer.scheduler.type {scheduler.get('type')!r}: "

@@ -26,6 +26,23 @@ def check_split_dimension():
     validate(config, 2)
 
 
+def check_optimizer():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "optimizer.json"
+        for override, key in (
+            ({"name": "adamww"}, "adamww"),
+            ({"config": {"weigth_decay": 0.2}}, "weigth_decay"),
+            ({"config": {"params": []}}, "params"),
+        ):
+            path.write_text(json.dumps({"base": str(BASE), "optimizer": override}))
+            try:
+                load_config(str(path))
+            except ConfigError as e:
+                assert key in str(e), e
+            else:
+                raise AssertionError(f"accepted optimizer override {override}")
+
+
 def check_counts():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "invalid.json"
@@ -51,3 +68,4 @@ def check_counts():
 if __name__ == "__main__":
     check_split_dimension()
     check_counts()
+    check_optimizer()
