@@ -73,6 +73,27 @@ def train_steps(model, optimizer, scheduler, n: int) -> None:
         scheduler.step()
 
 
+def check_optimizer_order(tmp: str) -> None:
+    ckpt = Checkpointer(os.path.join(tmp, "order"))
+    model = nn.ModuleDict({key: nn.Linear(2, 2) for key in ("a", "b")})
+    optimizer = torch.optim.AdamW(model.parameters())
+    for i, p in enumerate(model.parameters()):
+        p.grad = torch.full_like(p, i + 1)
+    optimizer.step()
+    ckpt.save_optimizer(optimizer, 1, model=model)
+    ckpt.commit(1)
+    ckpt.wait()
+
+    # same names and shapes, opposite registration order
+    restored = nn.ModuleDict({key: nn.Linear(2, 2) for key in ("b", "a")})
+    resumed = torch.optim.AdamW(restored.parameters())
+    ckpt.load_optimizer(resumed, 1, model=restored)
+    for name, p in restored.named_parameters():
+        expected = optimizer.state[model.get_parameter(name)]
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(resumed.state[p][key], expected[key]), (name, key)
+
+
 def check_roundtrip(tmp: str) -> None:
     ckpt = Checkpointer(os.path.join(tmp, "run"))
     step = 5
@@ -448,6 +469,7 @@ def main() -> None:
     tmp = tempfile.mkdtemp(prefix="torchure_ckpt_test_")
     try:
         check_roundtrip(tmp)
+        check_optimizer_order(tmp)
         check_completion_marker(tmp)
         check_per_rank_markers(tmp)
         check_async(tmp)

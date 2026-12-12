@@ -634,17 +634,22 @@ class Checkpointer:
         params = [p for group in optimizer.param_groups for p in group["params"]]
         if parts is None:
             shards, meta = self._load_shards(step, f"{self.part}optimizer", pick_of)
-            state = {
-                idx: self._read_param_state(shards, meta, idx, params[idx], layout)
-                for idx in shards[0]["state"]
-            }
-            optimizer.load_state_dict(
-                {"state": state, "param_groups": shards[0]["param_groups"]}
-            )
-            return
-
-        assert model is not None, "loading optimizer state across parts needs the model"
-        saved = [self._load_shards(step, f"{part}optimizer", pick_of) for part in parts]
+            names = shards[0].get("param_names")
+            # even within a stage, registration order can change. only rely
+            # on positions when names agree or aren't available (legacy).
+            if model is None or not names or not all(names) or names == _param_names(model, params):
+                state = {
+                    idx: self._read_param_state(shards, meta, idx, params[idx], layout)
+                    for idx in shards[0]["state"]
+                }
+                optimizer.load_state_dict(
+                    {"state": state, "param_groups": shards[0]["param_groups"]}
+                )
+                return
+            saved = [(shards, meta)]
+        else:
+            assert model is not None, "loading optimizer state across parts needs the model"
+            saved = [self._load_shards(step, f"{part}optimizer", pick_of) for part in parts]
         # a param's name -> where its state was saved
         where: dict[str, tuple[list[dict], dict, int]] = {}
         for shards, meta in saved:
