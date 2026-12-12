@@ -26,17 +26,19 @@ def diffusion_generate(
     temperature: float = 0.0,
 ) -> torch.Tensor:
     """(B, gen_len) generated ids."""
+    if steps < 1:
+        raise ValueError("denoising needs at least one step")
     B, P = prompt_ids.shape
     masks = torch.full((B, gen_len), mask_id, dtype=prompt_ids.dtype, device=prompt_ids.device)
     x = torch.cat([prompt_ids, masks], dim=1)
 
-    for step in range(steps):
+    left = gen_len
+    for step in range(min(steps, gen_len)):
         masked = x == mask_id
-        # every row has the same number of masks left: reveal an even share
-        left = int(masked[0].sum())
-        if left == 0:
-            break
+        # the prompt is fixed, even if it contains a literal mask token
+        masked[:, :P] = False
         k = -(-left // (steps - step))
+        left -= k
 
         with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
             logits = model(x).float()

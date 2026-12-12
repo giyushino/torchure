@@ -134,6 +134,17 @@ def test_diffusion_generate():
     # masks left at each of the 4 forwards, both rows: 8, 6, 4, 2
     assert revealed == [16, 12, 8, 4], revealed
 
+    # a literal mask in the prompt must not compete with generated positions
+    prompt[1, 0] = mask_id
+    def confident_prefix(x):
+        assert torch.equal(x[:, :4], prompt)
+        logits = torch.zeros(*x.shape, VOCAB)
+        logits[:, :4, 0] = 100
+        return logits
+
+    out = diffusion_generate(confident_prefix, prompt, gen_len=5, steps=2, mask_id=mask_id)
+    assert (out != mask_id).all()
+
 
 # --- looped ----------------------------------------------------------------
 
