@@ -137,6 +137,15 @@ which can increase restart time on remote storage. Changing buffer size
 requires a fresh data pass. Training buffer settings don't alter evaluation
 or apply to [fixed replay](REPLAY.md).
 
+### Why we stream ClimbMix
+
+ClimbMix alone would take an estimated 1.7 TB to store locally. For now,
+we prefer streaming with a bounded rolling buffer over keeping a full
+local copy. If storage becomes cheaper or we reuse the corpus often enough,
+revisit offline tokenization and a global shuffle across files before writing
+sequential binary shards. That should reduce distribution shifts at window
+boundaries, but it won't prevent epoch-boundary effects when replaying data.
+
 ## loader-only throughput (11/19)
 
 the 4×h100 nvl box (384 cores, shared with another user's gpu job that
