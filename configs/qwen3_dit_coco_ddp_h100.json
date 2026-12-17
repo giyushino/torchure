@@ -1,0 +1,11 @@
+{
+  "base": "qwen3_dit_coco.json",
+  "mesh": {
+    "dp": 2
+  },
+  "data": {
+    "global_batch_size": 512,
+    "micro_batch_size": 256
+  },
+  "run_name": "qwen3_dit_coco_ddp_h100"
+}

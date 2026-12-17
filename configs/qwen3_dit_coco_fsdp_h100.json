@@ -1,0 +1,12 @@
+{
+  "base": "qwen3_dit_coco.json",
+  "mesh": {
+    "dp_shard": 2
+  },
+  "parallelism": "fsdp",
+  "data": {
+    "global_batch_size": 512,
+    "micro_batch_size": 256
+  },
+  "run_name": "qwen3_dit_coco_fsdp_h100"
+}
