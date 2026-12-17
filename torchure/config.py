@@ -97,6 +97,8 @@ SCHEMA = {
         # threads that download / tokenize / decode
         "block_mb": 16,
         "window_blocks": 4,
+        # Optional per-source, per-rank shuffle across streaming windows.
+        "shuffle_buffer_rows": 0,
         "prefetch_windows": 2,
         "fetch_threads": 8,
         # > 0: that many processes fetch / tokenize / decode instead of the
@@ -341,6 +343,11 @@ def _check_values(config: dict) -> None:
     expect(data["source"] is None or isinstance(data["source"], (str, dict)),
            "data.source must be a location string or an object with `path`")
     replay = data["replay"]
+    buffer_rows = data["shuffle_buffer_rows"]
+    expect(type(buffer_rows) is int and buffer_rows >= 0,
+           "data.shuffle_buffer_rows must be a nonnegative integer")
+    expect(not (replay is not None and buffer_rows),
+           "data.shuffle_buffer_rows is for streaming, not data.replay")
     if replay is not None:
         expect(isinstance(replay, dict), "data.replay must be an object")
         unknown = replay.keys() - {"tokens", "subset_seed", "shuffle_seed", "cache_dir",

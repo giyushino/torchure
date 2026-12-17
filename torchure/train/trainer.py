@@ -284,6 +284,7 @@ class Trainer:
         ev = self.config["eval"]
         data_cfg = {
             **self.config["data"], "source": source, "mix": None, "replay": None,
+            "shuffle_buffer_rows": 0,
             # one microbatch per rank per "step"
             "global_batch_size": self.micro_batch_size * self.dp_size,
         }

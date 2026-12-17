@@ -482,6 +482,9 @@ def test_balanced_replay(root: str) -> None:
     small = load()
     large = load(tokens=240)
     assert np.array_equal(small.rows, large.rows[:30])
+    nested = load()
+    assert np.array_equal(nested.rows, small.rows)
+    assert nested.manifests == small.manifests
     docs = small.rows.reshape(-1, 3)
     assert np.all(docs[:, 2] == EOS)
     assert np.all(np.unique(docs[:, 0], return_counts=True)[1] == 10)
@@ -571,8 +574,9 @@ def test_workers(root: str) -> None:
     spec = {"path": f"{root}/coco", "text_field": "caption", "image_field": "image"}
     vision = Vision(image_size=16, num_image_tokens=4)
     for cfg, kw in ((loader_cfg(source=f"{root}/jsonl"), {}),
+                    (loader_cfg(source=f"{root}/jsonl", shuffle_buffer_rows=23), {}),
                     (loader_cfg(source=spec, seq_len=12, global_batch_size=4,
-                                micro_batch_size=2), {"vision": vision})):
+                                micro_batch_size=2, shuffle_buffer_rows=7), {"vision": vision})):
         threads = MixtureLoader(cfg, 0, 2, 10, tokenizer=TOK, pin_memory=False, **kw)
         ref = run(threads, 30)
         threads.close()
@@ -596,9 +600,10 @@ def test_workers(root: str) -> None:
     print("ok  workers: process workers match threads batch for batch, through a resume")
 
 
-def test_ranks_disjoint(root: str) -> None:
+def test_ranks_disjoint(root: str, buffer_rows: int = 0) -> None:
     """one epoch over 4 ranks sees every doc start (f, d) once, from rows."""
-    cfg = loader_cfg(source=f"{root}/parquet", seq_len=8, window_blocks=3)
+    cfg = loader_cfg(source=f"{root}/parquet", seq_len=8, window_blocks=3,
+                     shuffle_buffer_rows=buffer_rows)
     seen = []
     for rank in range(4):
         loader = MixtureLoader(cfg, rank, 4, 10, tokenizer=TOK, pin_memory=False)
@@ -620,6 +625,16 @@ def test_empty_windows(root: str) -> None:
     batches = run(loader, 20)
     loader.close()
     assert all(b["input_ids"].shape == (2, 600) for b in batches)
+    rolling = MixtureLoader(cfg | {"shuffle_buffer_rows": 9}, 0, 1, 10, tokenizer=TOK)
+    stream = rolling.streams["data"]
+    source = rolling.sources["data"]
+    expected = sorted(tuple(row) for block in source.blocks
+                      for row in source.fetch(block)["input_ids"].tolist())
+    for epoch in range(2):
+        actual = [tuple(stream.take()["input_ids"].tolist()) for _ in expected]
+        assert sorted(actual) == expected
+        assert stream.epoch == epoch + 1
+    rolling.close()
     print("ok  empty windows: skipped")
 
 
@@ -727,6 +742,7 @@ def main() -> None:
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)
+        test_ranks_disjoint(root, buffer_rows=10000)
         test_empty_windows(root)
         test_http(root)
     print("all data source tests passed")

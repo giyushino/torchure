@@ -188,8 +188,43 @@ def test_mix_edit(tmp: str, sources: dict) -> None:
             loader.close()
 
 
-def test_resume(mix: str, total: int = 90) -> None:
-    cfg = data_cfg(mix)
+def test_rolling(tmp: str) -> None:
+    cfg = data_cfg(None, source=f"{tmp}/tiny", shuffle_buffer_rows=12)
+    loader = MixtureLoader(cfg, 0, 1, 20)
+    initial = roundtrip(loader.state_dict())
+    first = run(loader, 20)
+    ref = first + run(loader, 20)
+    loader.close()
+    expected = 3 * 10**8 + torch.arange(40) * SEQ_LEN
+    for epoch in (first, ref[20:]):
+        assert torch.equal(torch.cat(epoch)[:, 0].sort().values, expected)
+    plain = MixtureLoader(cfg | {"shuffle_buffer_rows": 0}, 0, 1, 20)
+    first_window = set(torch.cat(run(plain, 8))[:, 0].tolist())
+    plain.close()
+    overlap = first_window & set(torch.cat(first[:8])[:, 0].tolist())
+    assert 0 < len(overlap) < 16, "first window should mix with its successor"
+
+    for cut in (0, 1, 2, 14, 17, 19, 20, 21):
+        a = MixtureLoader(cfg, 0, 1, 20)
+        a.load_state_dict(initial)
+        run(a, cut)
+        saved = a.state_dict()
+        run(a, 6)  # asynchronous save must not observe later slot replacements
+        a.close()
+        b = MixtureLoader(cfg | {"prefetch_windows": 0, "fetch_threads": 1}, 0, 1, 20)
+        b.load_state_dict(roundtrip(saved))
+        assert torch.equal(torch.cat(run(b, 40 - cut)), torch.cat(ref[cut:])), cut
+        b.close()
+    for capacity in (0, 13):
+        b = MixtureLoader(cfg | {"shuffle_buffer_rows": capacity}, 0, 1, 20)
+        with np.testing.assert_raises_regex(ValueError, "shuffle_buffer_rows"):
+            b.load_state_dict(initial)
+        b.close()
+    print("ok  rolling: cross-window mixing, exact resume during refill and drain")
+
+
+def test_resume(mix: str, total: int = 90, buffer_rows: int = 0) -> None:
+    cfg = data_cfg(mix, shuffle_buffer_rows=buffer_rows)
     ref_loader = MixtureLoader(cfg, 1, 2, total_steps=20)
     ref = run(ref_loader, total)
     ref_loader.close()
@@ -219,6 +254,7 @@ def test_replay_identity(tmp: str) -> None:
     expected = run(a, 4)
     a.close()
     for override in (
+        {"shuffle_buffer_rows": 12},
         {"window_blocks": 3},
         {"block_mb": BLOCK_MB * 2},
         {"source": {"path": path, "window_blocks": 3}},
@@ -380,6 +416,8 @@ def main() -> None:
         test_streams_disjoint(tmp)
         test_plan_and_ranks(mix)
         test_resume(mix)
+        test_resume(mix, buffer_rows=11)
+        test_rolling(tmp)
         test_replay_identity(tmp)
         test_mix_edit(tmp, sources)
         test_single_source(tmp, sources["tiny"])

@@ -67,6 +67,7 @@ def check_counts():
         for key, value in (
             ("data.micro_batch_size", 0), ("data.global_batch_size", -2),
             ("data.seq_len", 0), ("log_every", False),
+            ("data.shuffle_buffer_rows", -1), ("data.shuffle_buffer_rows", True),
             ("checkpointing.save_steps", 0), ("checkpointing.resume", True),
             ("checkpointing.keep_last_n", 1.5), ("optimizer.scheduler.total_steps", 0),
             ("mesh.tp", True), ("eval.batches", True),
@@ -96,6 +97,7 @@ def check_experiment_options():
             {"data": {"replay": {"tokens": 10}}},
             {"data": {"replay": {"tokens": 5000, "subset_seed": -1}}},
             {"data": {"replay": {"tokens": 5000, "sample_blocks": 0}}},
+            {"data": {"replay": {"tokens": 5000}, "shuffle_buffer_rows": 128}},
             {"data": {"replay": {"tokens": 5000, "validation_blocks": 4}}},
             {"data": {"replay": {"tokens": 5000, "shuffle_documents": 1}}},
             {"eval": {"tokens": 5000, "sources": {"web": {"path": "text", "block_mb": 0}}}},

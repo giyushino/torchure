@@ -37,8 +37,8 @@ per step:
      shuffled within windows of `window_blocks` blocks. the next window
      downloads in the background while the current one is consumed.
 
-state is a handful of integers per source plus the credits, so resume is
-O(1): it refetches the current window and nothing else.
+by default resume refetches just the current window. optional rolling
+shuffle also checkpoints (block, row) references, not the buffered data.
 
 no torch DataLoader. for text (`workers: 0`) blocks are fetched, tokenized
 and decoded on `fetch_threads` threads in the trainer's process, and the
@@ -51,6 +51,7 @@ text sources and IMAGE_WORKERS for image sources. either way a block is fetched 
 
 import importlib.util
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -140,7 +141,7 @@ class SourceStream:
 
     def __init__(self, source, name: str, seed: int, dp_rank: int, dp_size: int,
                  window_blocks: int, submit: Callable[[object], Future],
-                 prefetch_windows: int = 1):
+                 prefetch_windows: int = 1, shuffle_buffer_rows: int = 0):
         self.source = source
         self.key = _source_key(name)
         self.seed = seed
@@ -162,6 +163,11 @@ class SourceStream:
         self._order: np.ndarray | None = None              # permutation of its rows
         self._where: np.ndarray | None = None              # window row -> (part, row)
         self._blocks: dict[int, list[int]] = {}            # epoch -> this rank's blocks
+        self.capacity = shuffle_buffer_rows
+        self._refs: list[tuple[int, int]] = []
+        self._buffer: list[dict[str, np.ndarray]] = []
+        self._shuffle_rng = None
+        self._draining = False
 
     def _my_blocks(self, epoch: int) -> list[int]:
         """this rank's blocks in epoch order: a per-epoch permutation, dealt round-robin."""
@@ -192,6 +198,16 @@ class SourceStream:
             self.submit(self.source.blocks[b]) for b in mine
         ]
 
+    def _advance_window(self) -> None:
+        epoch, window = self._next(self.epoch, self.window)
+        if epoch != self.epoch and self._refs:
+            # Keep epoch ownership until every buffered row has been emitted.
+            self._draining = True
+        else:
+            self.epoch, self.window = epoch, window
+        self.pos = 0
+        self._parts = self._order = self._where = None
+
     def _load(self) -> None:
         """
         make the current window resident and keep the next prefetch_windows
@@ -215,7 +231,9 @@ class SourceStream:
                 f"{self.source.location}: a whole epoch of this rank's blocks yielded "
                 f"no rows of seq_len {self.source.seq_len}"
             )
-            self.epoch, self.window = self._next(self.epoch, self.window)
+            self._advance_window()
+            if self._draining:
+                return
         sizes = [len(p["input_ids"]) for p in parts]
         self._parts = parts
         self._where = np.stack([np.repeat(np.arange(len(parts)), sizes),
@@ -225,38 +243,89 @@ class SourceStream:
         ).permutation(n)
 
     def take(self) -> dict[str, np.ndarray]:
+        if self.capacity:
+            return self._rolling()
         if self._parts is None:
             self._load()
         part, i = self._where[self._order[self.pos]]
         row = {k: v[i] for k, v in self._parts[part].items()}
         self.pos += 1
         if self.pos == len(self._order):
-            self.epoch, self.window = self._next(self.epoch, self.window)
-            self.pos = 0
-            self._parts = self._order = self._where = None
+            self._advance_window()
         return row
 
+    def _rolling(self) -> dict[str, np.ndarray]:
+        if self._shuffle_rng is None:
+            self._shuffle_rng = _rng(self.seed, self.key, self.epoch, self.dp_rank, 0xB0FF)
+        while not self._draining:
+            if self._parts is None:
+                self._load()
+                if self._draining:  # empty trailing windows
+                    break
+            part, i = self._where[self._order[self.pos]]
+            block = self._my_blocks(self.epoch)[self.window * self.window_blocks + part]
+            # A view here would pin a whole old block for a single surviving row.
+            row = {k: v[i].copy() for k, v in self._parts[part].items()}
+            ref = (block, int(i))
+            outgoing = None
+            if len(self._refs) < self.capacity:
+                self._refs.append(ref)
+                self._buffer.append(row)
+            else:
+                slot = self._shuffle_rng.integers(self.capacity)
+                outgoing = self._buffer[slot]
+                self._buffer[slot], self._refs[slot] = row, ref
+            self.pos += 1
+            if self.pos == len(self._order):
+                self._advance_window()
+            if outgoing is not None:
+                return outgoing
+
+        # Uniform draw without replacement, including epochs smaller than the buffer.
+        slot = self._shuffle_rng.integers(len(self._refs))
+        row = self._buffer[slot]
+        self._buffer[slot], self._refs[slot] = self._buffer[-1], self._refs[-1]
+        self._buffer.pop()
+        self._refs.pop()
+        if not self._refs:
+            self._draining = False
+            self._shuffle_rng = None
+            self._advance_window()
+        return row
+
+    def _identity(self) -> dict:
+        identity = {"version": 1, "window_blocks": self.window_blocks,
+                    "fingerprint": self.manifest["fingerprint"]}
+        if self.capacity:
+            identity["shuffle_buffer_rows"] = self.capacity
+        return identity
+
     def state_dict(self) -> dict:
-        return {
-            "epoch": self.epoch, "window": self.window, "pos": self.pos,
-            "replay": {
-                "version": 1, "window_blocks": self.window_blocks,
-                "fingerprint": self.manifest["fingerprint"],
-            },
-        }
+        state = {"epoch": self.epoch, "window": self.window, "pos": self.pos,
+                 "replay": self._identity()}
+        if self.capacity:
+            state["rolling"] = {
+                "refs": self._refs.copy(), "draining": self._draining,
+                "rng": self._shuffle_rng.bit_generator.state if self._shuffle_rng else None,
+            }
+        return state
 
     def validate_state(self, state: dict) -> None:
         replay = state.get("replay")
-        if replay is None:
+        if replay is None and not self.capacity:
             return  # Legacy checkpoints did not record source identity.
-        expected = self.state_dict()["replay"]
+        expected = self._identity()
         if replay != expected:
-            changed = [k for k in expected if replay.get(k) != expected[k]]
+            replay = replay or {}
+            changed = sorted(k for k in expected.keys() | replay.keys()
+                             if replay.get(k) != expected.get(k))
             raise ValueError(
                 f"{self.source.location}: exact replay changed {', '.join(changed)}; "
                 "restore the original data and geometry, or explicitly set "
                 "checkpointing.resume_dataloader=false to start a new data pass"
             )
+        if self.capacity and "rolling" not in state:
+            raise ValueError("missing rolling shuffle state")
 
     def load_state_dict(self, state: dict) -> None:
         self.validate_state(state)
@@ -267,6 +336,27 @@ class SourceStream:
         self._pending.clear()
         self.epoch, self.window, self.pos = state["epoch"], state["window"], state["pos"]
         self._parts = self._order = self._where = None
+        if self.capacity:
+            self._restore_buffer(state["rolling"])
+
+    def _restore_buffer(self, saved: dict) -> None:
+        self._draining = saved["draining"]
+        self._refs = saved["refs"].copy()
+        self._buffer = [{} for _ in self._refs]
+        self._shuffle_rng = None
+        if saved["rng"] is not None:
+            self._shuffle_rng = _rng(0)
+            self._shuffle_rng.bit_generator.state = saved["rng"]
+        # Refetch each distinct block once, with bounded in-flight memory.
+        slots = {}
+        for slot, (block, i) in enumerate(self._refs):
+            slots.setdefault(block, []).append((slot, i))
+        for group in itertools.batched(slots, min(4, self.window_blocks), strict=False):
+            pending = [self.submit(self.source.blocks[b]) for b in group]
+            for block, future in zip(group, pending, strict=True):
+                part = future.result()
+                for slot, i in slots[block]:
+                    self._buffer[slot] = {k: v[i].copy() for k, v in part.items()}
 
 
 # a worker process's sources, set once by _worker_init
@@ -392,7 +482,8 @@ class MixtureLoader:
         self.streams = {
             name: SourceStream(src, name, self.seed, dp_rank, dp_size,
                                getattr(src, "window_blocks", None) or data_cfg["window_blocks"],
-                               submitter(name, src), data_cfg.get("prefetch_windows", 1))
+                               submitter(name, src), data_cfg.get("prefetch_windows", 1),
+                               data_cfg.get("shuffle_buffer_rows", 0))
             for name, src in self.sources.items()
         }
 

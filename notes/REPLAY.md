@@ -21,11 +21,11 @@
 ## Running
 
 ```sh
-uv run -m torchure.train.train --config configs/qwen3_dense_dclm_replay.json
+uv run -m torchure.train.train --config configs/qwen3_dense_dclm_replay_mixed.json
 ```
 
 This single-GPU example pins the DCLM dataset revision and trains for 4,578
-steps (about two passes at 32 x 4096). The first launch downloads and tokenizes
+steps (about 12 passes at 32 x 4096). The first launch downloads and tokenizes
 the subset before step one. Even `--steps 1` builds the full configured cache.
 To use eight data ranks, set `mesh.dp` to 8 and launch with `torchrun --nproc-per-node 8`.
 
@@ -46,9 +46,17 @@ shards aren't replay inputs.
 
 ## Mixing across shards
 
-`configs/qwen3_dense_dclm_replay_mixed.json` is an opt-in example. Start
-with a new run name; changing the sampler or shuffle mode changes replay
-identity. The existing configs keep their old token order and cache keys.
+For data efficiency, start with `configs/qwen3_dense_dclm_replay_mixed.json`
+(50M), then `configs/qwen3_dense_dclm_replay_mixed_25m.json` (25M).
+Both use the same update budget, so the smaller pool repeats twice as often.
+Build the larger pool first so the smaller one reuses its cache. Both
+evaluate on the same fixed holdout. This samples across the full catalog
+but does not guarantee a particular topic distribution. Check multiple
+`subset_seed` values for sensitivity to the sampled files.
+
+Changing the sampler or shuffle mode changes replay identity. The old
+300M-token config keeps its original token order and cache key. Do not
+set `shuffle_buffer_rows` for replay: it already has global random access.
 
 ```json
 "replay": {

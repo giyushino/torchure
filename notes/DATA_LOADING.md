@@ -116,6 +116,27 @@ and specify `block_mb` in the external eval source object so its cached
 prefix doesn't depend on the training range size. Compare the validation
 token hashes in both launch manifests.
 
+## Rolling shuffle
+
+`data.shuffle_buffer_rows` defaults to 0 (independent windows). For a
+streaming comparison use `configs/qwen3_dense_climbmix_ddp_a6000_rolling.json`
+versus `configs/qwen3_dense_climbmix_ddp_a6000_mixed.json`. The former keeps
+2,048 packed rows **per source per rank**. After filling, each incoming
+row replaces a randomly chosen slot, emitting its previous contents.
+Window swaps do not reset the buffer. At the end of a rank's source epoch
+the remaining rows are drawn without replacement, so every row is still
+emitted once per pass. A short epoch fits entirely in the buffer.
+
+The buffer adds initial read-ahead and roughly `rows * seq_len * dtype_bytes`
+of host memory per source and rank for plain text (32 MiB for 2,048 x 4,096
+uint32), plus metadata. Labels and images also occupy buffer space when
+present. Epoch metrics reflect the input cursor, not downstream consumption.
+Checkpoints store a random generator state and one `(block, row)` reference
+per occupied slot, not token arrays. Resume refetches the referenced blocks,
+which can increase restart time on remote storage. Changing buffer size
+requires a fresh data pass. Training buffer settings don't alter evaluation
+or apply to [fixed replay](REPLAY.md).
+
 ## loader-only throughput (11/19)
 
 the 4×h100 nvl box (384 cores, shared with another user's gpu job that

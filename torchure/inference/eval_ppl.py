@@ -58,6 +58,7 @@ def main() -> None:
 
     data_cfg = dict(config["data"])
     data_cfg["replay"] = None
+    data_cfg["shuffle_buffer_rows"] = 0
     data_cfg["seed"] = data_cfg["seed"] + 1
     if source is not None:
         data_cfg.update(source=source, mix=None)

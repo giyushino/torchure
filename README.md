@@ -62,13 +62,16 @@ uv run torchrun --nproc-per-node 8 -m torchure.train.train \
 Add `--steps 20` to either command for a quick benchmark: it runs 20 steps,
 skips checkpointing, and prints throughput and peak memory.
 
-For repeated training on a fixed token subset, see [cached replay](notes/REPLAY.md)
-and `configs/qwen3_dense_dclm_replay.json`. The 300M-token example shares a
-1.12 GiB read-only cache across local ranks and preserves global batches on DP changes.
-For a nested, multi-shard sample with document reshuffling, see
-`configs/qwen3_dense_dclm_replay_mixed.json`. For streaming raw JSONL,
-`configs/qwen3_dense_climbmix_ddp_a6000_mixed.json` instead shuffles across
-64 random 1 MiB ranges per rank and keeps evaluation block size fixed.
+For data-efficiency comparisons, use [multi-shard replay](notes/REPLAY.md#mixing-across-shards):
+`configs/qwen3_dense_dclm_replay_mixed.json` (50M) and
+`configs/qwen3_dense_dclm_replay_mixed_25m.json` (nested 25M). Both sample
+the same 128 DCLM files and globally reshuffle documents each epoch.
+The older 300M-token `configs/qwen3_dense_dclm_replay.json` uses block prefixes.
+
+For [streaming](notes/DATA_LOADING.md#rolling-shuffle), the ClimbMix example
+`configs/qwen3_dense_climbmix_ddp_a6000_rolling.json` mixes packed rows
+across consecutive windows. Compare against the `_mixed.json` variant
+with the same training ranges and fixed evaluation.
 
 After training, use a checkpoint:
 
