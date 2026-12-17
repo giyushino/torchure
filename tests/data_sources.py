@@ -465,6 +465,52 @@ def test_replay(root: str) -> None:
     print("ok  replay: zstd, JSONL, nested prefixes, global batches and elastic restore")
 
 
+def test_balanced_replay(root: str) -> None:
+    path = Path(root) / "balanced"
+    path.mkdir()
+    for i in range(4):
+        docs = [f"f{i} d{j}" for j in range(300)]
+        raw = b"".join(json.dumps({"text": d}).encode() + b"\n" for d in docs)
+        (path / f"{i}.jsonl.zst").write_bytes(zstd.compress(raw))
+    opts = {"cache_dir": f"{root}/balanced_cache", "tokens": 120, "sample_blocks": 4,
+            "validation_tokens": 60, "validation_blocks": 4, "shuffle_documents": True}
+    cfg = loader_cfg(source=str(path), seq_len=4, replay=opts)
+
+    def load(rank=0, dp=1, **overrides):
+        return build_dataloader(cfg | {"replay": opts | overrides}, TOK, -100, rank, dp, 10)
+
+    small = load()
+    large = load(tokens=240)
+    assert np.array_equal(small.rows, large.rows[:30])
+    docs = small.rows.reshape(-1, 3)
+    assert np.all(docs[:, 2] == EOS)
+    assert np.all(np.unique(docs[:, 0], return_counts=True)[1] == 10)
+    assert len(set(map(tuple, docs))) == 40
+    assert max(docs[:, 1]) > TOK.token_to_id("d100")  # not contiguous shard prefixes
+    held = cached_eval({"data": cfg, "eval": {"tokens": None}}, None, TOK, -100, 0, 1)
+    assert not set(map(tuple, docs)).intersection(map(tuple, held.tokens.reshape(-1, 3)))
+    assert load(sample_blocks=2).manifests != small.manifests
+    with np.testing.assert_raises(ValueError):
+        load(sample_blocks=5)
+    with np.testing.assert_raises(ValueError):
+        load(tokens=4000)
+
+    # Thirty rows per epoch: a two-rank stripe crosses the epoch boundary.
+    expected = torch.cat([b["input_ids"] for b in run(small, 30)])
+    a, b = expected.reshape(2, 40, 3).numpy()
+    assert not np.array_equal(a, b)
+    assert sorted(a.tolist()) == sorted(b.tolist()) == sorted(docs.tolist())
+    ranks = [load(r, 2) for r in range(2)]
+    assert torch.equal(expected, torch.cat([next(r)["input_ids"] for _ in range(15) for r in ranks]))
+    with np.testing.assert_raises(ValueError):
+        load(shuffle_documents=False).load_state_dict(small.state_dict())
+    clipped = load(tokens=124)
+    epoch = torch.cat([b["input_ids"] for b in run(clipped, 16)]).flatten()[:124]
+    assert epoch[-1] == clipped.rows[-1, -1]
+    assert sorted(epoch.tolist()) == sorted(clipped.rows.flatten().tolist())
+    print("ok  balanced replay: nested budgets, document shuffling, split and rank invariance")
+
+
 def test_validation(root: str) -> None:
     path = f"{root}/duplicate.jsonl"
     docs = [f"d{i}" for i in range(1000)]
@@ -486,6 +532,10 @@ def test_validation(root: str) -> None:
     labels = torch.cat([b["labels"] for stripe in zip(*ranks, strict=True) for b in stripe])
     assert np.array_equal(labels[labels != -100].numpy(), held.tokens)
     assert len(held.tokens) == 293
+    fixed = {"path": path, "tokens": 100, "block_mb": BLOCK_MB}
+    adjusted = config | {"data": cfg | {"block_mb": 16}}
+    assert cached_eval(config, fixed, TOK, -100, 0, 1).manifest == cached_eval(
+        adjusted, fixed, TOK, -100, 0, 1).manifest
     assert cached_eval(config, {"path": path, "tokens": 50}, TOK, -100, 0, 1).manifest[
         "eval_tokens"] == 50
     print("ok  validation: document isolation, stable holdout, global budget and padding")
@@ -672,6 +722,7 @@ def main() -> None:
         test_chat_templates(root)
         test_captions(root)
         test_replay(root)
+        test_balanced_replay(root)
         test_validation(root)
         test_mix_resume(root)
         test_workers(root)

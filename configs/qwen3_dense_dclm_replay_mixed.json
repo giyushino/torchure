@@ -1,0 +1,15 @@
+{
+  "base": "qwen3_dense_dclm_replay.json",
+  "run_name": "qwen3_dclm_50m_mixed_replay",
+  "data": {
+    "replay": {
+      "tokens": 50000000,
+      "sample_blocks": 128,
+      "validation_tokens": 1048576,
+      "validation_blocks": 32,
+      "split_seed": 2026,
+      "shuffle_documents": true
+    }
+  },
+  "eval": {"every": 100}
+}

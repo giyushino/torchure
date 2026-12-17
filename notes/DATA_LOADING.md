@@ -105,6 +105,17 @@ straight into one pinned tensor per key. an empty window (raw blocks
 shorter than `seq_len`) is skipped. state stays `(epoch, window, pos)` per
 source, since `fetch(block)` is deterministic: resume refetches one window.
 
+For more mixing at the same nominal 64 MiB per rank per window, use
+`block_mb: 1` and `window_blocks: 64` instead of 16 and 4. See
+`configs/qwen3_dense_climbmix_ddp_a6000_mixed.json`. Blocks may come
+from the same file. Smaller ranges cost more requests, and raw JSONL
+drops an incomplete row per block. These settings don't split gzip/zstd
+files or Parquet row groups. Don't resume a streaming cursor across a
+geometry change. For comparable held-out scores, set a fixed `eval.tokens`
+and specify `block_mb` in the external eval source object so its cached
+prefix doesn't depend on the training range size. Compare the validation
+token hashes in both launch manifests.
+
 ## loader-only throughput (11/19)
 
 the 4×h100 nvl box (384 cores, shared with another user's gpu job that

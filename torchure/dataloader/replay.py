@@ -3,7 +3,9 @@
 import fcntl
 import gzip
 import hashlib
+import heapq
 import io
+import itertools
 import json
 import os
 import tempfile
@@ -44,7 +46,7 @@ def _documents(source, block):
     if isinstance(source, CompressedJsonlSource):
         path = source.files[block.file]
         opener = zstd.open if path.endswith(".zst") else gzip.open
-        # Keep at most one compressed shard, not all its decoded documents.
+        # Stream decoded lines; only balanced sampling collects a block's texts.
         with opener(io.BytesIO(source.reader.read(path)), "rb") as lines:
             for line in lines:
                 if line.strip():
@@ -53,33 +55,74 @@ def _documents(source, block):
         yield from source.records(block)[source.field]
 
 
-def _chunks(source, seed, split):
+def _eligible(source, index, split):
+    docs = _documents(source, source.blocks[index])
+    if not split:
+        yield from docs
+        return
+    salt = str(split["seed"]).encode() + b":"
+    for text in docs:
+        # Membership must not depend on budgets, order, or block boundaries.
+        digest = hashlib.sha256(salt + text.encode()).digest()
+        heldout = int.from_bytes(digest[:8], "little") % split["modulus"] == 0
+        if heldout == split["heldout"]:
+            yield text
+
+
+def _batches(documents):
     texts, chars = [], 0
-    if split:
-        salt = str(split["seed"]).encode() + b":"
-    for i in _permutation(len(source.blocks), seed):
-        for text in _documents(source, source.blocks[i]):
-            if split:
-                # Membership must not depend on budgets, order, or block boundaries.
-                digest = hashlib.sha256(salt + text.encode()).digest()
-                heldout = int.from_bytes(digest[:8], "little") % split["modulus"] == 0
-                if heldout != split["heldout"]:
-                    continue
-            texts.append(text)
-            chars += len(text)
-            if chars >= 1 << 20 or len(texts) >= 4096:
-                yield source.tokenize(texts)
-                texts, chars = [], 0
+    for text in documents:
+        texts.append(text)
+        chars += len(text)
+        if chars >= 1 << 20 or len(texts) >= 4096:
+            yield texts
+            texts, chars = [], 0
     if texts:
-        yield source.tokenize(texts)
+        yield texts
 
 
-def _build(path, source, seed, budget, split):
+def _balanced_block(source, index, seed, split, quota):
+    # Materialize one block at a time (not all N decompressed shards). Only
+    # the selected token prefixes survive until the merge.
+    docs = list(_eligible(source, index, split))
+    np.random.default_rng([seed, index]).shuffle(docs)
+    selected = []
+    total = 0
+    for texts in _batches(docs):
+        for enc in source.rows.tokenizer.encode_batch(texts):
+            tokens = np.asarray([*enc.ids, source.eos_id], dtype=source.dtype)
+            selected.append((total, tokens))
+            total += len(tokens)
+            if total >= quota:
+                return selected
+    raise ValueError(f"replay block {index} yielded {total} eligible tokens, needs {quota}; "
+                     "increase block size or block count, or lower the token budget")
+
+
+def _chunks(source, seed, split, budget, blocks):
+    order = _permutation(len(source.blocks), seed)
+    if blocks is None:
+        docs = (text for i in order for text in _eligible(source, i, split))
+        for texts in _batches(docs):
+            yield source.tokenize(texts)
+        return
+    if blocks > len(source.blocks):
+        raise ValueError(f"requested {blocks} replay blocks, source has {len(source.blocks)}")
+    # Always take the next whole document from the least-represented block.
+    # Neither its order nor tie-breaking depends on the requested token budget.
+    quota = -(-budget // blocks)
+    parts = [_balanced_block(source, i, seed, split, quota)
+             for i in itertools.islice(order, blocks)]
+    for _, tokens in heapq.merge(*parts, key=lambda item: item[0]):
+        yield tokens
+
+
+def _build(path, source, seed, budget, split, blocks):
     if not isinstance(source, RawSource):
         raise TypeError("data.replay needs raw text, not token shards")
     written = 0
     with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
-        for chunk in _chunks(source, seed, split):
+        for chunk in _chunks(source, seed, split, budget, blocks):
             part = chunk[:budget - written]
             part.astype("<u4", copy=False).tofile(tmp)
             written += len(part)
@@ -107,6 +150,9 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
         "tokenizer": tokenizer_hash, "eos_id": rows.eos_id, "block_mb": cfg["block_mb"],
     }
     split = None
+    blocks = opts.get("validation_blocks" if heldout else "sample_blocks")
+    if blocks is not None:
+        identity["sample_blocks"] = blocks
     if opts.get("validation_tokens"):
         split = {"seed": opts.get("split_seed", 2026), "heldout": heldout, "modulus": 10}
         identity["split"] = split
@@ -133,7 +179,7 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
     with (root / f"{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not path.exists() or path.stat().st_size < 4 * budget:
-            _build(path, source or open_text(), seed, budget, split)
+            _build(path, source or open_text(), seed, budget, split, blocks)
         tokens = np.memmap(path, dtype="<u4", mode="r", shape=(budget,))
     manifest = {
         **identity, "cache_key": key, "tokens": budget,
@@ -198,7 +244,8 @@ def cached_eval(config, source, tokenizer, ignore_id, rank, dp, *, pinned_source
         replay = {"tokens": budget, "subset_seed": spec.pop("seed", ev["seed"])}
         if "cache_dir" in opts:
             replay["cache_dir"] = opts["cache_dir"]
-        cfg = cfg | {"source": spec, "mix": None, "replay": replay}
+        block_mb = spec.pop("block_mb", cfg["block_mb"])
+        cfg = cfg | {"source": spec, "mix": None, "replay": replay, "block_mb": block_mb}
     rows = RowConfig(cfg["seq_len"], tokenizer, tokenizer.token_to_id(cfg["eos_token"]))
     fingerprint = hashlib.sha256(tokenizer.to_str().encode()).hexdigest()
     tokens, manifest = _cache(cfg, rows, fingerprint, heldout=heldout)
@@ -226,13 +273,48 @@ class ReplayLoader:
         self.offset = dp_rank * self.micro
         assert n and self.global_batch % self.width == 0
         self.seed = cfg["replay"].get("shuffle_seed", cfg["seed"])
-        self.identity = _digest((manifest, rows.seq_len, self.global_batch, self.seed))
+        self.shuffle_documents = cfg["replay"].get("shuffle_documents", False)
+        identity = (manifest, rows.seq_len, self.global_batch, self.seed)
+        if self.shuffle_documents:
+            identity += ("documents",)
+            # The clipped final document stays last, so it never joins a new
+            # neighbor without EOS. Store offsets, not another copy of the pool.
+            ends = np.flatnonzero(self.rows.reshape(-1) == self.eos_id) + 1
+            self._lengths = np.diff(ends, prepend=0)
+            self._starts = np.r_[0, ends]
+        self.identity = _digest(identity)
         self.pin_memory = torch.cuda.is_available()
         self.cursor = 0
         self._epoch = None
 
     def __iter__(self):
         return self
+
+    def _shuffle(self, epoch):
+        rng = np.random.default_rng([self.seed, epoch])
+        if self.shuffle_documents:
+            order = rng.permutation(len(self._lengths))
+            self._offsets = np.cumsum(self._lengths[order])
+            self._order = np.r_[order, len(order)]
+        else:
+            self._order = rng.permutation(len(self.rows))
+        self._epoch = epoch
+
+    def _copy_documents(self, dest, start):
+        """Read a contiguous span of virtual packed rows across shuffled documents."""
+        tokens = self.rows.reshape(-1)
+        pos = start * self.rows.shape[1]
+        doc = self._offsets.searchsorted(pos, side="right")
+        written = 0
+        while written < len(dest):
+            offset = pos - (self._offsets[doc - 1] if doc else 0)
+            end = self._offsets[doc] if doc < len(self._offsets) else len(tokens)
+            count = min(end - pos, len(dest) - written)
+            src = self._starts[self._order[doc]] + offset
+            dest[written:written + count] = tokens[src:src + count]
+            written += count
+            pos += count
+            doc += 1
 
     def __next__(self):
         # Each microstep consumes one global stripe, even across epoch boundaries.
@@ -243,10 +325,12 @@ class ReplayLoader:
         while i < self.micro:
             epoch, start = divmod(self.cursor + self.offset + i, len(self.rows))
             if epoch != self._epoch:
-                self._order = np.random.default_rng([self.seed, epoch]).permutation(len(self.rows))
-                self._epoch = epoch
+                self._shuffle(epoch)
             count = min(self.micro - i, len(self.rows) - start)
-            out[i:i + count] = self.rows[self._order[start:start + count]]
+            if self.shuffle_documents:
+                self._copy_documents(out[i:i + count].reshape(-1), start)
+            else:
+                out[i:i + count] = self.rows[self._order[start:start + count]]
             i += count
         self.cursor += self.width
         return {"input_ids": batch, "labels": batch}

@@ -44,9 +44,53 @@ Only `tokens` is required. Seeds default independently to `data.seed`.
 Omit `replay` for streaming. Mix scripts, conversations, images and token
 shards aren't replay inputs.
 
+## Mixing across shards
+
+`configs/qwen3_dense_dclm_replay_mixed.json` is an opt-in example. Start
+with a new run name; changing the sampler or shuffle mode changes replay
+identity. The existing configs keep their old token order and cache keys.
+
+```json
+"replay": {
+  "tokens": 50000000,
+  "sample_blocks": 128,
+  "subset_seed": 42,
+  "shuffle_seed": 123,
+  "shuffle_documents": true,
+  "validation_tokens": 1048576,
+  "validation_blocks": 32,
+  "split_seed": 2026
+}
+```
+
+- `sample_blocks` selects N distinct blocks without replacement. For compressed
+  DCLM JSONL each block is a file. For plain JSONL or Parquet multiple blocks
+  may come from the same file. Eligible documents are randomly permuted within
+  each selected block, not taken from its contiguous prefix.
+- Take the next document from whichever block has contributed the fewest
+  tokens so far. This approximately balances tokens, not document counts.
+  For a nested 25M comparison change only `tokens` and the run name: the
+  first 25M cached tokens are identical, even when building independently.
+  Match the schedule separately to the desired number of epochs or updates.
+- `validation_blocks` independently enables this algorithm for the hash-split
+  holdout. It uses `split_seed`, not `subset_seed`. Documents can come from
+  the same files as training but identical text cannot cross the split.
+- Each selected block must have at least `ceil(tokens / sample_blocks)`
+  eligible tokens; the same requirement applies to validation. A short block
+  fails explicitly rather than repeating or silently changing the sample.
+  Cold builds read all selected blocks, including full downloads/decompression
+  of compressed files. Budget RAM for one block's decoded text plus the
+  selected token pool and per-document overhead. Cache hits skip this work.
+- `shuffle_documents` permutes EOS-delimited documents globally per epoch,
+  then packs rows from the shuffled stream using offsets into the existing
+  mmap. As with row shuffle, the final incomplete row is excluded. A trailing
+  fragment without EOS stays last to avoid fusing it to another document.
+  The order is deterministic across ranks and resume. Changing this setting
+  reuses the raw cache but invalidates an existing training cursor.
+
 ## Semantics and costs
 
-- Sample blocks without replacement: `data.block_mb` ranges for JSONL,
+- By default, sample blocks without replacement: `data.block_mb` ranges for JSONL,
   whole shards for gzip/zstd, row groups for Parquet. This is **not**
   uniform document sampling: DCLM may draw from only a few large shards.
   Keep file order inside blocks, append EOS per document and take exactly

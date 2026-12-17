@@ -65,6 +65,10 @@ skips checkpointing, and prints throughput and peak memory.
 For repeated training on a fixed token subset, see [cached replay](notes/REPLAY.md)
 and `configs/qwen3_dense_dclm_replay.json`. The 300M-token example shares a
 1.12 GiB read-only cache across local ranks and preserves global batches on DP changes.
+For a nested, multi-shard sample with document reshuffling, see
+`configs/qwen3_dense_dclm_replay_mixed.json`. For streaming raw JSONL,
+`configs/qwen3_dense_climbmix_ddp_a6000_mixed.json` instead shuffles across
+64 random 1 MiB ranges per rank and keeps evaluation block size fixed.
 
 After training, use a checkpoint:
 

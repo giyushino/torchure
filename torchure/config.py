@@ -323,12 +323,15 @@ def _check_values(config: dict) -> None:
         expect(isinstance(source, str) or isinstance(source, dict) and "path" in source,
                f"eval.sources.{name} needs a source location or object with `path`")
         spec = source if isinstance(source, dict) else {}
-        if ev["tokens"] is not None or "tokens" in spec or "seed" in spec:
+        if ev["tokens"] is not None or spec.keys() & {"tokens", "seed", "block_mb"}:
             budget = spec.get("tokens", ev["tokens"])
             positive(f"eval.sources.{name}.tokens", budget)
             expect(budget >= data["seq_len"], f"eval.sources.{name} needs at least one sequence")
             seed = spec.get("seed", ev["seed"])
             expect(type(seed) is int and seed >= 0, f"eval.sources.{name}.seed needs a nonnegative int")
+            if "block_mb" in spec:
+                expect(type(spec["block_mb"]) in (int, float) and spec["block_mb"] > 0,
+                       f"eval.sources.{name}.block_mb must be positive")
             expect(not (spec.get("messages_field") or spec.get("image_field")),
                    "token-budget evaluation requires plain text")
     for key in ("global_batch_size", "micro_batch_size", "window_blocks", "fetch_threads"):
@@ -341,13 +344,21 @@ def _check_values(config: dict) -> None:
     if replay is not None:
         expect(isinstance(replay, dict), "data.replay must be an object")
         unknown = replay.keys() - {"tokens", "subset_seed", "shuffle_seed", "cache_dir",
-                                   "validation_tokens", "split_seed"}
+                                   "validation_tokens", "split_seed", "sample_blocks",
+                                   "validation_blocks", "shuffle_documents"}
         expect(not unknown, f"unknown data.replay keys: {sorted(unknown)}")
         source = data["source"]
         expect(source is not None and not (isinstance(source, dict) and
                (source.get("image_field") or source.get("messages_field"))),
                "data.replay requires one plain text source")
         positive("data.replay.tokens", replay.get("tokens"))
+        expect(isinstance(replay.get("shuffle_documents", False), bool),
+               "data.replay.shuffle_documents must be a boolean")
+        for key in ("sample_blocks", "validation_blocks"):
+            if key in replay:
+                positive(f"data.replay.{key}", replay[key])
+        if "validation_blocks" in replay:
+            expect("validation_tokens" in replay, "validation_blocks requires validation_tokens")
         if "validation_tokens" in replay:
             positive("data.replay.validation_tokens", replay["validation_tokens"])
             expect(replay["validation_tokens"] >= data["seq_len"],

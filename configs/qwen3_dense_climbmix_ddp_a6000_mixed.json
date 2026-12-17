@@ -1,0 +1,22 @@
+{
+  "base": "qwen3_dense_climbmix_ddp_a6000.json",
+  "run_name": "climbmix_ddp_a6000_mixed",
+  "data": {
+    "source": {
+      "path": "hf://datasets/OptimalScale/ClimbMix@6d467b96d8f26cbe7465e2d70e36191aa75867ac",
+      "files": "part_[0-8]*.jsonl"
+    },
+    "block_mb": 1,
+    "window_blocks": 64
+  },
+  "eval": {
+    "every": 200,
+    "tokens": 1048576,
+    "sources": {
+      "climbmix": {
+        "path": "hf://datasets/OptimalScale/ClimbMix@6d467b96d8f26cbe7465e2d70e36191aa75867ac/part_99.jsonl",
+        "block_mb": 16
+      }
+    }
+  }
+}
