@@ -121,7 +121,8 @@ SCHEMA = {
     # objective's loss on `batches` microbatches per data rank from `source`
     # (same forms as data.source), the same batches every time. for the
     # masked diffusion objective that is its nll bound, with fixed noise
-    "eval": {"every": None, "batches": 8, "source": None, "sources": FREE},
+    "eval": {"every": None, "batches": 8, "source": None, "sources": FREE,
+             "tokens": None, "seed": 1337},
     "wandb": {"enabled": False, "project": "torchure", "entity": None},
 }
 
@@ -304,18 +305,31 @@ def _check_values(config: dict) -> None:
     if ev["every"] is not None:
         positive("eval.every", ev["every"])
     positive("eval.batches", ev["batches"])
+    data = config["data"]
+    positive("data.seq_len", data["seq_len"])
+    if ev["tokens"] is not None:
+        positive("eval.tokens", ev["tokens"])
+        expect(ev["tokens"] >= data["seq_len"], "eval.tokens needs at least one sequence")
+    expect(type(ev["seed"]) is int and ev["seed"] >= 0, "eval.seed must be a nonnegative int")
     expect(not (ev["source"] is not None and ev["sources"]),
            "choose eval.source or eval.sources, not both")
-    for name, source in ev["sources"].items():
+    external = ev["sources"] if ev["source"] is None else {"default": ev["source"]}
+    for name, source in external.items():
         expect(isinstance(name, str) and name and
                all(c.isalnum() or c in "_-" for c in name),
                f"eval.sources name {name!r}: use letters, numbers, underscores or hyphens")
         expect(isinstance(source, str) or isinstance(source, dict) and "path" in source,
                f"eval.sources.{name} needs a source location or object with `path`")
-    expect(ev["every"] is None or isinstance(ev["source"], (str, dict)) or bool(ev["sources"]),
-           "eval.every needs eval.source or eval.sources with held-out datasets")
-    data = config["data"]
-    for key in ("global_batch_size", "micro_batch_size", "seq_len", "window_blocks", "fetch_threads"):
+        spec = source if isinstance(source, dict) else {}
+        if ev["tokens"] is not None or "tokens" in spec or "seed" in spec:
+            budget = spec.get("tokens", ev["tokens"])
+            positive(f"eval.sources.{name}.tokens", budget)
+            expect(budget >= data["seq_len"], f"eval.sources.{name} needs at least one sequence")
+            seed = spec.get("seed", ev["seed"])
+            expect(type(seed) is int and seed >= 0, f"eval.sources.{name}.seed needs a nonnegative int")
+            expect(not (spec.get("messages_field") or spec.get("image_field")),
+                   "token-budget evaluation requires plain text")
+    for key in ("global_batch_size", "micro_batch_size", "window_blocks", "fetch_threads"):
         positive(f"data.{key}", data[key])
     expect((data["source"] is None) != (data["mix"] is None),
            "data needs exactly one of `source` (one dataset) or `mix` (a mix script)")
@@ -324,13 +338,23 @@ def _check_values(config: dict) -> None:
     replay = data["replay"]
     if replay is not None:
         expect(isinstance(replay, dict), "data.replay must be an object")
-        unknown = replay.keys() - {"tokens", "subset_seed", "shuffle_seed", "cache_dir"}
+        unknown = replay.keys() - {"tokens", "subset_seed", "shuffle_seed", "cache_dir",
+                                   "validation_tokens", "split_seed"}
         expect(not unknown, f"unknown data.replay keys: {sorted(unknown)}")
         source = data["source"]
         expect(source is not None and not (isinstance(source, dict) and
                (source.get("image_field") or source.get("messages_field"))),
                "data.replay requires one plain text source")
         positive("data.replay.tokens", replay.get("tokens"))
+        if "validation_tokens" in replay:
+            positive("data.replay.validation_tokens", replay["validation_tokens"])
+            expect(replay["validation_tokens"] >= data["seq_len"],
+                   "data.replay.validation_tokens needs at least one sequence")
+            expect("heldout" not in external, "heldout is reserved for the replay validation split")
+        if "split_seed" in replay:
+            expect("validation_tokens" in replay, "split_seed requires validation_tokens")
+            expect(type(replay["split_seed"]) is int and replay["split_seed"] >= 0,
+                   "data.replay.split_seed must be a nonnegative int")
         expect(replay["tokens"] >= data["seq_len"], "data.replay needs at least one sequence")
         for key in ("subset_seed", "shuffle_seed"):
             seed = replay.get(key, data["seed"])
@@ -339,6 +363,8 @@ def _check_values(config: dict) -> None:
         expect(isinstance(cache, str) and bool(cache), "data.replay.cache_dir needs a path")
         expect(type(data["block_mb"]) in (int, float) and data["block_mb"] > 0,
                "data.block_mb must be positive")
+    expect(ev["every"] is None or external or (replay or {}).get("validation_tokens"),
+           "eval.every needs eval.source, eval.sources or data.replay.validation_tokens")
     expect(data["mix"] is None or os.path.isfile(data["mix"]),
            f"data.mix {data['mix']!r}: no such file")
     expect(data["global_batch_size"] % data["micro_batch_size"] == 0,

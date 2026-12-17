@@ -14,6 +14,9 @@
 - Added `ReplayLoader`, training-only config dispatch and a global cursor
   in `trainer.pt`. The cursor excludes the held batch. Evaluation retains
   the streaming path. Launch records include the exact token prefix SHA-256.
+- Added document-level holdout, token-budgeted external text evaluation,
+  padding for uneven DP stripes and shared selection for standalone perplexity.
+  Existing external batch-count evaluation still uses streaming.
 
 ## Running
 
@@ -66,10 +69,51 @@ shards aren't replay inputs.
   with the same source, tokenizer, budget, seeds, sequence length and global
   batch. DP and microbatch size may change subject to normal divisibility.
   This guarantees data, not identical floating-point reductions or RNG.
-  Setting it false starts a new shuffle. Use separate held-out eval data.
+  Setting it false starts a new shuffle.
+
+## Validation
+
+`configs/qwen3_dense_dclm_replay_eval.json` trains on 300M tokens, reserves
+another 5M from DCLM, and evaluates 1M each from that holdout and ClimbMix
+every 100 steps. To use only the internal split, omit `eval.sources`. To
+use only external data, omit `validation_tokens` and `split_seed`.
+
+- `validation_tokens` enables a fixed document partition before tokenization.
+  SHA-256 of the split seed (default 2026) and exact UTF-8 text assigns
+  roughly 10% of documents to the validation pool, 90% to train. Exact
+  duplicate texts stay together, not near duplicates. These are candidate
+  pools, not budget proportions: each must independently supply its budget.
+  A small corpus may need a smaller holdout. A cold cache scans the two
+  pools separately. Enabling the split changes the training dataset; start
+  a new run rather than resuming an unsplit checkpoint.
+- Validation block order uses `split_seed`, not the training subset seed.
+  Holding the source revision, block geometry, tokenizer and split seed
+  fixed preserves the validation prefix across training budgets and seeds.
+  External sources are independent; **no cross-corpus deduplication**.
+- `eval.every` enables evaluation. `eval.tokens` is a global input-token
+  budget per dataset. The internal set uses at most `validation_tokens`,
+  or the entire reserve if `eval.tokens` is omitted. External text sources
+  can override the budget and sampling seed (default 1337), for example
+  `"web": {"path": "data/web.jsonl", "tokens": 2000000, "seed": 7}`.
+  Without a token budget, external sources use `eval.batches` per rank.
+  Token-budgeted sets use the replay cache directory, not a second copy
+  of the full dataset per process. Final partial batches use EOS padding
+  and ignored targets. AR scores one fewer target per nonempty sequence.
+- Metrics: `eval/heldout/loss`, `eval/<name>/loss` and `gap/heldout`
+  (held-out loss minus mean training loss in the current logging window).
+  `eval.source` retains `eval/loss`. `heldout` is reserved when splitting.
+  For standalone perplexity, pass `--source heldout` or `--source climbmix`
+  to `torchure.inference.eval_ppl`; `--num-batches` can cap a cached pass.
 
 ## Verification
 
+- Validation extension: `tests/data_sources.py` checked repeated documents,
+  stable validation prefixes across training seeds and budgets, and exact
+  token coverage with four data ranks. `tests/trainer.py --experiments-only`
+  compared both losses and the gap across DP 1 -> 2 with 143 and 79 input
+  tokens, including a fully padded rank. Both passed. Standalone CPU
+  `eval_ppl` matched the trainer's printed losses on both synthetic sources
+  at step 8 (138 and 76 AR targets). Config tests, lint and diff checks passed.
 - `tests/data_sources.py` passed: Zstd and multi-range JSONL, one read-only
   cache across nested budgets and sequence lengths, rejected over-budget
   builds, complete epochs and identical batches at DP 1/2/4/8.

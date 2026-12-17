@@ -52,10 +52,18 @@ def _documents(source, block):
         yield from source.records(block)[source.field]
 
 
-def _chunks(source, seed):
+def _chunks(source, seed, split):
     texts, chars = [], 0
+    if split:
+        salt = str(split["seed"]).encode() + b":"
     for i in _permutation(len(source.blocks), seed):
         for text in _documents(source, source.blocks[i]):
+            if split:
+                # Membership must not depend on budgets, order, or block boundaries.
+                digest = hashlib.sha256(salt + text.encode()).digest()
+                heldout = int.from_bytes(digest[:8], "little") % split["modulus"] == 0
+                if heldout != split["heldout"]:
+                    continue
             texts.append(text)
             chars += len(text)
             if chars >= 1 << 20 or len(texts) >= 4096:
@@ -65,25 +73,25 @@ def _chunks(source, seed):
         yield source.tokenize(texts)
 
 
-def _build(path, source, seed, budget):
+def _build(path, source, seed, budget, split):
     if not isinstance(source, RawSource):
         raise TypeError("data.replay needs raw text, not token shards")
     written = 0
     with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
-        for chunk in _chunks(source, seed):
+        for chunk in _chunks(source, seed, split):
             part = chunk[:budget - written]
             part.astype("<u4", copy=False).tofile(tmp)
             written += len(part)
             if written == budget:
                 break
         if written < budget:
-            raise ValueError(f"data.replay requested {budget} tokens, source yielded {written}")
+            raise ValueError(f"requested {budget} tokens, source yielded {written} for split {split}")
         tmp.close()
         # Existing mappings keep their old inode when a larger sweep replaces it.
         os.replace(tmp.name, path)
 
 
-def _cache(cfg, rows, tokenizer_hash):
+def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
     opts = cfg["replay"]
     budget = opts["tokens"]
     seed = opts.get("subset_seed", cfg["seed"])
@@ -97,6 +105,13 @@ def _cache(cfg, rows, tokenizer_hash):
         "version": 1, "source": asdict(spec), "subset_seed": seed,
         "tokenizer": tokenizer_hash, "eos_id": rows.eos_id, "block_mb": cfg["block_mb"],
     }
+    split = None
+    if opts.get("validation_tokens"):
+        split = {"seed": opts.get("split_seed", 2026), "heldout": heldout, "modulus": 10}
+        identity["split"] = split
+        if heldout:
+            budget = opts["validation_tokens"]
+            seed = identity["subset_seed"] = split["seed"]
 
     def open_text():
         return open_source(asdict(spec), rows, cfg["block_mb"], min_blocks=0)
@@ -117,13 +132,76 @@ def _cache(cfg, rows, tokenizer_hash):
     with (root / f"{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not path.exists() or path.stat().st_size < 4 * budget:
-            _build(path, source or open_text(), seed, budget)
+            _build(path, source or open_text(), seed, budget, split)
         tokens = np.memmap(path, dtype="<u4", mode="r", shape=(budget,))
     manifest = {
         **identity, "cache_key": key, "tokens": budget,
         "tokens_sha256": hashlib.sha256(tokens).hexdigest(),
     }
     return tokens, manifest
+
+
+def eval_sources(config):
+    """None denotes the internal holdout, never a fallback to training data."""
+    ev = config["eval"]
+    sources = dict(ev["sources"])
+    if ev["source"] is not None:
+        sources["default"] = ev["source"]
+    if (config["data"].get("replay") or {}).get("validation_tokens"):
+        sources["heldout"] = None
+    return sources
+
+
+class EvalRows:
+    """Finite global token prefix. Keep ranks in lockstep with unscored padding."""
+
+    def __init__(self, tokens, manifest, cfg, ignore_id, rank, dp):
+        self.tokens = tokens
+        self.manifest = {**manifest, "eval_tokens": len(tokens)}
+        self.shape = (cfg["micro_batch_size"], cfg["seq_len"])
+        self.size = self.shape[0] * self.shape[1]
+        self.width = self.size * dp
+        self.offset = self.size * rank
+        self.ignore_id = ignore_id
+
+    def __len__(self):
+        return -(-len(self.tokens) // self.width)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            start = i * self.width + self.offset
+            part = self.tokens[start:start + self.size]
+            ids = torch.full(self.shape, self.manifest["eos_id"], dtype=torch.long)
+            ids.numpy().reshape(-1)[:len(part)] = part
+            labels = ids
+            if len(part) < self.size:
+                labels = ids.clone()
+                labels.view(-1)[len(part):] = self.ignore_id
+            yield {"input_ids": ids, "labels": labels}
+
+
+def cached_eval(config, source, tokenizer, ignore_id, rank, dp, *, pinned_source=None):
+    """Return None for legacy external eval.batches, otherwise a reusable mmap view."""
+    cfg, ev = config["data"], config["eval"]
+    opts = cfg.get("replay") or {}
+    budget = ev["tokens"]
+    heldout = source is None
+    if heldout:
+        cfg = cfg | {"source": pinned_source or cfg["source"]}
+        budget = min(budget or opts["validation_tokens"], opts["validation_tokens"])
+    else:
+        spec = {"path": source} if isinstance(source, str) else dict(source)
+        budget = spec.pop("tokens", budget)
+        if budget is None:
+            return None
+        replay = {"tokens": budget, "subset_seed": spec.pop("seed", ev["seed"])}
+        if "cache_dir" in opts:
+            replay["cache_dir"] = opts["cache_dir"]
+        cfg = cfg | {"source": spec, "mix": None, "replay": replay}
+    rows = RowConfig(cfg["seq_len"], tokenizer, tokenizer.token_to_id(cfg["eos_token"]))
+    fingerprint = hashlib.sha256(tokenizer.to_str().encode()).hexdigest()
+    tokens, manifest = _cache(cfg, rows, fingerprint, heldout=heldout)
+    return EvalRows(tokens[:budget], manifest, cfg, ignore_id, rank, dp)
 
 
 class ReplayLoader:

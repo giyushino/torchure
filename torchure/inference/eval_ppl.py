@@ -22,6 +22,7 @@ import torch
 
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.prefetcher import move_batch
+from torchure.dataloader.replay import cached_eval, eval_sources
 from torchure.inference.common import load_config, load_model_and_tokenizer
 from torchure.objectives.builder import build_objective
 
@@ -30,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--step", type=int, required=True)
-    parser.add_argument("--num-batches", type=int, default=20)
+    parser.add_argument("--num-batches", type=int, help="default: full cached set or 20 streamed batches")
     parser.add_argument("--source", help="name in eval.sources; required when there are several")
     return parser.parse_args()
 
@@ -41,9 +42,9 @@ def main() -> None:
     name = config["objective"]["name"]
     if name not in ("AR", "masked_diffusion"):
         raise ValueError(f"{name} has no token nll or nll bound for perplexity")
-    if args.num_batches < 1:
+    if args.num_batches is not None and args.num_batches < 1:
         raise ValueError("--num-batches must be positive")
-    sources = config["eval"]["sources"]
+    sources = eval_sources(config)
     selected = getattr(args, "source", None)
     if selected is not None and selected not in sources:
         raise ValueError(f"unknown eval source {selected!r}; choices: {list(sources)}")
@@ -66,17 +67,21 @@ def main() -> None:
     kind = "nll bound" if bound else "loss"
     # the same noise on every run of this script (masked diffusion)
     torch.manual_seed(config["seed"])
-    loader = build_dataloader(
+    cached = cached_eval(config, source, tokenizer, ignore_index, 0, 1) if sources else None
+    loader = cached or build_dataloader(
         data_cfg, tokenizer, ignore_index, dp_rank=0, dp_size=1,
         total_steps=config["optimizer"]["scheduler"]["total_steps"],
         vision=((model.image_size, model.num_image_tokens)
                 if model.num_image_tokens is not None else None),
     )
 
+    num_batches = args.num_batches or 20
+    if cached is not None:
+        num_batches = min(args.num_batches or len(cached), len(cached))
     total_nll, n_tokens = 0.0, 0
     it = iter(loader)
     with torch.no_grad():
-        for i in range(args.num_batches):
+        for i in range(num_batches):
             batch = move_batch(next(it), device)
             with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
                 loss = objective.compute_loss(model, batch).float()
@@ -85,12 +90,13 @@ def main() -> None:
             n_tokens += n
             total_nll += value * n
             running = total_nll / max(n_tokens, 1)
-            print(f"batch {i + 1}/{args.num_batches} || {kind}={value:.4f} "
+            print(f"batch {i + 1}/{num_batches} || {kind}={value:.4f} "
                   f"|| running avg {kind}={running:.4f} || running ppl={math.exp(running):.2f}")
 
     avg_loss = total_nll / max(n_tokens, 1)
-    loader.close()
-    print(f"\n{args.num_batches} batches ({n_tokens} targets) || avg {kind}={avg_loss:.4f} "
+    if cached is None:
+        loader.close()
+    print(f"\n{num_batches} batches ({n_tokens} targets) || avg {kind}={avg_loss:.4f} "
           f"|| perplexity{' <=' if bound else '='}{math.exp(avg_loss):.2f}")
 
 

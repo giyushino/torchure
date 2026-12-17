@@ -96,6 +96,10 @@ def check_experiment_options():
             {"data": {"replay": {"tokens": 10}}},
             {"data": {"replay": {"tokens": 5000, "subset_seed": -1}}},
             {"data": {"replay": {"tokens": 5000, "typo": 1}}},
+            {"data": {"replay": {"tokens": 5000, "validation_tokens": 5000}},
+             "eval": {"sources": {"heldout": "other"}}},
+            {"eval": {"tokens": 0}},
+            {"eval": {"sources": {"other": {"path": "text", "tokens": 2}}}},
         ):
             path.write_text(json.dumps({"base": str(BASE), **override}))
             try:

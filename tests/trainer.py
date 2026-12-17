@@ -457,7 +457,11 @@ def check_replay(base: dict, tmp: str, port: int) -> None:
     root = Path(tmp) / "replay"
     config = {
         **base, "mesh": {"dp": 1}, "run_name": "original",
-        "data": {**base["data"], "replay": {"tokens": 17 * 32, "cache_dir": str(root)}},
+        "data": {**base["data"], "replay": {"tokens": 17 * 32, "cache_dir": str(root),
+                                            "validation_tokens": 256, "split_seed": 71}},
+        "eval": {"every": 4, "tokens": 143, "sources": {
+            "other": {"path": base["eval"]["source"], "tokens": 79, "seed": 11},
+        }},
         "checkpointing": {**base["checkpointing"], "dir": str(root)},
     }
     reference, _ = run(tmp, "replay_reference", config, 1, port)
@@ -468,6 +472,20 @@ def check_replay(base: dict, tmp: str, port: int) -> None:
     }, 2, port + 1)
     assert sorted(resumed) == list(range(RESUME + 1, STEPS + 1))
     assert worst(resumed, reference, resumed) <= TOL, (resumed, reference)
+    def evaluations(name):
+        attempt = next((root / name / "attempts").iterdir())
+        validation = json.loads((attempt / "manifest.json").read_text())["validation"]
+        assert validation["heldout"]["data"]["eval_tokens"] == 143
+        assert validation["other"]["data"]["eval_tokens"] == 79
+        logs = [json.loads(line) for line in (attempt / "metrics.jsonl").read_text().splitlines()]
+        return {log["step"]: log for log in logs if log["event"] == "eval"}
+
+    one, two = evaluations("original"), evaluations("elastic")
+    assert one.keys() == two.keys() == {4, 8}
+    for step, metrics in two.items():
+        for key in ("eval/heldout/loss", "eval/other/loss", "gap/heldout"):
+            assert abs(metrics[key] - one[step][key]) <= TOL
+        assert abs(metrics["eval/heldout/loss"] - resumed[step] - metrics["gap/heldout"]) <= TOL
     print("[replay] elastic resume matches uninterrupted training", flush=True)
 
 

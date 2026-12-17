@@ -18,7 +18,7 @@ from torchure.core.mesh import Mesh, build_mesh
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.prefetcher import CUDAPrefetcher, move_batch
-from torchure.dataloader.replay import ReplayLoader
+from torchure.dataloader.replay import ReplayLoader, cached_eval, eval_sources
 from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
@@ -138,12 +138,11 @@ class Trainer:
         # read once, here, so a bad eval.source fails at startup
         self.eval_every = None if benchmark else self.config["eval"]["every"]
         self.eval_manifests = {}
-        ev = self.config["eval"]
         self.eval_sets = {
             name: self._load_eval_batches(source, name)
-            for name, source in (ev["sources"] or {"default": ev["source"]}).items()
+            for name, source in eval_sources(self.config).items()
         } if self.eval_every else {}
-        self.eval_batches = self.eval_sets.get("default", [])
+        self.eval_batches = self.eval_sets.get("default", self.eval_sets.get("heldout", []))
 
         # same on every rank, so every rank issues the same collectives
         seqs_per_backward = self.micro_batch_size * self.dp_size
@@ -267,12 +266,16 @@ class Trainer:
         )
     
     @debug_time
-    def _load_eval_batches(self, source, name: str) -> list[dict[str, torch.Tensor]]:
-        """
-        this dp rank's held-out microbatches (on cpu): the first
-        `eval.batches` of `eval.source`, read through the training loader's
-        code with the training data's row format. fixed for the whole run.
-        """
+    def _load_eval_batches(self, source, name: str):
+        """Finite global token cache or legacy fixed microbatches per rank."""
+        cached = cached_eval(
+            self.config, source, self.tokenizer, self.ignore_index,
+            self.mesh.coordinate("dp"), self.dp_size,
+            pinned_source=self.dataloader.manifests["data"]["source"] if source is None else None,
+        )
+        if cached is not None:
+            self.eval_manifests[name] = {"data": cached.manifest}
+            return cached
         ev = self.config["eval"]
         data_cfg = {
             **self.config["data"], "source": source, "mix": None, "replay": None,
@@ -778,6 +781,14 @@ class Trainer:
 
         return self.model.balance_step(reduce)
 
+    def _window_loss(self, loss_sum, window):
+        total = loss_sum.clone()
+        if self.parallel.pp is not None:
+            all_reduce(total, self.mesh, "pp", "sum")
+        if self.mesh.size(self.parallel.sync_axis) > 1:
+            all_reduce(total, self.mesh, self.parallel.sync_axis, "avg")
+        return total.item() / window
+
     def _run_steps(self, start: int, end: int, checkpoint: bool) -> list[tuple[int, int, float]]:
         """
         step loop for train() and the --steps benchmark. metrics stay on the
@@ -810,13 +821,18 @@ class Trainer:
             stop = False
             if checkpoint and (save or log or done % self.stop_check_every == 0):
                 stop = self._stop_requested()
+            loss = None
             if self.eval_every and (done % self.eval_every == 0 or done == end):
                 eval_start = time.perf_counter()
                 eval_metrics = {}
                 for name, batches in self.eval_sets.items():
                     val_loss = self.evaluate(batches)
-                    key = f"eval/{name}/loss" if self.config["eval"]["sources"] else "eval/loss"
+                    named = self.config["eval"]["sources"] or name != "default"
+                    key = f"eval/{name}/loss" if named else "eval/loss"
                     eval_metrics[key] = val_loss
+                    if name == "heldout" and name not in self.config["eval"]["sources"]:
+                        loss = self._window_loss(loss_sum, window)
+                        eval_metrics["gap/heldout"] = val_loss - loss
                     if self.rank == 0:
                         print(f"eval step={done} || val_loss={val_loss:.4f} || source={name}")
                 if self.rank == 0:
@@ -828,12 +844,8 @@ class Trainer:
                 t0 += time.perf_counter() - eval_start
             if save or log or stop:
                 save = save or stop
-                if self.parallel.pp is not None:
-                    # only the last stage has the loss
-                    all_reduce(loss_sum, self.mesh, "pp", "sum")
-                if self.mesh.size(self.parallel.sync_axis) > 1:
-                    all_reduce(loss_sum, self.mesh, self.parallel.sync_axis, "avg")
-                loss = loss_sum.item() / window
+                if loss is None:
+                    loss = self._window_loss(loss_sum, window)
                 gnorm = gnorm_sum.item() / window
                 extra = {name: total.item() / window for name, total in extra_sums.items()}
                 extra.update(self._source_losses())

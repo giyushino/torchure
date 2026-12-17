@@ -32,6 +32,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
+from torchure.dataloader.replay import cached_eval, eval_sources
 from torchure.dataloader.sources import RowConfig, Vision, open_source
 
 SPECIALS = [
@@ -327,6 +328,32 @@ def test_replay(root: str) -> None:
     print("ok  replay: zstd, JSONL, nested prefixes, global batches and elastic restore")
 
 
+def test_validation(root: str) -> None:
+    path = f"{root}/duplicate.jsonl"
+    docs = [f"d{i}" for i in range(1000)]
+    write_jsonl(path, docs + docs[::-1])
+    opts = {"tokens": 3200, "validation_tokens": 300, "split_seed": 19,
+            "cache_dir": f"{root}/splits"}
+    cfg = loader_cfg(source=path, seq_len=4, replay=opts)
+    ev = {"source": None, "sources": {}, "tokens": 293, "seed": 8}
+    config = {"data": cfg, "eval": ev}
+    assert eval_sources(config) == {"heldout": None}
+    train = build_dataloader(cfg, TOK, -100, 0, 1, 10)
+    held = cached_eval(config, None, TOK, -100, 0, 1)
+    assert not set(train.rows[:, ::2].flat).intersection(held.tokens[::2])
+    changed = cfg | {"replay": opts | {"tokens": 400, "subset_seed": 20}}
+    other = cached_eval(config | {"data": changed}, None, TOK, -100, 0, 1)
+    assert np.array_equal(other.tokens, held.tokens)
+    assert other.manifest["cache_key"] == held.manifest["cache_key"]
+    ranks = [cached_eval(config, None, TOK, -100, rank, 4) for rank in range(4)]
+    labels = torch.cat([b["labels"] for stripe in zip(*ranks, strict=True) for b in stripe])
+    assert np.array_equal(labels[labels != -100].numpy(), held.tokens)
+    assert len(held.tokens) == 293
+    assert cached_eval(config, {"path": path, "tokens": 50}, TOK, -100, 0, 1).manifest[
+        "eval_tokens"] == 50
+    print("ok  validation: document isolation, stable holdout, global budget and padding")
+
+
 def test_mix_resume(root: str) -> None:
     mix = f"{root}/mix.py"
     with open(mix, "w") as f:
@@ -507,6 +534,7 @@ def main() -> None:
         test_conversations(root)
         test_captions(root)
         test_replay(root)
+        test_validation(root)
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)

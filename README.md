@@ -201,7 +201,9 @@ context-parallel kernel choice in the config; `--flex-cp` remains an alias.
 
 `eval.sources` maps names to held-out sources, for example
 `{"web": "data/validation/web.jsonl", "code": "data/validation/code.jsonl"}`.
-Each gets its own `eval/<name>/loss`; `eval.batches` applies to each source.
+Each gets its own `eval/<name>/loss`. Use `eval.batches` per data rank or
+`eval.tokens` for a fixed global text budget. Add `data.replay.validation_tokens`
+to evaluate a disjoint split alongside external datasets ([example](notes/REPLAY.md#validation)).
 Existing `eval.source` configs still work. For standalone perplexity on a
 named source, add `--source web` to `torchure.inference.eval_ppl`.
 
