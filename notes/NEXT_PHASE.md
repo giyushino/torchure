@@ -158,3 +158,22 @@ a throughput comparison.
 The matched looped model has **275,139,584 parameters**, with 2 prelude,
 4 shared core layers applied six times, and 2 coda layers. Both models
 therefore execute 28 layer applications per token.
+
+## Queued continuation
+
+After the above checks, a sequential GPU job was launched on devices 2/3:
+
+1. Looped reference, `--stop-after 400`, fresh initialization.
+2. Dense reference, resume from step 410 through the configured 10B-position
+   budget (step 38147), conditional on the looped pilot exiting successfully.
+
+Logs: `checkpoints/research-dev/looped-pilot.log` and
+`checkpoints/research-dev/dense-10bt.log`. The shell process is `f4a628`
+in the development session. The looped attempt is
+`dd2a3d4ae6f548a2819fae5ac182bbe4`, built from commit `5424068`.
+It completed its first ten training steps; later results remain pending.
+Check the running processes before starting another job on these GPUs.
+
+All three default evaluator tasks (HellaSwag, PIQA and ARC-Easy) also
+completed four-example integration checks with the tiny exported model.
+These results are not benchmark scores.

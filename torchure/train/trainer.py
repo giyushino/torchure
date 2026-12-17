@@ -191,7 +191,7 @@ class Trainer:
         self.start_step = self._resume()
         self.record = RunRecord(
             self.checkpointer_path, self.config, self.dataloader, self.eval_manifests,
-            self.parent_checkpoint, self.launch_started,
+            self.parent_checkpoint, self.launch_started, step=self.start_step,
         ) if self.rank == 0 and not benchmark else None
         self._setup_wandb()
 

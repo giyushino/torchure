@@ -42,7 +42,7 @@ def code_identity() -> dict:
 
 class RunRecord:
     def __init__(self, root: str, config: dict, loader, eval_manifests: dict,
-                 parent: dict | None, started: float):
+                 parent: dict | None, started: float, *, step: int = 0):
         self.started = started
         self.id = uuid.uuid4().hex
         directory = Path(root) / "attempts" / self.id
@@ -65,6 +65,7 @@ class RunRecord:
             "version": 1,
             "attempt": self.id,
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "start_step": step,
             "config": config,
             "parent": parent,
             "code": code_identity(),
@@ -76,6 +77,9 @@ class RunRecord:
             "devices": devices,
             "launch": {
                 "argv": sys.argv,
+                "cwd": os.getcwd(),
+                "backend": (torch.distributed.get_backend()
+                            if torch.distributed.is_initialized() else None),
                 "environment": {key: os.environ[key] for key in (
                     "CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "NCCL_P2P_LEVEL",
                     "RAYON_NUM_THREADS", "TOKENIZERS_PARALLELISM", "TORCHINDUCTOR_COMPILE_THREADS",
@@ -88,7 +92,7 @@ class RunRecord:
         }
         with (directory / "manifest.json").open("x") as f:
             json.dump(manifest, f, indent=2)
-        self.log("start", 0, {"startup_seconds": time.perf_counter() - started})
+        self.log("start", step, {"startup_seconds": time.perf_counter() - started})
 
     def log(self, event: str, step: int, metrics: dict) -> None:
         entry = {
