@@ -9,8 +9,8 @@ x 4, cross-checked against log timestamps). same box, same night.
 **the cuda build, not the framework or torch version, was the gap.** pypi's
 default torch 2.10 wheel is cuda 12.8; the same torch 2.10 built for cuda
 13.0 is +22% on 0.6B (195k -> 239k), from newer cublas/cudnn kernels.
-at equal attention work, torchure on cuda 13 beats torchtitan main (torch
-2.16 nightly, cuda 13.2) on every shape tried: plain causal everywhere, and
+torchure on cuda 13 had higher throughput than torchtitan main (torch
+2.16 nightly, cuda 13.2) in these runs: plain causal everywhere, and
 with document masking on c4 (270k vs 250k, 0.6B ddp micro 4).
 
 | shape | torchure, cu128 (old pin) | torchure, cu130 (new pin) | best torchure config | torchtitan |
@@ -18,11 +18,33 @@ with document masking on c4 (270k vs 250k, 0.6B ddp micro 4).
 | 0.6B ddp, micro 4 | 195.9k | 239.2k | 242.8k (bf16 reduce) | 213k |
 | 0.6B fsdp, micro 4 | 186.4k | 227.1k | 232.1k (bf16 reduce) | 199k |
 | 0.6B fsdp, micro 8 | — | 242.7k | **245.5k** (bf16 reduce) | 217.5k |
-| 0.6B ddp, micro 8 | — | — | — | 219.3k |
+| 0.6B ddp, micro 8 | — | 239.8k (sweep below) | — | 219.3k |
 | 4B fsdp, micro 4 (global 16) | 45.5k | 49.5k | **50.2k** (bf16 reduce) | 46.6k |
 
 global batch 32 x 4096 for 0.6B. torchtitan ran its own c4_test data; data
 loading is not a bottleneck for either.
+
+### Causal MFU comparison
+
+Reconstructed from the logged rates, not the frameworks' printed MFU.
+Use the [same causal formula](../README.md#performance) and 4 x 835 TFLOP/s,
+but each model's own shape. The [TorchTitan recipe at 1ae2914](https://github.com/pytorch/torchtitan/blob/1ae2914/torchtitan/models/qwen3/flavors.py)
+uses a 3072-wide FFN at 0.6B (596,049,920 parameters, 4.986 GFLOP/token).
+Torchure uses 2816 (574,029,824, 4.854 GFLOP/token). Both 4B models have
+4,022,468,096 parameters and cost 27.760 GFLOP/token. These compare whole
+training setups, not isolated framework changes.
+
+| shape | torchure tok/s / MFU | torchtitan tok/s / MFU |
+|---|---|---|
+| 0.6B DDP, micro 4 | 242.8k / 35.3% | 213k / 31.8% |
+| 0.6B DDP, micro 8 | 239.8k / 34.8% | 219.3k / 32.7% |
+| 0.6B FSDP, micro 4 | 232.1k / 33.7% | 199k / 29.7% |
+| 0.6B FSDP, micro 8 | 245.5k / 35.7% | 217.5k / 32.5% |
+| 4B FSDP, micro 4 | 50.2k / 41.7% | 46.6k / 38.7% |
+
+Torchure uses the BF16-reduction results above where available. Document
+masking results below are throughput only: packed document lengths were
+not recorded, so the number of visible query-key pairs is unknown.
 
 ## pinning down the cuda effect
 
@@ -90,7 +112,7 @@ compute slowed by overlapping nccl kernels, ~1% idle.
 | ce_chunk_size 8192 / 16384 | 243.7k / 244.5k | noise |
 
 run-to-run spread is ~±1k. everything left is gemm and attention kernel
-time at ~40% mfu on a d=1024 model — kernel territory, stopped there.
+time at ~35% MFU on a d=1024 model — kernel territory, stopped there.
 
 ddp `reduce_dtype` is tested in `tests/data_parallel.py` (bf16 parity,
 tolerance relative to the grad scale: ranks that nearly cancel leave a few
@@ -154,16 +176,20 @@ IndexError, even with no mask). the flex kernel itself is checked on gpu by
 
 karpathy/nanochat @ 92d63d4, its own env (torch 2.9.1, FA3 via `kernels`),
 `base_train` on 4 gpus, 60 iterations, mean of 21-60. its model is not
-qwen3 (relu^2 mlp, value embeddings, 32k vocab, muon), so compare mfu, each
-from the model's own `6N + 12·L·H·head_dim·seq` flops/token:
+qwen3 (relu^2 mlp, value embeddings, 32k vocab, muon). For nanochat use
+its [linear weight count and attention windows](https://github.com/karpathy/nanochat/blob/92d63d4/nanochat/gpt.py)
+but count only visible pairs: `12 * query_width * mean(visible_keys)`
+per layer per token. At d24 (width 1536), six layers have full causal
+context and 18 have a 512-token left window; query i sees `min(i + 1, 513)`
+keys in a short layer. These are estimates, not nanochat's reported MFU.
 
 | run | flops/token | tok/s | mfu |
 |---|---|---|---|
-| nanochat d28 x 1024, seq 4096, full attn, batch 32x4096, cu128 | 3.72e9 | 376.1k | 41.9% |
-| same, torch 2.9.1 cu130 | 3.72e9 | 378.0k | 42.2% |
-| nanochat d24 defaults (seq 2048, SSSL windows, 1M batch) | 4.78e9 | 295.4k | 42.2% |
-| torchure qwen3 0.6B ddp micro 4 | 6.39e9 | 239.2k | 45.8% |
-| torchure qwen3 0.6B fsdp micro 8, bf16 reduce | 6.39e9 | 245.5k | 47.0% |
+| nanochat d28 x 1024, seq 4096, full causal, batch 32x4096, cu128 | 3.020e9 | 376.1k | 34.0% |
+| same, torch 2.9.1 cu130 | 3.020e9 | 378.0k | 34.2% |
+| nanochat d24 defaults (seq 2048, SSSL windows, 1M batch) | 4.641e9 | 295.4k | 41.0% |
+| torchure qwen3 0.6B ddp micro 4 | 4.854e9 | 239.2k | 34.8% |
+| torchure qwen3 0.6B fsdp micro 8, bf16 reduce | 4.854e9 | 245.5k | 35.7% |
 
 nanochat gets nothing from cuda 13 (+0.5%): it runs attention in FA3, not
 cudnn sdpa, which supports cudnn's attention kernels being much of

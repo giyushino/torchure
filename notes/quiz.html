@@ -349,8 +349,8 @@ Q({s:"fsdp", d:2, t:"open",
  rubric:[`DDP: weights are local; an extra microbatch costs only its own forward and backward, and comm happens once per optimizer step.`,
          `FSDP: every microbatch all-gathers every unit's weights for forward and again for backward, and reduce-scatters its grads. That cost is per microbatch, independent of the microbatch's size.`,
          `So a bigger microbatch amortizes a fixed comm cost over more tokens; more accumulation steps multiply it.`],
- e:`<p>The 16-GPU table shows it: FSDP at micro batch 4 reaches 782k tok/s (30.9% MFU) and at micro batch 12, 1.06M (41.9%), while DDP moves much less between micro batch 4 and 8.</p>`,
- r:"notes/FSDP2_H100.md, readme_old.md (2x8 H100 SXM table)"});
+ e:`<p>On 16 H100 SXMs, FSDP at micro batch 4 reaches 782k tok/s (24.0% causal MFU) and at micro batch 12, 1.06M (32.5%), while DDP moves much less between micro batch 4 and 8.</p>`,
+ r:"notes/FSDP2_H100.md, notes/H100_SXM.md"});
 
 Q({s:"fsdp", d:3, t:"open",
  q:`<p>Under FSDP's meta-device init, each rank materializes only its shards and runs <code>init_weights</code> on them with a seed derived from its (pp, dp_shard, tp, ep) cell. Two questions. (a) Why must the model's init be elementwise? (b) The roadmap says the result is "statistically the same model, not bitwise" as a single-process init. What does that cost the tests, and how do they work around it?</p>`,
@@ -795,9 +795,9 @@ Q({s:"num", d:3, t:"open",
 
 // ---------------------------------------------------------------- perf
 Q({s:"perf", d:2, t:"num",
- q:`<p>The notes compute MFU from <code>6N + 12 L H head_dim seq</code> FLOPs per token. For Qwen3-0.6B (N = 574M, L = 28, H = 16, head_dim = 128, seq = 4096), at 245.5k tok/s on 4 H100s rated 835 TFLOP/s each, what is the MFU in percent?</p>`,
- a:46.0, tol:0.4,
- e:`<p>6N = 3.44e9. Attention term: 12 x 28 x 16 x 128 x 4096 = 2.82e9. Total 6.26e9 FLOPs/token. 245.5e3 x 6.26e9 = 1.537e15 FLOP/s, over 3.34e15 available: 46.0%. (One table in the notes uses 6.39e9 FLOPs/token for the same model and reports 47.0%; the two notes disagree on the per-token figure, which is worth knowing before quoting either.)</p>`,
+ q:`<p>Plain causal MFU uses <code>6N + 6 L H head_dim (seq + 1)</code> FLOPs per token. For Qwen3-0.6B (N = 574,029,824, L = 28, H = 16, head_dim = 128, seq = 4096), at 245.5k tok/s on 4 H100s rated 835 TFLOP/s each, what is the MFU in percent?</p>`,
+ a:35.7, tol:0.4,
+ e:`<p>6N = 3.444e9. Each query sees 4097 / 2 keys on average. Attention adds 6 x 28 x 16 x 128 x 4097 = 1.410e9. Total 4.854e9 FLOPs/token. Divide 245.5e3 x 4.854e9 FLOP/s by 3.34e15 available: 35.7%.</p>`,
  r:"notes/TP_H100.md, notes/TORCHTITAN_COMPARE.md"});
 
 Q({s:"perf", d:2, t:"mc",
@@ -807,7 +807,7 @@ Q({s:"perf", d:2, t:"mc",
     `Masked runs process fewer tokens per row, because eos positions carry no loss, so tokens per second is over-counted relative to the causal run.`,
     `The masked run was measured on c4 and the causal run on climbmix, and MFU is only comparable between runs that read the same dataset.`],
  a:0,
- e:`<p>MFU is achieved FLOPs over available FLOPs. If the numerator is a formula rather than a count, anything that changes the real work without changing the formula inflates (or deflates) it. The README says the masked numbers "read a little high" for this reason. It also changes what the model learns, so loss curves are not comparable with causal runs.</p>`,
+ e:`<p>Count only the keys visible to each query. Without document lengths or visible-pair counts, throughput alone cannot establish masked MFU. Masking also changes what the model learns, so loss curves are not comparable with plain causal runs.</p>`,
  r:"README.md (Performance), notes/TORCHTITAN_COMPARE.md"});
 
 Q({s:"perf", d:2, t:"mc",
@@ -857,13 +857,13 @@ Q({s:"perf", d:2, t:"mc",
  r:"torchure/train/train.py, notes/DDP.md"});
 
 Q({s:"perf", d:3, t:"open",
- q:`<p>On 16 H100s, FSDP at micro batch 4 runs at 30.9% MFU, below DDP's 36.7%, but at micro batch 12 it reaches 41.9%, the best number in the table. Meanwhile at 4B on 8 GPUs FSDP beats DDP outright (47.3% vs 33.4%). Give one coherent explanation for all three facts.</p>`,
+ q:`<p>On 16 H100 SXMs, 0.6B FSDP at micro batch 4 runs at 24.0% causal MFU (782k tok/s), below DDP's 28.5% (928k), but at micro batch 12 it reaches 32.5% (1.06M). Meanwhile at 4B on 8 GPUs FSDP beats DDP outright (41.8% vs 29.5%, 119k vs 84k). Give one coherent explanation for all three facts.</p>`,
  rubric:[`FSDP's communication per microbatch (two rounds of weight all-gathers, one of grad reduce-scatters) is roughly fixed in the model size and independent of the microbatch size; compute scales with the microbatch.`,
          `Small microbatch on many ranks: comm dominates and FSDP loses to DDP, whose single all-reduce is per optimizer step.`,
          `Larger microbatch: the fixed comm is amortized, and FSDP's lower memory is what allows the larger microbatch in the first place (DDP has no micro batch 12 entry).`,
          `At 4B, DDP only fits micro batch 1, where per-step overheads are worst; FSDP's sharded state frees memory for micro batch 3. The comparison is between each layout's best feasible configuration, not the same configuration.`],
  e:`<p>The general point: memory savings convert into throughput when memory was the thing limiting batch size.</p>`,
- r:"readme_old.md (2x8 H100 SXM tables), notes/FSDP2_H100.md"});
+ r:"notes/H100_SXM.md, notes/FSDP2_H100.md"});
 
 // ---------------------------------------------------------------- data
 Q({s:"data", d:2, t:"mc",

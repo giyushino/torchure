@@ -137,6 +137,44 @@ Manifest and metrics:
 The looped recipe uses the same 28 layer applications, data and token budget;
 its quality and actual wall-clock cost still need measurement.
 
+## MFU and throughput check (2026-12-16)
+
+Use 835 TFLOP/s dense BF16 per H100 NVL and aggregate tokens/s. Both
+pilots execute the equivalent of 574,029,824 dense parameters (tied head
+once, repeated blocks once per application). For this shape the causal
+estimate from the [README](../README.md#performance) is
+`6 * (574029824 + 28 * 4097 * 2048)` = 4.854 GFLOP/token.
+The old full-square formula credited masked pairs, overstating MFU by
+about 29% relative on this shape without changing measured throughput.
+
+| DDP2 run | Median tok/s | Causal MFU |
+|---|---:|---:|
+| Dense pilot | 126,002 | 36.6% |
+| Dense continuation | 125,705 | 36.5% |
+| Looped pilot | 127,995 | 37.2% |
+
+Drop the first two train windows per attempt. The continuation (attempt
+`186623fdcb8644269a1d0cd0f05afe5d`, windows ending at 440-2860) has
+243 windows. Total positions / logged training time is 123,921 tok/s.
+28 of 31 windows below 120k end within 10 steps of an `epoch/data`
+change. Outside those boundary neighborhoods the time-weighted rate is
+125,550 tok/s. Check per-rank loader wait times before attributing
+causality; eliminating this entire gap would recover only about 1.3%.
+The earlier DDP2 result in `H100_TRAINING_LOG.md` was 122,619 tok/s
+(micro 4, no accumulation, local data), not a matched A/B.
+
+GPU 2 was occupied. On GPU 3 alone, using `qwen3_dense_climbmix.json`
+with local `data/smoke_climbmix`, global batch 32, micro 8 (same four
+microbatches per rank), log every 2, `--steps 18 --warmup-steps 6`:
+69,328 tok/s, 40.3% causal MFU. Last 80 busy samples at 250 ms intervals:
+395 W mean, 1179 MHz mean SM clock, software power cap active in all,
+hardware thermal slowdown in none. This is not telemetry from the pilots.
+In a separate compiled synthetic microbatch profile, cuDNN attention
+backward and forward main kernels took 111 and 36 ms respectively.
+Benchmark attention forward **and backward** first; compare full training
+steps and gradient parity before changing backends. The single-GPU result
+cannot isolate DDP overhead from input, clock or device differences.
+
 ## Validation coverage
 
 All 32 CPU trainer scenarios have passed across the full matrix run and

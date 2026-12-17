@@ -21,8 +21,10 @@ came in at 186,802 and 186,442 tps (0.19% apart) and the two ddp repeats at
 194,134 and 193,921 (0.11%), so run-to-run noise is well under every effect
 reported here.
 
-MFU uses `6·N + 6·L·S·d_q` FLOPs/token (causal attention, tied head counted once
-as the lm_head matmul) against 835 TFLOP/s dense bf16 per gpu.
+[Causal MFU](../README.md#performance) uses `6·N + 6·L·(S+1)·d_q` FLOPs/token
+(tied head counted once as the lm_head matmul) against 835 TFLOP/s dense
+bf16 per GPU. This sweep already counted the causal triangle, approximating
+S+1 by S. The original estimates are retained to one decimal place.
 
 a second harness, `memprobe.py` (scratch, not checked in), reproduces the
 trainer's exact phase order with synthetic batches and reports memory per

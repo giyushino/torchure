@@ -265,37 +265,46 @@ runs a small integration check; limited results are not benchmark scores.
 
 ## Performance
 
-All numbers are bf16, sequence length 4096, global tokens/sec.
+All numbers are bf16, sequence length 4096, global tokens/sec. MFU is
+`100 * tokens/sec * FLOPs/token / (GPUs * dense BF16 peak per GPU)`.
+For plain causal attention we use [TorchTitan's counting convention](https://github.com/pytorch/torchtitan/blob/main/torchtitan/models/common/flops.py):
+`6N + 6 * layers * query_heads * head_dim * (seq_len + 1)` FLOPs/token.
+Count the output head once, not embedding lookups, and count repeated
+blocks per application. Exclude recomputation and masked attention pairs.
+These estimates replace older figures that credited the full attention square.
 
 **vs torchtitan** (PyTorch's reference trainer), 4× H100 NVL, Qwen3 with
-plain causal attention:
+plain causal attention (835 TFLOP/s per GPU). Cells show tok/s and MFU.
+The 0.6B FFNs differ: torchure uses width 2816 (4.854 GFLOP/token),
+TorchTitan 3072 (4.986). Both 4B models use 27.760 GFLOP/token.
+See the [benchmark notes](notes/TORCHTITAN_COMPARE.md) for run settings.
 
 | model, layout | torchure | torchtitan |
 |---|---|---|
-| 0.6B, DDP | 243k | 213k |
-| 0.6B, FSDP | 246k | 218k |
-| 4B, FSDP | 50.2k | 46.6k |
+| 0.6B, DDP, micro 4 | 242.8k / 35.3% | 213k / 31.8% |
+| 0.6B, FSDP, micro 8 | 245.5k / 35.7% | 217.5k / 32.5% |
+| 4B, FSDP, micro 4 | 50.2k / 41.7% | 46.6k / 38.7% |
 
-**Scaling** to 2 nodes × 8 H100 SXM (InfiniBand), FSDP:
+**[Scaling](notes/H100_SXM.md)** to 2 nodes × 8 H100 SXM (InfiniBand), FSDP, 989 TFLOP/s per GPU:
 
-| model | 8 GPUs | 16 GPUs | MFU at 16 |
-|---|---|---|---|
-| Qwen3 0.6B | 528k | 1.06M | 41.9% |
-| Qwen3 4B | 119k | 217k | 43.0% |
+| model | 8 GPUs: tok/s / MFU | 16 GPUs: tok/s / MFU |
+|---|---|---|
+| Qwen3 0.6B | 528k / 32.4% | 1.06M / 32.5% |
+| Qwen3 4B | 119k / 41.8% | 217k / 38.1% |
 
 **8× B300** (one node, Modal), Qwen3 4B with document masking, 40-step
 runs with tok/s averaged over steps 21–40:
 
-| layout | micro batch | tok/s | peak mem / GPU | MFU |
-|---|---|---|---|---|
-| FSDP | 8 | 245k | 141 GiB | 42.8% |
-| FSDP | 12 | 250k | 206 GiB | 43.6% |
-| DDP | 8 | 238k | 188 GiB | 41.5% |
+| layout | micro batch | tok/s | peak mem / GPU |
+|---|---|---|---|
+| FSDP | 8 | 245k | 141 GiB |
+| FSDP | 12 | 250k | 206 GiB |
+| DDP | 8 | 238k | 188 GiB |
 
 That is about 31k tok/s per GPU, 2.3× an H100 NVL on the same model
-(54.1k on 4 GPUs with document masking). MFU is against 2,250 TFLOP/s dense
-bf16 and counts full causal attention, which document masking partly skips,
-so it reads a little high. The Modal launcher and sweep used for these
+(54.1k on 4 GPUs with document masking). This is a throughput ratio, not
+an MFU comparison. The masked runs lack the attended-pair counts needed
+for MFU. The Modal launcher and sweep used for these
 numbers aren't included in this checkout.
 
 **Document masking** (`"doc_mask": true`) stops tokens from attending across

@@ -21,7 +21,8 @@ single-GPU-only tricks.
 Loss trajectory is unchanged (12.16 -> 9.22 over 10 steps, matches the eager
 baseline's 12.20 -> 9.25), so the speedup is free of numerical regressions.
 
-Baseline was ~0.95 s/step, ~20% MFU. Post-compile ~0.64 s/step.
+Baseline was ~0.95 s/step, ~28.0% [causal MFU](../README.md#performance).
+Post-compile ~0.64 s/step, ~41.2% (4.854 GFLOP/token, A40 at 149.7 TFLOP/s).
 
 Notable pre-existing issues spotted:
 - RMSNorm dtype mismatch warning (bf16 input vs fp32 weight -> no fused kernel).

@@ -3032,7 +3032,9 @@ section:</p>
       records one thermally throttled card of eight holding the whole job back.</li>
 </ul>
 <p><b>MFU</b> (model FLOPs utilization) in the README is achieved FLOP/s over the GPU's peak
-dense bf16 FLOP/s, with <code>6N + 12 · L · H · head_dim · seq</code> FLOPs per token.</p>
+dense bf16 FLOP/s, with <code>6N + 6 · L · H · head_dim · (seq + 1)</code> FLOPs per token
+for plain causal attention. Count the output head once and repeated layers per application.
+Do not credit masked pairs or recomputation.</p>
 
 <h3 id="perf-nccl">16.2 The NCCL P2P story</h3>
 <p>The first 8-GPU DDP run (8× A40, no NVLink) reached 17% scaling efficiency.
@@ -3052,23 +3054,26 @@ cuBLAS and cuDNN kernels. This is why <code>pyproject.toml</code> pulls torch fr
 cu132 index (which needs NVIDIA driver ≥ 580).</p>
 
 <h3 id="perf-head">16.4 Headline numbers (README)</h3>
-<p>bf16, sequence length 4096, global tokens per second.</p>
+<p>bf16, sequence length 4096, global tokens per second / estimated causal MFU.
+At 0.6B, torchure uses FFN width 2816 and torchtitan uses 3072, so the estimates
+use 4.854 and 4.986 GFLOP/token respectively. Both 4B models use 27.760 GFLOP/token.</p>
 <table>
   <tr><th>4× H100 NVL, plain causal</th><th class="n">torchure</th><th class="n">torchtitan</th></tr>
-  <tr><td>0.6B, DDP</td><td class="n">243k</td><td class="n">213k</td></tr>
-  <tr><td>0.6B, FSDP</td><td class="n">246k</td><td class="n">218k</td></tr>
-  <tr><td>4B, FSDP</td><td class="n">50.2k</td><td class="n">46.6k</td></tr>
+  <tr><td>0.6B, DDP, micro 4</td><td class="n">242.8k / 35.3%</td><td class="n">213k / 31.8%</td></tr>
+  <tr><td>0.6B, FSDP, micro 8</td><td class="n">245.5k / 35.7%</td><td class="n">217.5k / 32.5%</td></tr>
+  <tr><td>4B, FSDP, micro 4</td><td class="n">50.2k / 41.7%</td><td class="n">46.6k / 38.7%</td></tr>
 </table>
 <table>
-  <tr><th>2 nodes × 8 H100 SXM, FSDP</th><th class="n">8 GPUs</th><th class="n">16 GPUs</th><th class="n">MFU at 16</th></tr>
-  <tr><td>Qwen3 0.6B</td><td class="n">528k</td><td class="n">1.06M</td><td class="n">41.9%</td></tr>
-  <tr><td>Qwen3 4B</td><td class="n">119k</td><td class="n">217k</td><td class="n">43.0%</td></tr>
+  <tr><th>2 nodes × 8 H100 SXM, FSDP</th><th class="n">8 GPUs</th><th class="n">16 GPUs</th></tr>
+  <tr><td>Qwen3 0.6B</td><td class="n">528k / 32.4%</td><td class="n">1.06M / 32.5%</td></tr>
+  <tr><td>Qwen3 4B</td><td class="n">119k / 41.8%</td><td class="n">217k / 38.1%</td></tr>
 </table>
+<p>Document-masked runs lack the attended-pair counts needed to estimate MFU.</p>
 <table>
-  <tr><th>8× B300, Qwen3 4B, doc mask</th><th class="n">micro</th><th class="n">tok/s</th><th class="n">peak / GPU</th><th class="n">MFU</th></tr>
-  <tr><td>FSDP</td><td class="n">8</td><td class="n">245k</td><td class="n">141 GiB</td><td class="n">42.8%</td></tr>
-  <tr><td>FSDP</td><td class="n">12</td><td class="n">250k</td><td class="n">206 GiB</td><td class="n">43.6%</td></tr>
-  <tr><td>DDP</td><td class="n">8</td><td class="n">238k</td><td class="n">188 GiB</td><td class="n">41.5%</td></tr>
+  <tr><th>8× B300, Qwen3 4B, doc mask</th><th class="n">micro</th><th class="n">tok/s</th><th class="n">peak / GPU</th></tr>
+  <tr><td>FSDP</td><td class="n">8</td><td class="n">245k</td><td class="n">141 GiB</td></tr>
+  <tr><td>FSDP</td><td class="n">12</td><td class="n">250k</td><td class="n">206 GiB</td></tr>
+  <tr><td>DDP</td><td class="n">8</td><td class="n">238k</td><td class="n">188 GiB</td></tr>
 </table>
 
 <h3 id="perf-not">16.5 What did not help</h3>
