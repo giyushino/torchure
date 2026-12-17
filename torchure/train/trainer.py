@@ -18,6 +18,7 @@ from torchure.core.mesh import Mesh, build_mesh
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.prefetcher import CUDAPrefetcher, move_batch
+from torchure.dataloader.replay import ReplayLoader
 from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
@@ -253,7 +254,7 @@ class Trainer:
             self.wandb_run.log(metrics, step=step)
     
     @debug_time
-    def _build_dataloader(self) -> MixtureLoader:
+    def _build_dataloader(self) -> MixtureLoader | ReplayLoader:
         return build_dataloader(
             self.config["data"], self.tokenizer, self.ignore_index,
             self.mesh.coordinate("dp"), self.dp_size,
@@ -274,7 +275,7 @@ class Trainer:
         """
         ev = self.config["eval"]
         data_cfg = {
-            **self.config["data"], "source": source, "mix": None,
+            **self.config["data"], "source": source, "mix": None, "replay": None,
             # one microbatch per rank per "step"
             "global_batch_size": self.micro_batch_size * self.dp_size,
         }
@@ -287,9 +288,7 @@ class Trainer:
             ),
         )
         try:
-            self.eval_manifests[name] = {
-                key: stream.manifest for key, stream in loader.streams.items()
-            }
+            self.eval_manifests[name] = loader.manifests
             stream = iter(loader)
             return [next(stream) for _ in range(ev["batches"])]
         finally:
@@ -411,6 +410,9 @@ class Trainer:
                     "config": self.config,
                     "wandb_id": self.wandb_run.id if self.wandb_run else None,
                     "attempt": self.record.id if self.record else None,
+                    # Replay regenerates the held batch, even on a different mesh.
+                    "replay": self.dataloader.state_dict(prefetched=True)
+                    if isinstance(self.dataloader, ReplayLoader) else None,
                 },
                 step,
             )
@@ -420,11 +422,10 @@ class Trainer:
             if self.on_cuda:
                 rng["cuda_rng"] = torch.cuda.get_rng_state(self.device)
             self.checkpointer.save_rng(rng, step, dp_rank)
-            self.checkpointer.save_dataloader(self.dataloader, step, dp_rank)
-            # the prefetcher holds one batch training hasn't seen yet; save it
-            # with the current data pass
-            held = self.prefetcher.state_dict()
-            self.checkpointer.save_prefetcher(held, step, dp_rank)
+            if not isinstance(self.dataloader, ReplayLoader):
+                self.checkpointer.save_dataloader(self.dataloader, step, dp_rank)
+                held = self.prefetcher.state_dict()
+                self.checkpointer.save_prefetcher(held, step, dp_rank)
         if self.rank == 0 and self.keep_last_n is not None:
             # Only prune once the new step has accepted our writes, but before
             # publishing it, so keep_last_n older complete saves survive.
@@ -504,7 +505,10 @@ class Trainer:
             saved_mesh.get("dp", 1) * saved_mesh.get("dp_replicate", 1)
             * saved_mesh.get("dp_shard", 1) * saved_mesh.get("ep", 1)
         )
-        assert saved_dp == self.dp_size or not self.resume_dataloader, (
+        replay = isinstance(self.dataloader, ReplayLoader)
+        if self.resume_dataloader and replay != (state.get("replay") is not None):
+            raise ValueError("switching replay mode requires checkpointing.resume_dataloader=false")
+        assert replay or saved_dp == self.dp_size or not self.resume_dataloader, (
             f"resume onto a different number of data ranks (checkpoint mesh {saved_mesh}: "
             f"{saved_dp}, config {self.config['mesh']}: {self.dp_size}) can't restore the "
             "per-rank dataloader state; set checkpointing.resume_dataloader to false to reshuffle"
@@ -517,7 +521,9 @@ class Trainer:
         self._resume_optimizer(step, layout, parts)
 
         dp_rank = self.mesh.coordinate("dp")
-        if self.resume_dataloader:
+        if self.resume_dataloader and replay:
+            self.dataloader.load_state_dict(state["replay"])
+        elif self.resume_dataloader:
             # None in older checkpoints: they resume one batch ahead
             held = self.checkpointer.load_prefetcher(step, dp_rank)
             if held is not None:

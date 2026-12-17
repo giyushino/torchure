@@ -82,6 +82,7 @@ SCHEMA = {
         # notes/DATA_LOADING.md)
         "source": None,
         "mix": None,
+        "replay": None,
         "tokenizer": REQUIRED,
         "eos_token": REQUIRED,
         "pad_token": REQUIRED,
@@ -320,6 +321,24 @@ def _check_values(config: dict) -> None:
            "data needs exactly one of `source` (one dataset) or `mix` (a mix script)")
     expect(data["source"] is None or isinstance(data["source"], (str, dict)),
            "data.source must be a location string or an object with `path`")
+    replay = data["replay"]
+    if replay is not None:
+        expect(isinstance(replay, dict), "data.replay must be an object")
+        unknown = replay.keys() - {"tokens", "subset_seed", "shuffle_seed", "cache_dir"}
+        expect(not unknown, f"unknown data.replay keys: {sorted(unknown)}")
+        source = data["source"]
+        expect(source is not None and not (isinstance(source, dict) and
+               (source.get("image_field") or source.get("messages_field"))),
+               "data.replay requires one plain text source")
+        positive("data.replay.tokens", replay.get("tokens"))
+        expect(replay["tokens"] >= data["seq_len"], "data.replay needs at least one sequence")
+        for key in ("subset_seed", "shuffle_seed"):
+            seed = replay.get(key, data["seed"])
+            expect(type(seed) is int and seed >= 0, f"data.replay.{key} must be a nonnegative int")
+        cache = replay.get("cache_dir", "~/.cache/torchure/replay")
+        expect(isinstance(cache, str) and bool(cache), "data.replay.cache_dir needs a path")
+        expect(type(data["block_mb"]) in (int, float) and data["block_mb"] > 0,
+               "data.block_mb must be positive")
     expect(data["mix"] is None or os.path.isfile(data["mix"]),
            f"data.mix {data['mix']!r}: no such file")
     expect(data["global_batch_size"] % data["micro_batch_size"] == 0,

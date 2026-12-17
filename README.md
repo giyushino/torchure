@@ -62,6 +62,10 @@ uv run torchrun --nproc-per-node 8 -m torchure.train.train \
 Add `--steps 20` to either command for a quick benchmark: it runs 20 steps,
 skips checkpointing, and prints throughput and peak memory.
 
+For repeated training on a fixed token subset, see [cached replay](notes/REPLAY.md)
+and `configs/qwen3_dense_dclm_replay.json`. The 300M-token example shares a
+1.12 GiB read-only cache across local ranks and preserves global batches on DP changes.
+
 After training, use a checkpoint:
 
 ```bash

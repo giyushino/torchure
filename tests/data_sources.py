@@ -19,6 +19,8 @@ import random
 import tempfile
 import threading
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
@@ -28,6 +30,7 @@ from compression import zstd
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 
+from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.sources import RowConfig, Vision, open_source
 
@@ -274,6 +277,56 @@ def run(loader, n: int) -> list[dict]:
     return [next(loader) for _ in range(n)]
 
 
+def test_replay(root: str) -> None:
+    docs = [f"d{i}" for i in range(300)]
+    raw = write_jsonl(f"{root}/fixed.jsonl", docs)
+    path = Path(root) / "fixed.jsonl.zst"
+    path.write_bytes(zstd.compress(raw))
+    cache = Path(root) / "cache"
+    opts = {"cache_dir": str(cache), "subset_seed": 7, "shuffle_seed": 9, "tokens": 47}
+    cfg = loader_cfg(source=str(path), seq_len=4, replay=opts)
+
+    def loader(rank=0, dp=1, **changes):
+        return build_dataloader(cfg | changes, TOK, -100, rank, dp, 10)
+
+    small = loader()
+    large = loader(replay=opts | {"tokens": 600})
+    expected = np.array([[TOK.token_to_id(d), EOS] for d in docs], dtype=np.uint32)
+    assert np.array_equal(large.rows, expected.reshape(-1, 4))
+    assert np.array_equal(small.rows, large.rows[:11])
+    assert not small.rows.flags.writeable
+    assert len(list(cache.glob("*.bin"))) == 1
+    with patch("torchure.dataloader.replay._build", side_effect=AssertionError("cache miss")):
+        assert np.array_equal(loader(seq_len=2).rows, expected[:23])
+
+    # Compare logical batches across rank layouts, including partial epochs.
+    def batches(dp, micro, steps, state=None):
+        ranks = [loader(r, dp, micro_batch_size=micro, workers=dp) for r in range(dp)]
+        if state:
+            for rank in ranks:
+                rank.load_state_dict(state)
+        return torch.cat([next(rank)["input_ids"] for _ in range(steps * 8 // (dp * micro))
+                          for rank in ranks])
+
+    reference = batches(1, 8, 6)
+    for epoch in range(4):
+        assert sorted(reference[epoch * 11:(epoch + 1) * 11].tolist()) == sorted(small.rows.tolist())
+    for dp, micro in ((2, 2), (4, 1), (8, 1)):
+        assert torch.equal(reference, batches(dp, micro, 6))
+    run(small, 9)  # 16 consumed rows plus a held microbatch
+    state = small.state_dict(prefetched=True)
+    assert torch.equal(reference[16:], batches(4, 2, 4, state))
+    with np.testing.assert_raises(ValueError):
+        large.load_state_dict(state)
+    with np.testing.assert_raises(ValueError):
+        loader(replay=opts | {"tokens": 601})
+    assert np.array_equal(loader().rows, small.rows)
+    # Every document occurs once across uncompressed byte-range boundaries.
+    raw_loader = loader(source=f"{root}/fixed.jsonl", replay=opts | {"tokens": 600})
+    assert sorted(raw_loader.rows.reshape(-1, 2).tolist()) == sorted(expected.tolist())
+    print("ok  replay: zstd, JSONL, nested prefixes, global batches and elastic restore")
+
+
 def test_mix_resume(root: str) -> None:
     mix = f"{root}/mix.py"
     with open(mix, "w") as f:
@@ -453,6 +506,7 @@ def main() -> None:
         test_pack(root)
         test_conversations(root)
         test_captions(root)
+        test_replay(root)
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)

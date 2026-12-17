@@ -452,6 +452,25 @@ def check(
     return detail
 
 
+def check_replay(base: dict, tmp: str, port: int) -> None:
+    """Resume 1 -> 2 data ranks with a held batch crossing a 17-row epoch."""
+    root = Path(tmp) / "replay"
+    config = {
+        **base, "mesh": {"dp": 1}, "run_name": "original",
+        "data": {**base["data"], "replay": {"tokens": 17 * 32, "cache_dir": str(root)}},
+        "checkpointing": {**base["checkpointing"], "dir": str(root)},
+    }
+    reference, _ = run(tmp, "replay_reference", config, 1, port)
+    shutil.copytree(root / "original" / str(RESUME), root / "elastic" / str(RESUME))
+    resumed, _ = run(tmp, "replay_elastic", {
+        **config, "mesh": {"dp": 2}, "run_name": "elastic",
+        "checkpointing": {**config["checkpointing"], "resume": RESUME},
+    }, 2, port + 1)
+    assert sorted(resumed) == list(range(RESUME + 1, STEPS + 1))
+    assert worst(resumed, reference, resumed) <= TOL, (resumed, reference)
+    print("[replay] elastic resume matches uninterrupted training", flush=True)
+
+
 def check_experiments(base: dict, tmp: str, port: int, device: str = "cpu") -> None:
     """Named eval leaves training unchanged; launch records survive resume/forks."""
     root = Path(tmp) / "experiments"
@@ -540,6 +559,9 @@ def main() -> None:
     failed = []
     try:
         base = write_inputs(tmp)
+        if args.device == "cpu":
+            check_replay(base, tmp, port)
+            port += 2
         check_experiments(base, tmp, port, args.device)
         port += 8
         if args.experiments_only:

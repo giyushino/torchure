@@ -56,6 +56,7 @@ def main() -> None:
         model.doc_mask_eos = tokenizer.token_to_id(config["data"]["eos_token"])
 
     data_cfg = dict(config["data"])
+    data_cfg["replay"] = None
     data_cfg["seed"] = data_cfg["seed"] + 1
     if source is not None:
         data_cfg.update(source=source, mix=None)

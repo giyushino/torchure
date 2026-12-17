@@ -93,6 +93,9 @@ def check_experiment_options():
             {"init_from": {"checkpoint": "run", "hf": "hf://Qwen/Qwen3-0.6B"}},
             {"init_from": {"step": 4}},
             {"cp": {"flex": True}},
+            {"data": {"replay": {"tokens": 10}}},
+            {"data": {"replay": {"tokens": 5000, "subset_seed": -1}}},
+            {"data": {"replay": {"tokens": 5000, "typo": 1}}},
         ):
             path.write_text(json.dumps({"base": str(BASE), **override}))
             try:

@@ -86,7 +86,7 @@ class RunRecord:
                 ) if key in os.environ},
             },
             "tokenizer_sha256": loader.tokenizer_fingerprint,
-            "sources": {name: stream.manifest for name, stream in loader.streams.items()},
+            "sources": loader.manifests,
             "mix_text": loader.mix_text,
             "validation": eval_manifests,
         }

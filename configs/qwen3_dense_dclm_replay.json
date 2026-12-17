@@ -1,0 +1,17 @@
+{
+  "base": "qwen3_dense_climbmix.json",
+  "run_name": "qwen3_dclm_300m_replay",
+  "data": {
+    "source": "hf://datasets/mlfoundations/dclm-baseline-1.0@a3b142c183aebe5af344955ae20836eb34dcf69b",
+    "global_batch_size": 32,
+    "replay": {
+      "tokens": 300000000,
+      "subset_seed": 42,
+      "shuffle_seed": 123
+    }
+  },
+  "optimizer": {
+    "scheduler": {"total_steps": 4578}
+  },
+  "checkpointing": {"save_steps": 500}
+}
