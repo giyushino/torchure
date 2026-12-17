@@ -31,6 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True)
     parser.add_argument("--step", type=int, required=True)
     parser.add_argument("--num-batches", type=int, default=20)
+    parser.add_argument("--source", help="name in eval.sources; required when there are several")
     return parser.parse_args()
 
 
@@ -42,6 +43,13 @@ def main() -> None:
         raise ValueError(f"{name} has no token nll or nll bound for perplexity")
     if args.num_batches < 1:
         raise ValueError("--num-batches must be positive")
+    sources = config["eval"]["sources"]
+    selected = getattr(args, "source", None)
+    if selected is not None and selected not in sources:
+        raise ValueError(f"unknown eval source {selected!r}; choices: {list(sources)}")
+    if selected is None and len(sources) > 1:
+        raise ValueError(f"choose a named validation source with --source: {list(sources)}")
+    source = sources[selected or next(iter(sources))] if sources else config["eval"]["source"]
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, tokenizer = load_model_and_tokenizer(config, args.step, device)
     if config["doc_mask"]:
@@ -49,8 +57,8 @@ def main() -> None:
 
     data_cfg = dict(config["data"])
     data_cfg["seed"] = data_cfg["seed"] + 1
-    if config["eval"]["source"] is not None:
-        data_cfg.update(source=config["eval"]["source"], mix=None)
+    if source is not None:
+        data_cfg.update(source=source, mix=None)
     ignore_index = config["objective"]["config"]["ignore_index"]
     objective = build_objective(name, config["objective"]["config"])
     bound = name == "masked_diffusion"

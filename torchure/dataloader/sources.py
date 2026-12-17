@@ -43,19 +43,20 @@ pixel_values stay uint8 (3, S, S); the model normalizes them on the gpu.
 
 import fnmatch
 import gzip
+import hashlib
 import io
 import json
 import os
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
 from torchure.dataloader.shards import Reader, TokenSource
 
 TEXT_EXTS = (".jsonl", ".jsonl.zst", ".jsonl.gz", ".parquet")
-SPEC_KEYS = {"path", "files", "text_field", "image_field", "window_blocks"}
+SPEC_KEYS = {"path", "files", "text_field", "image_field", "window_blocks", "messages_field"}
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,8 @@ class SourceSpec:
     files: str | None = None
     text_field: str = "text"
     image_field: str | None = None
+    # ChatML conversations: list of {role, content}; supervise assistant bodies/end markers.
+    messages_field: str | None = None
     # blocks per shuffle window for this source; None = the source's default
     window_blocks: int | None = None
 
@@ -76,6 +79,9 @@ def parse_spec(spec: str | dict) -> SourceSpec:
     assert isinstance(spec, dict) and "path" in spec, f"source {spec!r}: needs a `path`"
     unknown = set(spec) - SPEC_KEYS
     assert not unknown, f"source {spec['path']!r}: unknown keys {sorted(unknown)}"
+    assert not (spec.get("messages_field") and spec.get("image_field")), (
+        "messages_field and image_field cannot be combined"
+    )
     return SourceSpec(**spec)
 
 
@@ -141,6 +147,18 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
     """the source at spec's location: token shards if it holds an index.json, else raw files."""
     spec = parse_spec(spec)
     location = spec.path
+    if location.startswith("hf://datasets/"):
+        # Resolve moving branches once before listing or reading any files.
+        # The resulting immutable URL is also part of the replay fingerprint.
+        from huggingface_hub import HfApi
+        org, name, *sub = location[len("hf://datasets/"):].split("/")
+        name, _, revision = name.partition("@")
+        revision = revision or "main"
+        if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+            revision = HfApi().dataset_info(f"{org}/{name}", revision=revision).sha
+        location = f"hf://datasets/{org}/{name}@{revision}"
+        if sub:
+            location += "/" + "/".join(sub)
     single = _ext(location)
     if single is not None:
         # one file: read it relative to its directory
@@ -162,6 +180,7 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
             has_index = False
         if has_index:
             assert spec.image_field is None, f"{spec.path}: token shards have no images"
+            assert spec.messages_field is None, f"{spec.path}: token shards have no messages"
             src = TokenSource(location, rows.seq_len, block_mb, min_blocks=min_blocks)
             assert tokenizer_name is None or src.tokenizer == tokenizer_name, (
                 f"source {spec.path!r} was tokenized with {src.tokenizer!r}, "
@@ -186,6 +205,49 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
         )
     cls = {".jsonl": JsonlSource, ".parquet": ParquetSource}.get(kind, CompressedJsonlSource)
     return cls(reader, files, spec, rows, block_mb, min_blocks)
+
+
+def source_manifest(source) -> dict:
+    """Describe row identity and block geometry without reading the corpus.
+
+    Hub URLs are pinned by open_source. Local files include size and mtime;
+    plain HTTP sources require immutable URLs/manifests for exact replay.
+    This is a metadata fingerprint, not a checksum of every corpus byte.
+    """
+    files = []
+    for path in source.files:
+        item = {"path": path}
+        if not source.reader.http:
+            stat = os.stat(source.reader.local_path(path))
+            item.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        files.append(item)
+    description = {
+        "kind": type(source).__name__,
+        "location": source.reader.base if source.reader.http else os.path.abspath(source.reader.base),
+        "files": files,
+        "blocks": [asdict(block) for block in source.blocks],
+        "seq_len": source.seq_len,
+        "eos_id": source.eos_id,
+    }
+    if isinstance(source, TokenSource):
+        description["index"] = source.index
+    else:
+        description.update(
+            sizes=source.sizes, text_field=source.spec.text_field,
+            image_field=source.spec.image_field, pad_id=source.rows.pad_id,
+            messages_field=source.spec.messages_field,
+            ignore_index=source.rows.ignore_index,
+            vision=asdict(source.rows.vision) if source.rows.vision else None,
+        )
+    encoded = json.dumps(description, sort_keys=True, separators=(",", ":")).encode()
+    # Keep file identity in launch manifests; avoid copying all block descriptors.
+    return {
+        "fingerprint": hashlib.sha256(encoded).hexdigest(),
+        "location": description["location"],
+        "kind": description["kind"],
+        "files": files,
+        "num_blocks": len(source.blocks),
+    }
 
 
 # raw sources
@@ -224,6 +286,7 @@ class RawSource:
         self.files = [p for p, _ in files]
         self.sizes = [n for _, n in files]
         self.spec = spec
+        self.field = spec.messages_field or spec.text_field
         self.rows = rows
         self.seq_len = rows.seq_len
         self.eos_id = rows.eos_id
@@ -247,6 +310,13 @@ class RawSource:
                 f"seq_len {rows.seq_len} leaves no room for a caption after "
                 f"{len(self.prefix)} image tokens"
             )
+        elif spec.messages_field:
+            self.keys = ("input_ids", "labels")
+            assert rows.pad_id is not None, "conversation sources need a pad token"
+            for special in ("<|im_start|>", "<|im_end|>"):
+                assert rows.tokenizer.token_to_id(special) is not None, (
+                    f"conversation sources use ChatML and require token {special!r}"
+                )
         else:
             self.keys = ("input_ids",)
         vocab = rows.tokenizer.get_vocab_size()
@@ -268,7 +338,45 @@ class RawSource:
         recs = self.records(block)
         if self.images:
             return self._caption_rows(recs[self.spec.text_field], recs[self.spec.image_field])
+        if self.spec.messages_field:
+            return self._conversation_rows(recs[self.field])
         return {"input_ids": self.pack(recs[self.spec.text_field])}
+
+    def _conversation_rows(self, conversations: list) -> dict[str, np.ndarray]:
+        """Pack complete ChatML conversations; padding and prompts have ignored labels."""
+        ids, labels = [], []
+        for messages in conversations:
+            if not isinstance(messages, list) or not messages:
+                raise ValueError("a conversation must be a nonempty list of role/content messages")
+            supervised = False
+            for message in messages:
+                if not isinstance(message, dict):
+                    raise ValueError("each conversation message must be a role/content object")
+                role, content = message.get("role"), message.get("content")
+                if role not in ("system", "user", "assistant") or not isinstance(content, str):
+                    raise ValueError("ChatML messages need system/user/assistant roles and text content")
+                header = f"<|im_start|>{role}\n"
+                body = header + content + "<|im_end|>"
+                encoded = self.rows.tokenizer.encode(body + "\n", add_special_tokens=False)
+                ids.extend(encoded.ids)
+                labels.extend(
+                    token if role == "assistant" and start >= len(header) and end <= len(body)
+                    else self.rows.ignore_index
+                    for token, (start, end) in zip(encoded.ids, encoded.offsets, strict=True)
+                )
+                supervised |= role == "assistant"
+            if not supervised:
+                raise ValueError("a training conversation needs at least one assistant message")
+            # Distinct from im_end: doc masking separates conversations, not turns.
+            ids.append(self.eos_id)
+            labels.append(self.rows.ignore_index)
+        length = -(-len(ids) // self.seq_len) * self.seq_len
+        ids.extend([self.rows.pad_id] * (length - len(ids)))
+        labels.extend([self.rows.ignore_index] * (length - len(labels)))
+        return {
+            "input_ids": np.array(ids, dtype=self.dtype).reshape(-1, self.seq_len),
+            "labels": np.array(labels, dtype=np.int64).reshape(-1, self.seq_len),
+        }
 
     def tokenize(self, texts: list[str]) -> np.ndarray:
         """docs -> one flat token array, each doc followed by eos."""
@@ -345,7 +453,7 @@ class JsonlSource(RawSource):
         return data + b"".join(tail)
 
     def records(self, block: ByteRange) -> dict[str, list]:
-        field = self.spec.text_field
+        field = self.field
         return {field: [json.loads(line)[field] for line in self.lines(block).splitlines()
                         if line.strip()]}
 
@@ -366,7 +474,7 @@ class CompressedJsonlSource(RawSource):
             data = zstd.decompress(data)
         else:
             data = gzip.decompress(data)
-        field = self.spec.text_field
+        field = self.field
         return {field: [json.loads(line)[field] for line in data.splitlines() if line.strip()]}
 
 
@@ -423,7 +531,7 @@ class ParquetSource(RawSource):
 
         with ThreadPoolExecutor(32) as pool:
             self.meta = list(pool.map(footer, range(len(self.files))))
-        self.fields = [self.spec.text_field] + ([self.spec.image_field] if self.images else [])
+        self.fields = [self.field] + ([self.spec.image_field] if self.images else [])
         for path, meta in zip(self.files, self.meta, strict=True):
             names = set(meta.schema.to_arrow_schema().names)
             missing = [f for f in self.fields if f not in names]
@@ -456,7 +564,7 @@ class ParquetSource(RawSource):
         table = pq.ParquetFile(f, metadata=self.meta[block.file]).read_row_group(
             block.group, columns=self.fields
         )
-        out = {self.spec.text_field: table.column(self.spec.text_field).to_pylist()}
+        out = {self.field: table.column(self.field).to_pylist()}
         if self.images:
             col = table.column(self.spec.image_field).combine_chunks()
             # hf's Image feature is a struct {bytes, path}; a plain binary column also works

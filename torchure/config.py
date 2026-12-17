@@ -5,7 +5,9 @@ train config: one json file, checked and completed before anything is built.
 
 - `"base": "other.json"` (path relative to the file) starts from another
   config and overrides it key by key, so a variant states only what differs.
-  `mesh` is the exception: a variant's mesh replaces the base's whole.
+  A variant's `mesh` replaces the whole base mesh. Changing `model.name`
+  replaces the model block, so constructor options from another family do
+  not leak into the new architecture.
 - every key is checked against SCHEMA. a key the schema doesn't know is an
   error naming the closest known key, instead of a silently ignored typo.
 - optional keys get their defaults here, in one place. the trainer indexes
@@ -29,6 +31,8 @@ SCHEMA = {
     "run_name": REQUIRED,
     "seed": 67,
     "model": {"name": REQUIRED, "config": FREE},
+    # Fresh optimizer, schedule and data. A later resume="auto" takes precedence.
+    "init_from": {"checkpoint": None, "step": None, "hf": None},
     # axis sizes; see core/mesh.py build_mesh
     "mesh": FREE,
     # "ddp" | "fsdp": how the dp axes hold the model
@@ -52,7 +56,7 @@ SCHEMA = {
     },
     # layout: "zigzag" | "contiguous"; null = zigzag for causal attention,
     # contiguous for bidirectional (parallelism/context_parallel.py)
-    "cp": {"layout": None},
+    "cp": {"layout": None, "flex": False},
     # schedule: "1f1b" | "gpipe" (parallelism/pipeline_parallel.py). the
     # microbatches are the step's: global_batch_size / (micro_batch_size x dp)
     "pp": {"schedule": "1f1b"},
@@ -116,7 +120,7 @@ SCHEMA = {
     # objective's loss on `batches` microbatches per data rank from `source`
     # (same forms as data.source), the same batches every time. for the
     # masked diffusion objective that is its nll bound, with fixed noise
-    "eval": {"every": None, "batches": 8, "source": None},
+    "eval": {"every": None, "batches": 8, "source": None, "sources": FREE},
     "wandb": {"enabled": False, "project": "torchure", "entity": None},
 }
 
@@ -134,7 +138,11 @@ def _merge(base: dict, override: dict) -> dict:
     """`override` on top of `base`, dict by dict; anything else replaces."""
     out = dict(base)
     for key, value in override.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict) and key not in _WHOLE:
+        different_model = key == "model" and isinstance(value, dict) and isinstance(out.get(key), dict) and (
+            "name" in value and value["name"] != out.get(key, {}).get("name")
+        )
+        if (isinstance(value, dict) and isinstance(out.get(key), dict)
+                and key not in _WHOLE and not different_model):
             out[key] = _merge(out[key], value)
         else:
             out[key] = value
@@ -266,9 +274,24 @@ def _check_values(config: dict) -> None:
            f"tp.sp_dim {config['tp']['sp_dim']!r}: expected 'seq' or 'batch'")
     expect(config["cp"]["layout"] in (None, "zigzag", "contiguous"),
            f"cp.layout {config['cp']['layout']!r}: expected null, 'zigzag' or 'contiguous'")
+    expect(type(config["cp"]["flex"]) is bool, "cp.flex must be a boolean")
+    expect(not config["cp"]["flex"] or config["mesh"].get("cp", 1) > 1,
+           "cp.flex requires mesh.cp > 1")
     expect(config["pp"]["schedule"] in ("1f1b", "gpipe"),
            f"pp.schedule {config['pp']['schedule']!r}: expected '1f1b' or 'gpipe'")
     ckpt = config["checkpointing"]
+    init = config["init_from"]
+    expect(not (init["checkpoint"] and init["hf"]), "init_from needs checkpoint or hf, not both")
+    for key in ("checkpoint", "hf"):
+        expect(init[key] is None or isinstance(init[key], str) and bool(init[key]),
+               f"init_from.{key} must be a nonempty location string")
+    expect(init["step"] is None or (
+        init["checkpoint"] and type(init["step"]) is int and init["step"] >= 0
+    ), "init_from.step requires init_from.checkpoint and a nonnegative integer")
+    if init["hf"]:
+        from torchure.models.hf_import import IMPORTERS
+        expect(config["model"]["name"] in IMPORTERS,
+               f"HF initialization is unsupported for {config['model']['name']!r}")
     positive("checkpointing.save_steps", ckpt["save_steps"])
     expect(ckpt["resume"] in (None, "auto") or
            (type(ckpt["resume"]) is int and ckpt["resume"] >= 0),
@@ -280,9 +303,16 @@ def _check_values(config: dict) -> None:
     if ev["every"] is not None:
         positive("eval.every", ev["every"])
     positive("eval.batches", ev["batches"])
-    expect(ev["every"] is None or isinstance(ev["source"], (str, dict)),
-           "eval.every needs eval.source: a held-out dataset (a location string or an "
-           "object with `path`), not the training data")
+    expect(not (ev["source"] is not None and ev["sources"]),
+           "choose eval.source or eval.sources, not both")
+    for name, source in ev["sources"].items():
+        expect(isinstance(name, str) and name and
+               all(c.isalnum() or c in "_-" for c in name),
+               f"eval.sources name {name!r}: use letters, numbers, underscores or hyphens")
+        expect(isinstance(source, str) or isinstance(source, dict) and "path" in source,
+               f"eval.sources.{name} needs a source location or object with `path`")
+    expect(ev["every"] is None or isinstance(ev["source"], (str, dict)) or bool(ev["sources"]),
+           "eval.every needs eval.source or eval.sources with held-out datasets")
     data = config["data"]
     for key in ("global_batch_size", "micro_batch_size", "seq_len", "window_blocks", "fetch_threads"):
         positive(f"data.{key}", data[key])

@@ -22,6 +22,7 @@ from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
 from torchure.train.parallelize import ParallelContext
+from torchure.train.record import RunRecord
 from torchure.utils import checkpoint_dir, debug_time, load_tokenizer
 
 try:
@@ -54,8 +55,12 @@ class Trainer:
         local_rank: int,
         world_size: int,
         benchmark: bool = False,
+        flex_cp: bool = False,
     ):
+        self.launch_started = time.perf_counter()
         self.config = load_config(train_config_path)
+        if flex_cp:
+            self.config["cp"]["flex"] = True
         validate(self.config, world_size)
         self.rank = rank
         self.world_size = world_size
@@ -77,6 +82,10 @@ class Trainer:
 
         self.parallel = ParallelContext(self.config, self.mesh, self.device)
         self.model = self.parallel.build_model()
+        if self.config["cp"]["flex"]:
+            if not self.on_cuda or self.parallel.cp is None:
+                raise ValueError("cp.flex requires CUDA and mesh.cp > 1")
+            self.parallel.cp.flex = True
         self.model.activation_checkpointing = self.config["activation_checkpointing"]
         self.eos_id = self.tokenizer.token_to_id(self.config["data"]["eos_token"])
         if self.config["doc_mask"]:
@@ -127,7 +136,13 @@ class Trainer:
         # held-out loss every eval_every steps (None = never), on batches
         # read once, here, so a bad eval.source fails at startup
         self.eval_every = None if benchmark else self.config["eval"]["every"]
-        self.eval_batches = self._load_eval_batches() if self.eval_every else []
+        self.eval_manifests = {}
+        ev = self.config["eval"]
+        self.eval_sets = {
+            name: self._load_eval_batches(source, name)
+            for name, source in (ev["sources"] or {"default": ev["source"]}).items()
+        } if self.eval_every else {}
+        self.eval_batches = self.eval_sets.get("default", [])
 
         # same on every rank, so every rank issues the same collectives
         seqs_per_backward = self.micro_batch_size * self.dp_size
@@ -172,7 +187,12 @@ class Trainer:
         self.resume_wandb_id: str | None = None
         # the batch the prefetcher held at the checkpoint, set by _resume
         self._resumed_batch: dict[str, torch.Tensor] | None = None
+        self.parent_checkpoint = None
         self.start_step = self._resume()
+        self.record = RunRecord(
+            self.checkpointer_path, self.config, self.dataloader, self.eval_manifests,
+            self.parent_checkpoint, self.launch_started,
+        ) if self.rank == 0 and not benchmark else None
         self._setup_wandb()
 
         # must come after _resume restores the dataloader state. the loader
@@ -212,26 +232,25 @@ class Trainer:
     ) -> None:
         # `step` is the count of completed steps, same as checkpoint(). wandb
         # silently drops logs at step <= the last one, so these must agree.
-        if self.wandb_run is None:
-            return
-        self.wandb_run.log(
-            {
-                "train/loss": loss,
-                "train/grad_norm": grad_norm,
-                "train/lr": self.scheduler.get_last_lr()[0],
-                "train/tokens": step * tokens_per_step,
-                "perf/tps": tokens_per_step / step_time,
-                "perf/step_time": step_time,
-                "perf/peak_mem_gib": self._peak_mem_gib(),
-                # The loader planned the just-completed step using its zero-based index.
-                **({f"mix/{name}": w for name, w in self.dataloader.weights(step - 1).items()}
-                   if len(self.dataloader.names) > 1 else {}),
-                # rank 0's streams; the other ranks' are within a window of them
-                **{f"epoch/{name}": e for name, e in self.dataloader.epochs().items()},
-                **extra,
-            },
-            step=step,
-        )
+        metrics = {
+            "train/loss": loss,
+            "train/grad_norm": grad_norm,
+            "train/lr": self.scheduler.get_last_lr()[0],
+            "train/tokens": step * tokens_per_step,
+            "perf/tps": tokens_per_step / step_time,
+            "perf/step_time": step_time,
+            "perf/peak_mem_gib": self._peak_mem_gib(),
+            # The loader planned the just-completed step using its zero-based index.
+            **({f"mix/{name}": w for name, w in self.dataloader.weights(step - 1).items()}
+               if len(self.dataloader.names) > 1 else {}),
+            # rank 0's streams; the other ranks' are within a window of them
+            **{f"epoch/{name}": e for name, e in self.dataloader.epochs().items()},
+            **extra,
+        }
+        if self.record is not None:
+            self.record.log("train", step, metrics)
+        if self.wandb_run is not None:
+            self.wandb_run.log(metrics, step=step)
     
     @debug_time
     def _build_dataloader(self) -> MixtureLoader:
@@ -247,7 +266,7 @@ class Trainer:
         )
     
     @debug_time
-    def _load_eval_batches(self) -> list[dict[str, torch.Tensor]]:
+    def _load_eval_batches(self, source, name: str) -> list[dict[str, torch.Tensor]]:
         """
         this dp rank's held-out microbatches (on cpu): the first
         `eval.batches` of `eval.source`, read through the training loader's
@@ -255,7 +274,7 @@ class Trainer:
         """
         ev = self.config["eval"]
         data_cfg = {
-            **self.config["data"], "source": ev["source"], "mix": None,
+            **self.config["data"], "source": source, "mix": None,
             # one microbatch per rank per "step"
             "global_batch_size": self.micro_batch_size * self.dp_size,
         }
@@ -268,13 +287,16 @@ class Trainer:
             ),
         )
         try:
+            self.eval_manifests[name] = {
+                key: stream.manifest for key, stream in loader.streams.items()
+            }
             stream = iter(loader)
             return [next(stream) for _ in range(ev["batches"])]
         finally:
             loader.close()
 
     @torch.no_grad()
-    def evaluate(self) -> float:
+    def evaluate(self, eval_batches=None) -> float:
         """
         the objective's mean loss over the held-out batches, averaged over
         the data ranks. a collective: every rank calls it on the same step.
@@ -286,10 +308,26 @@ class Trainer:
         """
         cpu_rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state(self.device) if self.on_cuda else None
-        # shared by cp peers, which must draw the same noise for a row
-        torch.manual_seed(self.seed + 1 + self.mesh.coordinate("dp"))
+        training = self.model.training
+        source_loss = getattr(self.objective, "source_loss", None)
+        try:
+            self.model.eval()
+            if source_loss is not None:
+                self.objective.source_loss = None
+            # CP peers must draw the same noise for a row.
+            torch.manual_seed(self.seed + 1 + self.mesh.coordinate("dp"))
+            return self._evaluate_batches(self.eval_batches if eval_batches is None else eval_batches)
+        finally:
+            if source_loss is not None:
+                self.objective.source_loss = source_loss
+            self.model.train(training)
+            torch.set_rng_state(cpu_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state(cuda_rng, self.device)
+
+    def _evaluate_batches(self, eval_batches) -> float:
         loss = torch.zeros((), device=self.device)
-        batches = (move_batch(batch, self.device) for batch in self.eval_batches)
+        batches = (move_batch(batch, self.device) for batch in eval_batches)
         count = torch.zeros((), device=self.device, dtype=torch.long)
         if self.parallel.pp is not None:
             # stage by stage; only the last stage has the loss
@@ -308,9 +346,6 @@ class Trainer:
             self.parallel.dp.reshard()
         if self.mesh.size(self.parallel.sync_axis) > 1:
             all_reduce(loss, self.mesh, self.parallel.sync_axis, "avg")
-        torch.set_rng_state(cpu_rng)
-        if cuda_rng is not None:
-            torch.cuda.set_rng_state(cuda_rng, self.device)
         return loss.item()
 
     @debug_time
@@ -375,6 +410,7 @@ class Trainer:
                     "step": step,
                     "config": self.config,
                     "wandb_id": self.wandb_run.id if self.wandb_run else None,
+                    "attempt": self.record.id if self.record else None,
                 },
                 step,
             )
@@ -446,9 +482,20 @@ class Trainer:
         """restore everything from a checkpoint; returns the step to start at."""
         step = self._resume_step()
         if step is None:
+            self._initialize_weights()
             return 0
 
         state = self.checkpointer.load_trainer(step)
+        self.parent_checkpoint = {
+            "path": self.checkpointer_path, "step": step, "attempt": state.get("attempt"),
+        }
+        saved_scheduler = state["config"]["optimizer"]["scheduler"]["type"]
+        current_scheduler = self.config["optimizer"]["scheduler"]["type"]
+        if self.resume_scheduler and saved_scheduler != current_scheduler:
+            raise ValueError(
+                f"cannot resume {saved_scheduler} scheduler state into {current_scheduler}; "
+                "set checkpointing.resume_scheduler=false for an intentional schedule change"
+            )
         # model/optimizer state reshards onto any mesh. the dataloader files
         # are one per dp coordinate, so they need the same number of data
         # ranks (the other axes can change: fsdp <-> ddp, adding tp or cp)
@@ -496,6 +543,57 @@ class Trainer:
         # .get: older checkpoints have no wandb_id
         self.resume_wandb_id = state.get("wandb_id")
         return state["step"]
+
+    def _initialize_weights(self) -> None:
+        """A new experiment: load weights without optimizer, schedule or stream state."""
+        init = self.config["init_from"]
+        if init["checkpoint"]:
+            path = os.path.abspath(os.path.expanduser(init["checkpoint"]))
+            if path == os.path.abspath(self.checkpointer_path):
+                raise ValueError("init_from.checkpoint must use a different destination run")
+            if not os.path.isdir(path):
+                raise ValueError(f"init_from.checkpoint does not exist: {path}")
+            source = Checkpointer(path)
+            step = source.latest() if init["step"] is None else source.valid_step(init["step"])
+            if step is None:
+                raise ValueError(f"no complete initialization checkpoint in {path}")
+            source.load_model(
+                self.model, step, self._shard_layout(),
+                parts=source.parts_for(step, self.parallel.pp_size),
+            )
+            self.parent_checkpoint = {"kind": "weights", "path": path, "step": step}
+        elif init["hf"]:
+            from torchure.models.hf_import import (
+                IMPORTERS, hf_weight_key, load_hf_weights, open_repo, read_tensors,
+            )
+            import json
+            import inspect
+            from torchure.models.builder import MODEL_REGISTRY
+
+            reader = open_repo(init["hf"])
+            model_name = self.config["model"]["name"]
+            config_of, _ = IMPORTERS[model_name]
+            hf_config = config_of(json.loads(reader.read("config.json")))
+            effective = inspect.signature(MODEL_REGISTRY[model_name]).bind(
+                **self.config["model"]["config"]
+            )
+            effective.apply_defaults()
+            # Shapes alone do not detect a different norm epsilon or attention layout.
+            for key, value in hf_config.items():
+                requested = effective.arguments.get(key)
+                if requested is not None and requested != value:
+                    raise ValueError(f"init_from.hf {key}={value}, model requests {requested}")
+            params = dict(self.model.named_parameters())
+            load_hf_weights(
+                self.model, init["hf"], model_name,
+                tensors=read_tensors(
+                    reader, include=lambda name: hf_weight_key(name, model_name, params) in params,
+                ),
+                layout=self._shard_layout(),
+            )
+            self.parent_checkpoint = {
+                "kind": "hf", "path": init["hf"], "revision": getattr(reader, "revision", None),
+            }
 
     def _resume_optimizer(self, step: int, layout: ShardLayout, parts: list[str] | None = None) -> None:
         """
@@ -708,11 +806,18 @@ class Trainer:
                 stop = self._stop_requested()
             if self.eval_every and (done % self.eval_every == 0 or done == end):
                 eval_start = time.perf_counter()
-                val_loss = self.evaluate()
+                eval_metrics = {}
+                for name, batches in self.eval_sets.items():
+                    val_loss = self.evaluate(batches)
+                    key = f"eval/{name}/loss" if self.config["eval"]["sources"] else "eval/loss"
+                    eval_metrics[key] = val_loss
+                    if self.rank == 0:
+                        print(f"eval step={done} || val_loss={val_loss:.4f} || source={name}")
                 if self.rank == 0:
-                    print(f"eval step={done} || val_loss={val_loss:.4f}")
+                    if self.record is not None:
+                        self.record.log("eval", done, eval_metrics)
                     if self.wandb_run is not None:
-                        self.wandb_run.log({"eval/loss": val_loss}, step=done)
+                        self.wandb_run.log(eval_metrics, step=done)
                 # not training time: keep it out of the window's step time
                 t0 += time.perf_counter() - eval_start
             if save or log or stop:
@@ -783,10 +888,18 @@ class Trainer:
             f"{tokens / sum(t for _, t in steady):.0f}"
         )
 
-    def train(self) -> None:
+    def train(self, max_steps: int | None = None) -> None:
+        if max_steps is not None and max_steps < 1:
+            raise ValueError("max_steps must be positive")
+        end = self.num_train_steps if max_steps is None else min(
+            self.num_train_steps, self.start_step + max_steps
+        )
         signal.signal(signal.SIGTERM, self._on_sigterm)
         try:
-            self._run_steps(self.start_step, self.num_train_steps, checkpoint=True)
+            windows = self._run_steps(self.start_step, end, checkpoint=True)
+            self.checkpointer.wait()
+            if self.record is not None:
+                self.record.log("end", windows[-1][0] if windows else self.start_step, {})
         finally:
             # nothing checks the flag after the loop, so SIGTERM kills again
             signal.signal(signal.SIGTERM, signal.SIG_DFL)

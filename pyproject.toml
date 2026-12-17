@@ -35,6 +35,8 @@ torch = { index = "pytorch-cu132" }
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.16"]
+export = ["safetensors>=0.4"]
+eval = ["lm-eval[hf]>=0.4.13"]
 # image-caption sources (a vlm's data): jpeg/png decoding
 vision = ["pillow"]
 # transformers is only the reference for tests/hf_import.py

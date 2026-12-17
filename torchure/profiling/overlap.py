@@ -149,7 +149,7 @@ def capture(args: argparse.Namespace) -> None:
     os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
 
     torch.cuda.set_device(local_rank)
-    dist.init_process_group(timeout=timedelta(minutes=10))
+    dist.init_process_group("nccl", timeout=timedelta(minutes=10))
     try:
         trainer = Trainer(args.config, rank=rank, local_rank=local_rank, world_size=world_size)
         for _ in range(args.warmup):

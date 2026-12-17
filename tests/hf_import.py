@@ -21,9 +21,14 @@ from unittest.mock import Mock
 
 import torch
 from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+from tokenizers import Tokenizer, models
 
 from torchure.models.hf_import import from_hf, open_repo, read_header, read_tensors, weight_files
+from torchure.models.hf_import import load_hf_weights
+from torchure.checkpoint.layout import ShardLayout
+from torchure.inference.hf_export import export_hf
+from torchure.models.hf_import import hf_model_config
 
 TINY = Qwen3Config(
     vocab_size=512, hidden_size=64, intermediate_size=160, num_hidden_layers=3,
@@ -115,6 +120,77 @@ def test_selective_reads():
         assert dict(read_tensors(local, include=lambda k: k != "unused")).keys() == weights.keys()
 
 
+def test_sharded_initialization():
+    torch.manual_seed(42)
+    reference = Qwen3ForCausalLM(TINY)
+    with tempfile.TemporaryDirectory() as path:
+        reference.save_pretrained(path)
+        full = dict(from_hf(path).named_parameters())
+        for rank in range(3):
+            model = from_hf(path)
+            shapes, splits = {}, {}
+            for param in model.parameters():
+                shapes[id(param)] = tuple(param.shape)
+                splits[id(param)] = ((0, 0),)
+                size = (param.shape[0] + 2) // 3
+                param.data = torch.empty((size, *param.shape[1:]))
+            layout = ShardLayout((3,), (rank,), splits, shapes)
+            load_hf_weights(model, path, layout=layout)
+            for name, param in model.named_parameters():
+                start = rank * param.shape[0]
+                expected = torch.zeros_like(param)
+                part = full[name][start:start + param.shape[0]]
+                expected[:len(part)] = part
+                torch.testing.assert_close(param, expected, atol=0, rtol=0)
+        # A final pipeline stage owns lm_head but not token_emb. HF only
+        # stores the embedding copy of this tied parameter.
+        stage = from_hf(path)
+        stage.token_emb = torch.nn.Identity()
+        stage.blocks[0] = torch.nn.Identity()
+        with torch.no_grad():
+            for param in stage.parameters():
+                param.zero_()
+        load_hf_weights(stage, path)
+        for name, param in stage.named_parameters():
+            key = "token_emb.weight" if name == "lm_head.weight" else name
+            torch.testing.assert_close(param, full[key], atol=0, rtol=0)
+    print("local HF initialization: uneven shards and padding match full weights")
+
+
+def test_export():
+    with tempfile.TemporaryDirectory() as path:
+        reference = Qwen3ForCausalLM(TINY).eval()
+        reference.save_pretrained(path)
+        model = from_hf(path).eval()
+        tok = Tokenizer(models.WordLevel(
+            {"[UNK]": 0, "<|endoftext|>": 1, "<|fim_pad|>": 2}, unk_token="[UNK]",
+        ))
+        config = {
+            "model": {"name": "qwen3_dense", "config": hf_model_config(path)},
+            "data": {"eos_token": "<|endoftext|>", "pad_token": "<|fim_pad|>"},
+        }
+        destination = str(Path(path) / "export")
+        export_hf(model, config, tok, destination)
+        restored = AutoModelForCausalLM.from_pretrained(destination).float().eval()
+        ids = torch.randint(0, TINY.vocab_size, (2, 13))
+        with torch.no_grad():
+            torch.testing.assert_close(
+                restored(ids).logits, reference(ids).logits, atol=1e-5, rtol=1e-5,
+            )
+        assert Tokenizer.from_file(str(Path(destination) / "tokenizer.json")).to_str() == tok.to_str()
+        tokenizer = AutoTokenizer.from_pretrained(destination)
+        assert tokenizer.apply_chat_template(
+            [{"role": "user", "content": "hello"}], tokenize=False, add_generation_prompt=True,
+        ) == "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        try:
+            export_hf(model, config, tok, destination)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("export overwrote an existing directory")
+    print("HF export: transformers logits match, tokenizer preserved, overwrite rejected")
+
+
 def test_hub(repo: str, device: str, *, stream: bool = False):
     name, _, revision = repo.removeprefix("hf://").partition("@")
     reference = AutoModelForCausalLM.from_pretrained(name, revision=revision or "main")
@@ -130,6 +206,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     test_selective_reads()
     test_local()
+    test_sharded_initialization()
+    test_export()
     if args.repo != "none":
         test_hub(args.repo, args.device, stream=args.stream)
     print("all hf import tests passed")

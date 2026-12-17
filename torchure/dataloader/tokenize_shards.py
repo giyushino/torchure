@@ -28,7 +28,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from tokenizers import Tokenizer
+from torchure.utils import load_tokenizer
 
 from torchure.dataloader.shards import write_index
 from torchure.dataloader.sources import RawSource, RowConfig, open_source
@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    tokenizer = Tokenizer.from_pretrained(args.tokenizer)
+    tokenizer = load_tokenizer(args.tokenizer)
     eos_id = tokenizer.token_to_id(args.eos_token)
     assert eos_id is not None, f"{args.eos_token!r} not in {args.tokenizer}"
     max_tokens = None if args.max_tokens is None else int(args.max_tokens)

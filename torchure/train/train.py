@@ -52,7 +52,14 @@ def parse_args() -> argparse.Namespace:
              "by hand with RANK=i LOCAL_RANK=0 WORLD_SIZE=n",
     )
     parser.add_argument("--flex-cp", action="store_true", help="use compiled FlexAttention for CUDA ring blocks")
-    return parser.parse_args()
+    parser.add_argument(
+        "--stop-after", type=int,
+        help="train at most this many additional steps, checkpoint, and exit; keep the full LR schedule",
+    )
+    args = parser.parse_args()
+    if args.stop_after is not None and (args.stop_after < 1 or args.steps is not None):
+        parser.error("--stop-after must be positive and cannot be combined with --steps")
+    return args
 
 
 def main() -> None:
@@ -89,15 +96,12 @@ def main() -> None:
             local_rank=local_rank,
             world_size=world_size,
             benchmark=args.steps is not None,
+            flex_cp=args.flex_cp,
         )
-        if args.flex_cp:
-            if trainer.parallel.cp is None or not trainer.on_cuda:
-                raise ValueError("--flex-cp requires CUDA and mesh.cp > 1")
-            trainer.parallel.cp.flex = True
         if args.steps is not None:
             trainer.train_n_step_test(args.steps, args.warmup_steps)
         else:
-            trainer.train()
+            trainer.train(max_steps=args.stop_after)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

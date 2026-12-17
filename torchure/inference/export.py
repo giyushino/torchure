@@ -19,7 +19,7 @@ import torch
 from torchure.checkpoint.checkpointer import Checkpointer
 from torchure.config import load_config
 from torchure.models.builder import build_model
-from torchure.utils import checkpoint_dir
+from torchure.utils import checkpoint_dir, load_tokenizer
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,6 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True)
     parser.add_argument("--step", type=int, default=None, help="default: the latest complete step")
     parser.add_argument("--out", required=True, help="path of the state_dict file to write")
+    parser.add_argument("--format", choices=("torch", "hf"), default="torch")
     return parser.parse_args()
 
 
@@ -42,7 +43,11 @@ def main() -> None:
     )
     model = build_model(config["model"]["name"], config["model"]["config"])
     checkpointer.load_model(model, step)
-    torch.save(model.state_dict(), args.out)
+    if args.format == "hf":
+        from torchure.inference.hf_export import export_hf
+        export_hf(model, config, load_tokenizer(config["data"]["tokenizer"]), args.out)
+    else:
+        torch.save(model.state_dict(), args.out)
     params = sum(p.numel() for p in model.parameters())
     print(f"step {step}: {params / 1e9:.2f}B params -> {args.out}")
 

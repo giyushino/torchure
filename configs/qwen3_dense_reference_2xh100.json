@@ -1,0 +1,37 @@
+{
+  "base": "qwen3_dense_climbmix.json",
+  "run_name": "qwen3_dense_reference_10bt",
+  "mesh": {"dp": 2},
+  "log_every": 10,
+  "optimizer": {
+    "scheduler": {"total_steps": 38147, "warmup_ratio": 0.002, "decay_ratio": 0.1}
+  },
+  "data": {
+    "source": {
+      "path": "hf://datasets/OptimalScale/ClimbMix@6d467b96d8f26cbe7465e2d70e36191aa75867ac",
+      "files": "part_[0-8]*.jsonl"
+    },
+    "tokenizer": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
+    "global_batch_size": 64,
+    "micro_batch_size": 8,
+    "seq_len": 4096
+  },
+  "eval": {
+    "every": 200,
+    "batches": 8,
+    "sources": {
+      "climbmix": {
+        "path": "hf://datasets/OptimalScale/ClimbMix@6d467b96d8f26cbe7465e2d70e36191aa75867ac/part_99.jsonl"
+      },
+      "fineweb_edu": {
+        "path": "hf://datasets/HuggingFaceFW/fineweb-edu@87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/10BT/013_00000.parquet",
+        "window_blocks": 1
+      }
+    }
+  },
+  "checkpointing": {
+    "save_steps": 200,
+    "keep_last_n": 2,
+    "resume": "auto"
+  }
+}

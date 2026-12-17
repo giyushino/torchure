@@ -104,7 +104,8 @@ Each run is described by one JSON file. A few things to know:
 
 - **Configs inherit.** `"base": "other.json"` starts from another config and
   overrides parts of it, so most files in `configs/` only list what differs
-  from `qwen3_dense_climbmix.json`.
+  from `qwen3_dense_climbmix.json`. Changing `model.name` replaces the model
+  block; supply that architecture's complete constructor options.
 - **Configs are validated.** Every config is checked against the schema in
   `torchure/config.py` before anything is built. Unknown keys are errors, and
   optional keys get their defaults there.
@@ -159,6 +160,108 @@ Starting points:
 | `looped_qwen3_climbmix.json` | experimental: looped transformer |
 | `qwen3_vl_coco.json` | experimental: Qwen3 + SigLIP VLM on COCO captions (needs `uv sync --extra vision`) |
 | `qwen3_dit_coco.json` | experimental: text-to-image diffusion transformer (flow matching, 64x64 pixels) on COCO captions, sampled with `torchure.inference.image_generate` (needs `uv sync --extra vision`) |
+
+## Training experiments
+
+For the ongoing reference-training experiments, see
+[`notes/NEXT_PHASE.md`](notes/NEXT_PHASE.md). The two-H100 starting configs
+are `qwen3_dense_reference_2xh100.json` and
+`looped_qwen3_reference_2xh100.json`: the same pinned tokenizer, data,
+batch size and 28 layer applications per token. The looped model shares
+its middle layers. These are experimental recipes; a quality comparison
+requires completed runs.
+
+### Run records and evaluation
+
+Each training launch writes `attempts/<id>/manifest.json` and `metrics.jsonl`
+under its run directory, independently of wandb. The manifest records the
+resolved config, code identity, tokenizer hash, source manifests, parent
+checkpoint and execution options. JSONL metrics include elapsed wall time
+from initialization, so end-to-end cost can be distinguished from the
+training throughput printed between logging points. `train/tokens` counts
+sequence positions, including padding in padded datasets.
+
+Use `--stop-after` for a bounded pilot that saves a checkpoint and retains
+the full configured learning-rate schedule:
+
+```bash
+CUDA_VISIBLE_DEVICES=2,3 uv run torchrun --standalone --nproc-per-node 2 \
+    -m torchure.train.train --config configs/qwen3_dense_reference_2xh100.json \
+    --stop-after 400
+```
+
+The reference config uses `resume: "auto"`; the next launch continues
+from its latest complete checkpoint. This differs from `--steps`, which
+is a benchmark without checkpoints. `cp.flex: true` records the fused
+context-parallel kernel choice in the config; `--flex-cp` remains an alias.
+
+`eval.sources` maps names to held-out sources, for example
+`{"web": "data/validation/web.jsonl", "code": "data/validation/code.jsonl"}`.
+Each gets its own `eval/<name>/loss`; `eval.batches` applies to each source.
+Existing `eval.source` configs still work. For standalone perplexity on a
+named source, add `--source web` to `torchure.inference.eval_ppl`.
+
+Hub datasets accept `hf://datasets/org/name@revision[/path]` and moving
+revisions are resolved before opening files. Tokenizers accept
+`org/name@revision`. Loader checkpoints validate tokenizer contents,
+retained-source identity, block partitioning and shuffle-window geometry.
+Legacy checkpoints load with a warning because they lack this metadata.
+Local identity uses file size and modification time; arbitrary HTTP
+sources need immutable URLs/manifests. This does not hash every corpus byte.
+
+### Pretrained initialization and SFT
+
+`init_from` loads weights into a new experiment with a fresh optimizer,
+schedule and data stream:
+
+```json
+{"init_from": {"hf": "hf://Qwen/Qwen3-0.6B@revision"}}
+```
+
+Or use `{"init_from": {"checkpoint": "/path/to/previous/run", "step": 400}}`.
+Omit `step` to use the latest complete checkpoint. Weights load into the
+current mesh; an existing resumable checkpoint takes precedence when
+`resume: "auto"` is set. HF initialization currently supports Qwen3.
+Its model dimensions must match the imported weights; for Qwen3-0.6B,
+set `ffn_dim: 3072`. Changing scheduler class on resume requires
+`checkpointing.resume_scheduler: false`.
+
+`configs/qwen3_sft.json` expects your own `data/sft/train.jsonl` and
+`data/sft/validation.jsonl`. A source with `"messages_field": "messages"`
+reads ChatML conversations from JSONL or Parquet:
+
+```json
+{"messages": [{"role": "user", "content": "What is 2 + 2?"}, {"role": "assistant", "content": "4."}]}
+```
+
+Assistant content and end-of-turn markers are supervised; other turns,
+headers, conversation separators and padding have ignored labels.
+Conversations are packed, separated by `data.eos_token`; the SFT config
+enables document masking. This formatter supports text system/user/assistant
+messages and requires ChatML special tokens in the tokenizer.
+
+Export causal Qwen3 checkpoints as a portable HF directory:
+
+```bash
+uv sync --extra export
+uv run --extra export -m torchure.inference.export --config configs/qwen3_sft.json \
+    --step 1000 --format hf --out exported/qwen3_sft
+```
+
+The output includes safetensors weights, model config, tokenizer and a
+ChatML template. The destination must be new. The existing plain-state-dict
+export remains available. For downstream tasks, install the optional
+evaluation extra and run the adapter:
+
+```bash
+uv sync --extra eval
+uv run --extra eval -m torchure.inference.eval_tasks --model exported/qwen3_sft \
+    --tasks hellaswag,piqa,arc_easy --out results.json
+```
+
+The evaluator is independent of the training dependencies. Its task suite
+is not run by the CPU CI workflow. `--limit 4 --device cpu --batch-size 1`
+runs a small integration check; limited results are not benchmark scores.
 
 ## Performance
 

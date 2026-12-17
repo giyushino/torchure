@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from email.message import Message
 
 import numpy as np
 
@@ -45,8 +46,9 @@ def resolve(location: str) -> str:
         assert len(parts) >= 3 and parts[0] == "datasets", (
             f"{location!r}: expected hf://datasets/<org>/<name>[/<subdir>]"
         )
-        repo, subdir = "/".join(parts[1:3]), "/".join(parts[3:])
-        url = f"https://huggingface.co/datasets/{repo}/resolve/main"
+        name, _, revision = parts[2].partition("@")
+        repo, subdir = f"{parts[1]}/{name}", "/".join(parts[3:])
+        url = f"https://huggingface.co/datasets/{repo}/resolve/{revision or 'main'}"
         return f"{url}/{subdir}".rstrip("/")
     return location.rstrip("/")
 
@@ -214,7 +216,7 @@ class Reader:
             # exponential backoff with jitter, capped at a minute
             time.sleep(min(60.0, 0.5 * 2**(attempt - 1)) * (0.5 + random.random()))
 
-    def get(self, url: str, headers: dict | None = None) -> tuple[bytes, dict]:
+    def get(self, url: str, headers: dict | None = None) -> tuple[bytes, Message]:
         """(body, response headers) of a GET, with retries. 404 -> FileNotFoundError."""
         headers = self.headers | (headers or {})
         for attempt in range(self.retries + 1):
@@ -229,7 +231,9 @@ class Reader:
                     length = response.headers.get("Content-Length")
                     if length is not None and len(data) != int(length):
                         raise urllib.error.URLError(f"short body: {len(data)} of {length} bytes")
-                    return data, dict(response.headers)
+                    # HTTP names are case-insensitive. Converting to dict loses
+                    # that contract (Hub/CDN responses often use lowercase).
+                    return data, response.headers
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     raise FileNotFoundError(f"{url}: http 404") from e

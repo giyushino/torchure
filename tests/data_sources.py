@@ -31,7 +31,10 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.sources import RowConfig, Vision, open_source
 
-SPECIALS = ["<|endoftext|>", "<|fim_pad|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+SPECIALS = [
+    "<|endoftext|>", "<|fim_pad|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
+    "<|im_start|>", "<|im_end|>",
+]
 BLOCK_MB = 4096 / 2**20  # the jsonl minimum
 
 
@@ -127,6 +130,39 @@ def test_jsonl_blocks(root: str, docs: dict) -> None:
     one = open_source(f"{root}/jsonl/2.jsonl", rows_cfg(), BLOCK_MB, 1)
     assert all_texts(one) == docs["jsonl"][400:403]
     print("ok  jsonl: byte-range blocks own each line exactly once, any block size")
+
+
+def test_conversations(root: str) -> None:
+    messages = [
+        {"role": "system", "content": "f0"},
+        {"role": "user", "content": "f1"},
+        {"role": "assistant", "content": "d42 é d43"},
+        {"role": "user", "content": "f2"},
+        {"role": "assistant", "content": "d44"},
+    ]
+    path = f"{root}/chat.jsonl"
+    with open(path, "w") as f:
+        f.write(json.dumps({"messages": messages}) + "\n")
+        f.write(json.dumps({"messages": messages}) + "\n")
+    src = open_source({"path": path, "messages_field": "messages"}, rows_cfg(16), 16, 1)
+    batch = src.fetch(src.blocks[0])
+    ids, labels = batch["input_ids"].flatten(), batch["labels"].flatten()
+    expected = TOK.encode("".join(
+        f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages
+    ), add_special_tokens=False).ids + [EOS]
+    assert ids[:2 * len(expected)].tolist() == expected * 2
+    end = TOK.token_to_id("<|im_end|>")
+    assert labels[labels != -100].tolist() == [
+        TOK.token_to_id("d42"), TOK.token_to_id("é"), TOK.token_to_id("d43"),
+        end, TOK.token_to_id("d44"), end,
+    ] * 2
+    assert (labels[ids == PAD] == -100).all() and (labels[ids == EOS] == -100).all()
+    # Parquet nested message columns must have the same interpretation.
+    parquet = f"{root}/chat.parquet"
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}] * 2), parquet)
+    other = open_source({"path": parquet, "messages_field": "messages"}, rows_cfg(16), 16, 1)
+    assert all(np.array_equal(batch[k], other.fetch(other.blocks[0])[k]) for k in batch)
+    print("ok  SFT: exact ChatML tokens, assistant-only labels, conversation boundaries and padding")
 
 
 def test_compressed(root: str, docs: dict) -> None:
@@ -366,7 +402,7 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
             lo, hi = int(lo), min(int(hi) if hi else len(data) - 1, len(data) - 1)
             body = data[lo:hi + 1]
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+            self.send_header("content-range", f"bytes {lo}-{hi}/{len(data)}")
         else:
             body = data
             self.send_response(200)
@@ -415,6 +451,7 @@ def main() -> None:
         test_compressed(root, docs)
         test_parquet(root, docs)
         test_pack(root)
+        test_conversations(root)
         test_captions(root)
         test_mix_resume(root)
         test_workers(root)

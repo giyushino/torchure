@@ -50,11 +50,13 @@ text sources and IMAGE_WORKERS for image sources. either way a block is fetched 
 """
 
 import importlib.util
+import hashlib
 import json
 import multiprocessing
 import os
 import signal
 import types
+import warnings
 import zlib
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
@@ -62,7 +64,7 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 import torch
 
-from torchure.dataloader.sources import RowConfig, Vision, open_source
+from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
 
 
 # worker processes for image sources when `data.workers` is left unset
@@ -145,6 +147,7 @@ class SourceStream:
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.window_blocks = window_blocks
+        self.manifest = source_manifest(source)
         self.prefetch_windows = prefetch_windows
         # block -> future of source.fetch(block), on a thread or a worker process
         self.submit = submit
@@ -234,9 +237,29 @@ class SourceStream:
         return row
 
     def state_dict(self) -> dict:
-        return {"epoch": self.epoch, "window": self.window, "pos": self.pos}
+        return {
+            "epoch": self.epoch, "window": self.window, "pos": self.pos,
+            "replay": {
+                "version": 1, "window_blocks": self.window_blocks,
+                "fingerprint": self.manifest["fingerprint"],
+            },
+        }
+
+    def validate_state(self, state: dict) -> None:
+        replay = state.get("replay")
+        if replay is None:
+            return  # Legacy checkpoints did not record source identity.
+        expected = self.state_dict()["replay"]
+        if replay != expected:
+            changed = [k for k in expected if replay.get(k) != expected[k]]
+            raise ValueError(
+                f"{self.source.location}: exact replay changed {', '.join(changed)}; "
+                "restore the original data and geometry, or explicitly set "
+                "checkpointing.resume_dataloader=false to start a new data pass"
+            )
 
     def load_state_dict(self, state: dict) -> None:
+        self.validate_state(state)
         self._blocks.clear()
         for futures in self._pending.values():
             for f in futures:
@@ -339,6 +362,9 @@ class MixtureLoader:
             self.mix.SOURCES.values(),
         )
         self.sources = dict(zip(self.names, opened, strict=True))
+        self.tokenizer_fingerprint = (
+            hashlib.sha256(tokenizer.to_str().encode()).hexdigest() if tokenizer else None
+        )
         eos = {src.eos_id for src in self.sources.values()}
         assert len(eos) == 1, f"sources disagree on eos_id: {eos}"
         self.eos_id = eos.pop()
@@ -468,6 +494,8 @@ class MixtureLoader:
         # credit carried into `step`: mid-step it's already planned
         credit = self._labels_credit if step == self._labels_step else self._credit
         return {
+            "version": 1,
+            "tokenizer_fingerprint": self.tokenizer_fingerprint,
             "micro_index": self.micro_index,
             "seed": self.seed,
             "credit": dict(zip(self.names, credit.tolist(), strict=True)),
@@ -477,10 +505,28 @@ class MixtureLoader:
         }
 
     def load_state_dict(self, state: dict) -> None:
+        if state.get("version", 0) not in (0, 1):
+            raise ValueError(f"unsupported loader state version {state['version']}")
         for key, value in self._shape().items():
             assert state[key] == value, (
                 f"mixture state has {key}={state[key]}, this run has {value}"
             )
+        if state.get("version") == 1:
+            if state.get("tokenizer_fingerprint") != self.tokenizer_fingerprint:
+                raise ValueError("tokenizer contents changed since the loader checkpoint")
+        else:
+            warnings.warn(
+                "legacy loader checkpoint has no source identity checks; exact replay "
+                "requires unchanged tokenizer, source contents and block/window geometry",
+                stacklevel=2,
+            )
+        # Validate all retained streams before restoring any cursor or seed.
+        for name, stream in self.streams.items():
+            if name in state["streams"]:
+                saved = state["streams"][name]
+                if state.get("version") == 1 and not isinstance(saved.get("replay"), dict):
+                    raise ValueError(f"versioned loader source {name!r} is missing replay metadata")
+                stream.validate_state(saved)
         self.mix_changed = state["mix_text"] != self.mix_text
         if self.mix_changed:
             print(f"note: data.{'mix' if self.mix_path else 'source'} "

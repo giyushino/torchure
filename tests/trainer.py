@@ -62,6 +62,8 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
 
 from tokenizers import Tokenizer, models, pre_tokenizers
 
@@ -241,7 +243,7 @@ def write_inputs(tmp: str) -> dict:
 
 
 def run(
-    tmp: str, name: str, config: dict, world: int, port: int
+    tmp: str, name: str, config: dict, world: int, port: int, *, device: str = "cpu",
 ) -> tuple[dict[int, float], dict[int, float]]:
     """one training job of `world` ranks; ({step: loss}, {step: val loss}) as rank 0 logged them."""
     path = os.path.join(tmp, f"{name}.json")
@@ -251,13 +253,16 @@ def run(
         **os.environ, "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port),
         "WORLD_SIZE": str(world), "LOCAL_RANK": "0", "TOKENIZERS_PARALLELISM": "false",
         # cpu on a gpu box too: this test is about the fp32 cpu path
-        "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "") if device == "cuda" else "",
+        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
     }
-    cmd = [sys.executable, "-m", "torchure.train.train", "--config", path, "--backend", "gloo"]
+    cmd = [sys.executable, "-m", "torchure.train.train", "--config", path,
+           "--backend", "nccl" if device == "cuda" else "gloo"]
     logs = [os.path.join(tmp, f"{name}.rank{rank}.log") for rank in range(world)]
     procs = [
         subprocess.Popen(
-            cmd, env={**env, "RANK": str(rank)}, text=True,
+            cmd, env={**env, "RANK": str(rank), "LOCAL_RANK": str(rank) if device == "cuda" else "0"},
+            text=True,
             stdout=open(logs[rank], "w"), stderr=subprocess.STDOUT,
         )
         for rank in range(world)
@@ -421,7 +426,7 @@ def check(
         # its own step-4 checkpoint: onto the same stages, and onto no stages
         later = range(2 * SAVE + 1, STEPS + 1)
         for step in os.listdir(os.path.join(root, "run")):
-            if int(step) > 2 * SAVE:
+            if step.isdigit() and int(step) > 2 * SAVE:
                 shutil.rmtree(os.path.join(root, "run", step))
         back_root = os.path.join(tmp, f"{tag}_back")
         shutil.copytree(root, back_root)
@@ -447,19 +452,98 @@ def check(
     return detail
 
 
+def check_experiments(base: dict, tmp: str, port: int, device: str = "cpu") -> None:
+    """Named eval leaves training unchanged; launch records survive resume/forks."""
+    root = Path(tmp) / "experiments"
+    launch = partial(run, device=device)
+    config = {
+        **base, "mesh": {"dp": 2},
+        "checkpointing": {**base["checkpointing"], "dir": str(root)},
+    }
+    reference, evals = launch(tmp, "experiment_reference", config, 2, port)
+    named = {
+        **config, "run_name": "named",
+        "eval": {"every": EVAL_EVERY, "batches": base["eval"]["batches"],
+                 "sources": {"web": base["eval"]["source"], "code": base["eval"]["source"]}},
+    }
+    losses, named_evals = launch(tmp, "experiment_named", named, 2, port + 1)
+    assert worst(losses, reference, reference) <= TOL and worst(named_evals, evals, evals) <= TOL
+    attempts = list((root / "named" / "attempts").iterdir())
+    assert len(attempts) == 1
+    manifest = json.loads((attempts[0] / "manifest.json").read_text())
+    assert manifest["config"]["eval"]["sources"] == named["eval"]["sources"]
+    assert manifest["tokenizer_sha256"] and manifest["code"]["source_sha256"]
+    assert set(manifest["validation"]) == {"web", "code"}
+    metrics = [json.loads(line) for line in (attempts[0] / "metrics.jsonl").read_text().splitlines()]
+    assert len([m for m in metrics if m["event"] == "train"]) == STEPS
+    assert metrics[-1]["event"] == "end" and metrics[-1]["wall_seconds"] > 0
+    for item in (m for m in metrics if m["event"] == "eval"):
+        assert item["eval/web/loss"] == item["eval/code/loss"]
+    # Resume an older checkpoint in a fresh directory, as required by immutability.
+    resumed_root = root / "resumed"
+    resumed_root.mkdir()
+    shutil.copytree(root / "named" / str(RESUME), resumed_root / str(RESUME))
+    resumed, _ = launch(tmp, "experiment_resumed", {
+        **named, "run_name": "resumed",
+        "checkpointing": {**named["checkpointing"], "resume": RESUME},
+    }, 2, port + 2)
+    assert sorted(resumed) == list(range(RESUME + 1, STEPS + 1))
+    assert worst(resumed, reference, resumed) <= TOL
+    parent = json.loads(next((resumed_root / "attempts").glob("*/manifest.json")).read_text())["parent"]
+    assert parent["step"] == RESUME and parent["attempt"] == manifest["attempt"]
+    # A fork starts at step 0 with a fresh schedule, despite using trained weights.
+    fork, _ = launch(tmp, "experiment_fork", {
+        **config, "run_name": "fork",
+        "init_from": {"checkpoint": str(root / "run"), "step": STEPS},
+    }, 2, port + 3)
+    assert sorted(fork) == list(range(1, STEPS + 1)) and fork[1] < reference[1]
+    fork_record = json.loads(next((root / "fork" / "attempts").glob("*/manifest.json")).read_text())
+    assert fork_record["parent"]["kind"] == "weights"
+    # A scheduler object must never receive another class's state.
+    changed = {
+        **config, "run_name": "resumed",
+        "checkpointing": {**config["checkpointing"], "resume": RESUME},
+        "optimizer": {**config["optimizer"], "scheduler": {
+            "type": "cosine", "total_steps": STEPS, "warmup_ratio": 0.1, "min_lr_ratio": 0.1,
+        }},
+    }
+    try:
+        launch(tmp, "experiment_bad_scheduler", changed, 2, port + 4)
+    except AssertionError as e:
+        assert "cannot resume wsd scheduler state into cosine" in str(e), e
+    else:
+        raise AssertionError("accepted changed scheduler class")
+    print("[experiments] named eval, records, exact resume, weight initialization, scheduler guard PASS",
+          flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", help="run only scenarios whose name contains this")
     parser.add_argument("--keep", action="store_true", help="keep the temp dir (logs, checkpoints)")
+    parser.add_argument("--experiments-only", action="store_true", help="run experiment lifecycle checks")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--port-base", type=int, default=29700 + os.getpid() % 200,
+                        help="first rendezvous port, for concurrent test suites")
     args = parser.parse_args()
+    if args.device == "cuda" and not args.experiments_only:
+        parser.error("--device cuda currently requires --experiments-only")
+    if args.device == "cuda":
+        import torch
+        if not os.environ.get("CUDA_VISIBLE_DEVICES") or torch.cuda.device_count() < 2:
+            parser.error("select two idle GPUs with CUDA_VISIBLE_DEVICES")
     scenarios = [sc for sc in SCENARIOS if args.only is None or args.only in sc.name]
     assert scenarios, f"--only {args.only!r} matched no scenario"
 
     tmp = tempfile.mkdtemp(prefix="torchure_trainer_")
-    port = 29700 + os.getpid() % 200
+    port = args.port_base
     failed = []
     try:
         base = write_inputs(tmp)
+        check_experiments(base, tmp, port, args.device)
+        port += 8
+        if args.experiments_only:
+            return
         # (losses, val losses, checkpoint dir) of the ddp reference, per
         # (model, doc_mask)
         references = {}

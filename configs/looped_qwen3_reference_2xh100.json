@@ -1,0 +1,18 @@
+{
+  "base": "qwen3_dense_reference_2xh100.json",
+  "run_name": "looped_qwen3_reference_10bt",
+  "model": {
+    "name": "looped_qwen3",
+    "config": {
+      "prelude_layers": 2,
+      "core_layers": 4,
+      "num_loops": 6,
+      "coda_layers": 2,
+      "num_heads": 16,
+      "num_kv_heads": 8,
+      "emb_dim": 1024,
+      "head_dim": 128,
+      "vocab_size": 151936
+    }
+  }
+}

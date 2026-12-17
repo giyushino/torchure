@@ -1,5 +1,9 @@
 # roadmap
 
+**December 16 continuation:** the implementation and experiment milestones
+following this original roadmap are in [NEXT_PHASE.md](NEXT_PHASE.md).
+The dated status blocks below are historical.
+
 where torchure is going: a pure-pytorch training stack that composes every
 major parallelism (DP/DDP, FSDP2, TP/SP, CP, EP, PP) over a named device mesh,
 and trains multiple model families (dense AR, MoE, masked-diffusion LMs)

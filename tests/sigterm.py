@@ -144,7 +144,8 @@ def main() -> None:
         saved = sorted(os.listdir(os.path.join(ckpt, str(stopped), "published")))
         done = [f".done{rank}of{WORLD}" for rank in range(WORLD)]
         assert all(marker in saved for marker in done), f"checkpoint {stopped} is incomplete: {saved}"
-        assert os.listdir(ckpt) == [str(stopped)], f"unexpected checkpoints {os.listdir(ckpt)}"
+        checkpoints = [entry for entry in os.listdir(ckpt) if entry.isdigit()]
+        assert checkpoints == [str(stopped)], f"unexpected checkpoints {checkpoints}"
         print(f"[sigterm to rank 1 -> every rank checkpoints step {stopped} and exits 0] PASS")
 
         second, _ = run(config, port + 2)

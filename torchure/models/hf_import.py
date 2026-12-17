@@ -42,6 +42,7 @@ from huggingface_hub.utils import build_hf_headers
 from torch import nn
 
 from torchure.core.meta import materialize
+from torchure.checkpoint.layout import ShardLayout, read_tensor
 from torchure.dataloader.shards import Reader
 
 DTYPES = {
@@ -235,6 +236,14 @@ def qwen3_key(name: str) -> str | None:
 IMPORTERS = {"qwen3_dense": (qwen3_config, qwen3_key)}
 
 
+def hf_weight_key(name: str, model_name: str, params: dict) -> str | None:
+    """Resolve tied embeddings on a pipeline stage that holds only the head."""
+    key = IMPORTERS[model_name][1](name)
+    if key == "token_emb.weight" and key not in params and "lm_head.weight" in params:
+        return "lm_head.weight"
+    return key
+
+
 def hf_model_config(location: str, model_name: str = "qwen3_dense") -> dict:
     return IMPORTERS[model_name][0](json.loads(open_repo(location).read("config.json")))
 
@@ -246,26 +255,36 @@ def _model_tensors(reader: Reader, model_name: str):
 
 @torch.no_grad()
 def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_dense",
-                    tensors=None, *, stream: bool = False) -> None:
+                    tensors=None, *, stream: bool = False,
+                    layout: ShardLayout | None = None) -> None:
     """
     copy the repo's weights into `model` (already built, any float dtype).
     every parameter must be filled exactly once, with the stored shape.
     `tensors`: a read_tensors() of the location that is already running.
     """
-    key_of = IMPORTERS[model_name][1]
     params = dict(model.named_parameters())  # a tied weight appears once
+    def key_of(name):
+        return hf_weight_key(name, model_name, params)
+
     missing = set(params)
+    layout = layout or ShardLayout()
     if tensors is None:
-        tensors = _model_tensors(open_repo(location, stream=stream), model_name)
+        tensors = read_tensors(
+            open_repo(location, stream=stream), include=lambda name: key_of(name) in params
+        )
     for name, tensor in tensors:
         key = key_of(name)
         if key is None:
             continue
         assert key in missing, f"{name!r} -> {key!r}: not a parameter, or loaded twice"
         param = params[key]
-        assert param.shape == tensor.shape, (
-            f"{name!r}: shape {tuple(tensor.shape)}, the model's {key!r} is {tuple(param.shape)}"
+        shape = layout.shapes.get(id(param), tuple(param.shape))
+        assert shape == tuple(tensor.shape), (
+            f"{name!r}: shape {tuple(tensor.shape)}, the model's {key!r} needs {shape}"
         )
+        cuts = layout.splits.get(id(param), ())
+        if cuts:
+            tensor = read_tensor([tensor], lambda t: t, shape, (), (), cuts, layout)
         param.copy_(tensor)
         missing.remove(key)
     assert not missing, f"{location}: no weights for {sorted(missing)}"

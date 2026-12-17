@@ -14,11 +14,15 @@ def debug_time(func):
 
 
 def load_tokenizer(name: str):
-    """`data.tokenizer`: a hub repo id, or the path of a local tokenizer.json."""
+    """`data.tokenizer`: a hub repo[@revision], or a local tokenizer.json."""
     from tokenizers import Tokenizer
 
     if os.path.isfile(name):
         return Tokenizer.from_file(name)
+    if "@" in name:
+        from huggingface_hub import hf_hub_download
+        repo, revision = name.rsplit("@", 1)
+        return Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json", revision=revision))
     return Tokenizer.from_pretrained(name)
 
 

@@ -9,6 +9,7 @@ position), so a row's first token says exactly which row it is.
     uv run tests/mixture_loader.py
 """
 
+import copy
 import functools
 import http.server
 import io
@@ -16,6 +17,7 @@ import json
 import os
 import tempfile
 import threading
+import warnings
 
 import numpy as np
 import torch
@@ -207,6 +209,70 @@ def test_resume(mix: str, total: int = 90) -> None:
     print("ok  resume: identical batches resuming mid-step, at a boundary, after an epoch wrap")
 
 
+def test_replay_identity(tmp: str) -> None:
+    path = f"{tmp}/replay"
+    make_source(path, 4, [SEQ_LEN * 300])
+    cfg = data_cfg(None, source=path)
+    a = MixtureLoader(cfg, 0, 1, 20)
+    next(a)
+    state = roundtrip(a.state_dict())
+    expected = run(a, 4)
+    a.close()
+    for override in (
+        {"window_blocks": 3},
+        {"block_mb": BLOCK_MB * 2},
+        {"source": {"path": path, "window_blocks": 3}},
+    ):
+        b = MixtureLoader(cfg | override, 0, 1, 20)
+        try:
+            b.load_state_dict(state)
+        except ValueError as e:
+            assert "exact replay changed" in str(e), e
+            assert b.micro_index == 0, "validation must precede cursor restoration"
+        else:
+            raise AssertionError(f"accepted changed geometry: {override}")
+        finally:
+            b.close()
+    damaged = copy.deepcopy(state)
+    damaged["streams"]["data"].pop("replay")
+    b = MixtureLoader(cfg, 0, 1, 20)
+    try:
+        b.load_state_dict(damaged)
+    except ValueError as e:
+        assert "missing replay metadata" in str(e)
+    else:
+        raise AssertionError("accepted a versioned state without replay identity")
+    finally:
+        b.close()
+    legacy = copy.deepcopy(state)
+    legacy.pop("version")
+    legacy.pop("tokenizer_fingerprint")
+    for stream in legacy["streams"].values():
+        stream.pop("replay")
+    b = MixtureLoader(cfg, 0, 1, 20)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        b.load_state_dict(legacy)
+    assert any("legacy loader" in str(w.message) for w in seen)
+    assert all(torch.equal(x, y) for x, y in zip(expected, run(b, 4), strict=True))
+    b.close()
+    file = f"{path}/000000.bin"
+    stat = os.stat(file)
+    with open(file, "r+b") as f:
+        f.write(np.array([123], dtype=np.uint32).tobytes())
+    os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    b = MixtureLoader(cfg, 0, 1, 20)
+    try:
+        b.load_state_dict(state)
+    except ValueError as e:
+        assert "fingerprint" in str(e)
+    else:
+        raise AssertionError("accepted edited source contents")
+    finally:
+        b.close()
+    print("ok  replay identity: geometry, source overrides, local edits, legacy replay")
+
+
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     """serves a directory with Range support; fails each path's first GET with 503."""
     failed: set = set()
@@ -314,6 +380,7 @@ def main() -> None:
         test_streams_disjoint(tmp)
         test_plan_and_ranks(mix)
         test_resume(mix)
+        test_replay_identity(tmp)
         test_mix_edit(tmp, sources)
         test_single_source(tmp, sources["tiny"])
         cfg = data_cfg(mix)

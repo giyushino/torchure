@@ -83,8 +83,43 @@ def check_counts():
                 raise AssertionError(f"accepted {key}={value}")
 
 
+def check_experiment_options():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "experiment.json"
+        for override in (
+            {"eval": {"every": 5, "source": "a", "sources": {"b": "b"}}},
+            {"eval": {"every": 5, "sources": {"bad/name": "b"}}},
+            {"eval": {"every": 5, "sources": {"b": 42}}},
+            {"init_from": {"checkpoint": "run", "hf": "hf://Qwen/Qwen3-0.6B"}},
+            {"init_from": {"step": 4}},
+            {"cp": {"flex": True}},
+        ):
+            path.write_text(json.dumps({"base": str(BASE), **override}))
+            try:
+                load_config(str(path))
+            except ConfigError:
+                pass
+            else:
+                raise AssertionError(f"accepted {override}")
+        path.write_text(json.dumps({
+            "base": str(BASE), "eval": {"every": 5, "sources": {"web": "a", "code": {"path": "b"}}},
+            "init_from": {"checkpoint": "run", "step": 0},
+        }))
+        assert load_config(str(path))["eval"]["sources"]["web"] == "a"
+        path.write_text(json.dumps({
+            "base": str(BASE), "model": {
+                "name": "looped_qwen3",
+                "config": {"prelude_layers": 1, "core_layers": 2, "num_loops": 3, "coda_layers": 1,
+                           "num_heads": 4, "num_kv_heads": 2, "emb_dim": 64,
+                           "head_dim": 16, "vocab_size": 128},
+            },
+        }))
+        assert "num_layers" not in load_config(str(path))["model"]["config"]
+
+
 if __name__ == "__main__":
     check_split_dimension()
     check_counts()
     check_optimizer()
     check_model_axes()
+    check_experiment_options()

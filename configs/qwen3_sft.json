@@ -1,0 +1,24 @@
+{
+  "base": "qwen3_dense_climbmix.json",
+  "run_name": "qwen3_sft",
+  "model": {"config": {"ffn_dim": 3072}},
+  "init_from": {"hf": "hf://Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca"},
+  "doc_mask": true,
+  "optimizer": {
+    "config": {"lr": 0.00002},
+    "scheduler": {"total_steps": 1000, "warmup_ratio": 0.03, "decay_ratio": 0.5}
+  },
+  "data": {
+    "source": {"path": "data/sft/train.jsonl", "messages_field": "messages"},
+    "tokenizer": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
+    "global_batch_size": 32,
+    "micro_batch_size": 2,
+    "seq_len": 2048
+  },
+  "eval": {
+    "every": 100,
+    "batches": 8,
+    "source": {"path": "data/sft/validation.jsonl", "messages_field": "messages"}
+  },
+  "checkpointing": {"save_steps": 100, "keep_last_n": 2, "resume": "auto"}
+}
