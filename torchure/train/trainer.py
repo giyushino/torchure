@@ -226,17 +226,9 @@ class Trainer:
             config=self.config,
         )
 
-    def _log_metrics(
-        self, loss: float, grad_norm: float, step: int, tokens_per_step: int, step_time: float,
-        extra: dict[str, float],
-    ) -> None:
-        # `step` is the count of completed steps, same as checkpoint(). wandb
-        # silently drops logs at step <= the last one, so these must agree.
-        metrics = {
-            "train/loss": loss,
-            "train/grad_norm": grad_norm,
-            "train/lr": self.scheduler.get_last_lr()[0],
-            "train/tokens": step * tokens_per_step,
+    def _log_metrics(self, pending, losses, norms, tokens_per_step, step_time, extra, evaluation):
+        step = pending[-1][0]
+        window_metrics = {
             "perf/tps": tokens_per_step / step_time,
             "perf/step_time": step_time,
             "perf/peak_mem_gib": self._peak_mem_gib(),
@@ -247,10 +239,23 @@ class Trainer:
             **{f"epoch/{name}": e for name, e in self.dataloader.epochs().items()},
             **extra,
         }
+        events = []
+        for (done, lr, timestamp), loss, norm in zip(pending, losses, norms, strict=True):
+            metrics = {"train/loss": loss, "train/grad_norm": norm, "train/lr": lr,
+                       "train/tokens": done * tokens_per_step}
+            if done == step:
+                metrics.update(window_metrics)
+            events.append(("train", done, timestamp, metrics))
+        if evaluation:
+            events.append(("eval", step, time.perf_counter(), evaluation))
         if self.record is not None:
-            self.record.log("train", step, metrics)
+            self.record.log_many(events)
         if self.wandb_run is not None:
-            self.wandb_run.log(metrics, step=step)
+            # W&B cannot append to an already committed step. Merge coincident evals.
+            for event, done, _, metrics in events:
+                if event == "train":
+                    values = metrics | evaluation if done == step else metrics
+                    self.wandb_run.log(values, step=done, commit=True)
     
     @debug_time
     def _build_dataloader(self) -> MixtureLoader | ReplayLoader:
@@ -781,13 +786,16 @@ class Trainer:
 
         return self.model.balance_step(reduce)
 
-    def _window_loss(self, loss_sum, window):
-        total = loss_sum.clone()
+    def _step_metrics(self, losses, norms):
+        # Reduce the whole loss vector, not one collective per optimizer step.
+        # Gradient norms are already global. Transfer both vectors together.
+        values = torch.stack(losses + norms)
+        total = values[:len(losses)]
         if self.parallel.pp is not None:
             all_reduce(total, self.mesh, "pp", "sum")
         if self.mesh.size(self.parallel.sync_axis) > 1:
             all_reduce(total, self.mesh, self.parallel.sync_axis, "avg")
-        return total.item() / window
+        return values.view(2, -1).tolist()
 
     def _run_steps(self, start: int, end: int, checkpoint: bool) -> list[tuple[int, int, float]]:
         """
@@ -798,8 +806,7 @@ class Trainer:
         returns the log windows as (last step, steps, seconds).
         """
         tokens_per_step = self.config["data"]["seq_len"] * self.global_batch_size
-        loss_sum = torch.zeros((), device=self.device)
-        gnorm_sum = torch.zeros((), device=self.device)
+        losses, norms, pending = [], [], []
         # any other train_step metrics (moe balance)
         extra_sums: dict[str, torch.Tensor] = {}
         window = 0
@@ -807,75 +814,72 @@ class Trainer:
         t0 = time.perf_counter()
 
         for step in range(start, end):
+            lr = self.scheduler.get_last_lr()[0]
             metrics = self.train_step()
-            loss_sum += metrics.pop("loss")
-            gnorm_sum += metrics.pop("grad_norm")
+            losses.append(metrics.pop("loss").detach())
+            norms.append(metrics.pop("grad_norm").detach())
+            pending.append((step + 1, lr, time.perf_counter()))
             for name, value in metrics.items():
                 extra_sums[name] = extra_sums.get(name, 0) + value
             window += 1
 
             done = step + 1
             save = checkpoint and (done % self.save_steps == 0 or done == end)
-            log = done % self.log_every == 0 or done == end
+            evaluate = self.eval_every and (done % self.eval_every == 0 or done == end)
+            log = done % self.log_every == 0 or done == end or evaluate
             # a stop turns this step into a log + save point
             stop = False
             if checkpoint and (save or log or done % self.stop_check_every == 0):
                 stop = self._stop_requested()
-            loss = None
-            if self.eval_every and (done % self.eval_every == 0 or done == end):
+            if not (save or log or stop):
+                continue
+            step_losses, step_norms = self._step_metrics(losses, norms)
+            loss = sum(step_losses) / window
+            gnorm = sum(step_norms) / window
+            eval_metrics = {}
+            if evaluate:
                 eval_start = time.perf_counter()
-                eval_metrics = {}
                 for name, batches in self.eval_sets.items():
                     val_loss = self.evaluate(batches)
                     named = self.config["eval"]["sources"] or name != "default"
                     key = f"eval/{name}/loss" if named else "eval/loss"
                     eval_metrics[key] = val_loss
                     if name == "heldout" and name not in self.config["eval"]["sources"]:
-                        loss = self._window_loss(loss_sum, window)
                         eval_metrics["gap/heldout"] = val_loss - loss
                     if self.rank == 0:
                         print(f"eval step={done} || val_loss={val_loss:.4f} || source={name}")
-                if self.rank == 0:
-                    if self.record is not None:
-                        self.record.log("eval", done, eval_metrics)
-                    if self.wandb_run is not None:
-                        self.wandb_run.log(eval_metrics, step=done)
                 # not training time: keep it out of the window's step time
                 t0 += time.perf_counter() - eval_start
-            if save or log or stop:
-                save = save or stop
-                if loss is None:
-                    loss = self._window_loss(loss_sum, window)
-                gnorm = gnorm_sum.item() / window
-                extra = {name: total.item() / window for name, total in extra_sums.items()}
-                extra.update(self._source_losses())
-                elapsed = time.perf_counter() - t0
-                windows.append((done, window, elapsed))
-                step_time = elapsed / window
-                if self.rank == 0:
-                    self._log_metrics(loss, gnorm, done, tokens_per_step, step_time, extra)
-                    print(
-                        f"step={done} || loss={loss:.4f} || gnorm={gnorm:.3f} "
-                        f"|| lr={self.scheduler.get_last_lr()[0]:.2e} "
-                        f"|| tps={tokens_per_step / step_time:.0f}"
-                        + "".join(
-                            # a source's loss, like the step's
-                            f" || {name}={value:.4f}" if name.startswith("loss/")
-                            else f" || {name}={value:.3g}"
-                            for name, value in extra.items()
-                        )
+            extra = {name: total.item() / window for name, total in extra_sums.items()}
+            extra.update(self._source_losses())
+            elapsed = time.perf_counter() - t0
+            windows.append((done, window, elapsed))
+            step_time = elapsed / window
+            if self.rank == 0:
+                self._log_metrics(pending, step_losses, step_norms, tokens_per_step,
+                                  step_time, extra, eval_metrics)
+                print(
+                    f"step={done} || loss={loss:.4f} || gnorm={gnorm:.3f} "
+                    f"|| lr={lr:.2e} "
+                    f"|| tps={tokens_per_step / step_time:.0f}"
+                    + "".join(
+                        f" || {name}={value:.4f}" if name.startswith("loss/")
+                        else f" || {name}={value:.3g}"
+                        for name, value in extra.items()
                     )
-                loss_sum.zero_()
-                gnorm_sum.zero_()
-                extra_sums.clear()
-                window = 0
-                if save:
-                    self.checkpoint(done)
-                if stop:
-                    if self.rank == 0:
-                        print(f"SIGTERM: checkpointed step {done}, exiting")
-                    break
-                t0 = time.perf_counter()
+                )
+            losses.clear()
+            norms.clear()
+            pending.clear()
+            extra_sums.clear()
+            window = 0
+            if save or stop:
+                self.checkpoint(done)
+            if stop:
+                if self.rank == 0:
+                    print(f"SIGTERM: checkpointed step {done}, exiting")
+                break
+            t0 = time.perf_counter()
 
         if self.rank == 0:
             print(f"peak cuda mem: {self._peak_mem_gib():.2f} GiB")

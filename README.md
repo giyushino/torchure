@@ -185,6 +185,24 @@ from initialization, so end-to-end cost can be distinguished from the
 training throughput printed between logging points. `train/tokens` counts
 sequence positions, including padding in padded datasets.
 
+`train/loss`, `train/grad_norm`, `train/lr` (the rate used for the update)
+and `train/tokens` are recorded for every optimizer step. `log_every` (10 by
+default) controls buffered metric transfers, JSONL writes and console summaries,
+not sampling. Set it to 50 to buffer 50 steps. Evaluation, checkpoint and final
+steps also flush. Throughput, source losses and console means cover the window.
+An abrupt exit can lose unflushed steps.
+
+For independent W&B sync, leave `wandb.enabled` false, set `wandb.project` and
+`wandb.entity` as usual, and run this separately with the wandb extra installed:
+
+```bash
+python -m torchure.train.sync_wandb path/to/run/attempts/ATTEMPT_ID --follow
+```
+
+Omit `--follow` to backfill a stopped attempt. The uploader uses one W&B ID
+per attempt, including after trainer restarts. This is an alternative to
+`wandb.enabled: true`, which logs directly and resumes the checkpoint's W&B run.
+
 Use `--stop-after` for a bounded pilot that saves a checkpoint and retains
 the full configured learning-rate schedule:
 

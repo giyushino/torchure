@@ -67,6 +67,8 @@ from pathlib import Path
 
 from tokenizers import Tokenizer, models, pre_tokenizers
 
+from torchure.train.sync_wandb import points
+
 STEPS = 8
 SAVE = 2
 RESUME = 2
@@ -499,12 +501,12 @@ def check_experiments(base: dict, tmp: str, port: int, device: str = "cpu") -> N
     }
     reference, evals = launch(tmp, "experiment_reference", config, 2, port)
     named = {
-        **config, "run_name": "named",
+        **config, "run_name": "named", "log_every": 3,
         "eval": {"every": EVAL_EVERY, "batches": base["eval"]["batches"],
                  "sources": {"web": base["eval"]["source"], "code": base["eval"]["source"]}},
     }
     losses, named_evals = launch(tmp, "experiment_named", named, 2, port + 1)
-    assert worst(losses, reference, reference) <= TOL and worst(named_evals, evals, evals) <= TOL
+    assert worst(named_evals, evals, evals) <= TOL
     attempts = list((root / "named" / "attempts").iterdir())
     assert len(attempts) == 1
     manifest = json.loads((attempts[0] / "manifest.json").read_text())
@@ -513,6 +515,14 @@ def check_experiments(base: dict, tmp: str, port: int, device: str = "cpu") -> N
     assert set(manifest["validation"]) == {"web", "code"}
     metrics = [json.loads(line) for line in (attempts[0] / "metrics.jsonl").read_text().splitlines()]
     assert len([m for m in metrics if m["event"] == "train"]) == STEPS
+    with (attempts[0] / "metrics.jsonl").open() as f:
+        history = list(points(f, follow=False))
+    assert [step for step, _ in history] == list(range(1, STEPS + 1))
+    assert len(losses) < len(history)  # console windows vs individual optimizer steps
+    for step, row in history:
+        assert abs(row["train/loss"] - reference[step]) <= TOL
+        assert row["train/tokens"] == step * 8 * 32 and row["train/grad_norm"] > 0
+        assert ("eval/web/loss" in row) == (step in evals)
     assert metrics[-1]["event"] == "end" and metrics[-1]["wall_seconds"] > 0
     for item in (m for m in metrics if m["event"] == "eval"):
         assert item["eval/web/loss"] == item["eval/code/loss"]
@@ -521,7 +531,7 @@ def check_experiments(base: dict, tmp: str, port: int, device: str = "cpu") -> N
     resumed_root.mkdir()
     shutil.copytree(root / "named" / str(RESUME), resumed_root / str(RESUME))
     resumed, _ = launch(tmp, "experiment_resumed", {
-        **named, "run_name": "resumed",
+        **named, "run_name": "resumed", "log_every": 1,
         "checkpointing": {**named["checkpointing"], "resume": RESUME},
     }, 2, port + 2)
     assert sorted(resumed) == list(range(RESUME + 1, STEPS + 1))

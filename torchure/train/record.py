@@ -95,9 +95,13 @@ class RunRecord:
         self.log("start", step, {"startup_seconds": time.perf_counter() - started})
 
     def log(self, event: str, step: int, metrics: dict) -> None:
-        entry = {
-            "event": event, "step": step, "wall_seconds": time.perf_counter() - self.started,
-            **metrics,
-        }
+        self.log_many([(event, step, time.perf_counter(), metrics)])
+
+    def log_many(self, events: list[tuple[str, int, float, dict]]) -> None:
+        lines = [
+            json.dumps({"event": event, "step": step, "wall_seconds": timestamp - self.started,
+                        **metrics}, allow_nan=False)
+            for event, step, timestamp, metrics in events
+        ]
         with self.metrics_path.open("a") as f:
-            f.write(json.dumps(entry, allow_nan=False) + "\n")
+            f.write("\n".join(lines) + "\n")
