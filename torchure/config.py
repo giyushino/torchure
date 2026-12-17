@@ -77,7 +77,9 @@ SCHEMA = {
     "objective": {"name": REQUIRED, "config": FREE},
     "data": {
         # exactly one of: `source`, one dataset (a location string, or
-        # {"path", "files", "text_field", "image_field", "window_blocks"}),
+        # {"path", "files", "text_field", "image_field", "window_blocks"}, or a
+        # conversation source: "messages_field" with "format", "chat_template",
+        # "whole_conversations", "skip_invalid"; dataloader/chat.py),
         # or `mix`, a mix script over several (dataloader/{sources,mixture}.py,
         # notes/DATA_LOADING.md)
         "source": None,

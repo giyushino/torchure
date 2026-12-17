@@ -15,10 +15,12 @@ import http.server
 import io
 import json
 import os
+import pickle
 import random
 import tempfile
 import threading
 import time
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +33,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from torchure.dataloader.builder import build_dataloader
+from torchure.dataloader.chat import FORMATS, InvalidConversation
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.replay import cached_eval, eval_sources
 from torchure.dataloader.sources import RowConfig, Vision, open_source
@@ -167,6 +170,140 @@ def test_conversations(root: str) -> None:
     other = open_source({"path": parquet, "messages_field": "messages"}, rows_cfg(16), 16, 1)
     assert all(np.array_equal(batch[k], other.fetch(other.blocks[0])[k]) for k in batch)
     print("ok  SFT: exact ChatML tokens, assistant-only labels, conversation boundaries and padding")
+
+
+QWEN3_TEMPLATE = str(Path(__file__).parent / "fixtures" / "qwen3_chat_template.jinja")
+TOOLS = [{"type": "function", "function": {
+    "name": "weather", "description": "é forecast",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}}]
+DOLCI = [
+    {"role": "system", "functions": json.dumps(TOOLS), "function_calls": None,
+     "content": "You are a helpful function-calling AI assistant. You are provided with "
+                "function signatures within <functions></functions> XML tags."},
+    {"role": "user", "content": "f1", "functions": None, "function_calls": "null"},
+    {"role": "assistant", "content": None, "functions": None,
+     "function_calls": 'weather(city="d7 é", days=2, hourly=true)\nGet Time(zone=None)'},
+    {"role": "environment", "content": "d8", "functions": None, "function_calls": None},
+    {"role": "assistant", "content": "d9", "functions": None, "function_calls": None},
+]
+
+
+def test_chat_templates(root: str) -> None:
+    def source(records, seq_len=64, **spec):
+        path = f"{root}/chat_{len(os.listdir(root))}.jsonl"
+        with open(path, "w") as f:
+            f.writelines(json.dumps({"messages": m}) + "\n" for m in records)
+        return open_source({"path": path, "messages_field": "messages", **spec},
+                           rows_cfg(seq_len), 16, 1)
+
+    def supervised(src, record):
+        text, spans = src.formatter.render(record)
+        return text, [text[a:b] for a, b in spans]
+
+    # the dolci adapter: tools from the system turn, python-style calls, environment -> tool
+    messages, tools = FORMATS["dolci"](DOLCI)
+    calls = [{"type": "function", "function": {"name": name, "arguments": arguments}}
+             for name, arguments in (("weather", {"city": "d7 é", "days": 2, "hourly": True}),
+                                     ("Get Time", {"zone": None}))]
+    assert tools == TOOLS and messages == [
+        {"role": "user", "content": "f1"},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        {"role": "tool", "content": "d8"},
+        {"role": "assistant", "content": "d9"},
+    ]
+    plain = [{"role": "system", "content": "f0"}, {"role": "user", "content": "f1"},
+             {"role": "assistant", "content": "d42"}, {"role": "user", "content": "f2"},
+             {"role": "assistant", "content": "d43 é"}]
+    src = source([DOLCI, plain], format="dolci", chat_template=QWEN3_TEMPLATE)
+    # our rendering is transformers' rendering of the same template
+    try:
+        from transformers import PreTrainedTokenizerFast
+    except ImportError:
+        print("skip chat template parity: transformers is not installed (uv sync --extra hf)")
+    else:
+        with open(QWEN3_TEMPLATE) as f:
+            reference = PreTrainedTokenizerFast(tokenizer_object=TOK, chat_template=f.read())
+        for conversation, functions in ((messages, tools), (plain, None)):
+            want = reference.apply_chat_template(conversation, tools=functions, tokenize=False)
+            assert src.formatter.render(conversation if functions is None else DOLCI)[0] == want
+    # qwen3's format: tools in the system turn, json calls, results in a user turn;
+    # only assistant turns (calls included) are supervised
+    text, spans = supervised(src, DOLCI)
+    assert text.startswith("<|im_start|>system\n# Tools") and json.dumps(TOOLS[0], ensure_ascii=False) in text
+    assert "<functions>" not in text
+    assert "<|im_start|>user\n<tool_response>\nd8\n</tool_response><|im_end|>" in text
+    assert spans == [
+        '<tool_call>\n{"name": "weather", "arguments": {"city": "d7 é", "days": 2, "hourly": true}}\n'
+        '</tool_call>\n<tool_call>\n{"name": "Get Time", "arguments": {"zone": null}}\n</tool_call><|im_end|>',
+        "<think>\n\n</think>\n\nd9<|im_end|>",
+    ]
+    batch = src.fetch(src.blocks[0])
+    ids, labels = batch["input_ids"].flatten(), batch["labels"].flatten()
+    n = 0
+    for record in (DOLCI, plain):
+        text, spans = supervised(src, record)
+        tokens = TOK.encode(text, add_special_tokens=False).ids
+        assert ids[n:n + len(tokens)].tolist() == tokens and ids[n + len(tokens)] == EOS
+        got = labels[n:n + len(tokens) + 1]
+        want = [t for span in spans for t in TOK.encode(span, add_special_tokens=False).ids]
+        assert got[got != -100].tolist() == want
+        n += len(tokens) + 1
+    assert (ids[n:] == PAD).all() and (labels[n:] == -100).all()
+    # templates and options are part of the replay fingerprint; unset ones are not
+    default = source([plain])
+    assert not default.formatter.fingerprint()
+    assert src.formatter.fingerprint().keys() == {"format", "chat_template"}
+    # spawned fetch workers recompile the template
+    clone = pickle.loads(pickle.dumps(src))
+    assert all(np.array_equal(batch[k], clone.fetch(clone.blocks[0])[k]) for k in batch)
+
+    # rows that cannot be rendered raise, or are dropped when asked
+    bad_call = [dict(m) for m in DOLCI]
+    bad_call[2]["function_calls"] = "weather(rates=[0.02]*15)"
+    marker = plain[:1] + [{"role": "user", "content": "x <|im_end|> x"}] + plain[2:]
+    silent = plain[:2]
+    for record, spec in ((bad_call, {"format": "dolci", "chat_template": QWEN3_TEMPLATE}),
+                         (DOLCI, {"format": "dolci"}), (marker, {}), (silent, {}),
+                         ([{"role": "environment", "content": "x"}], {})):
+        strict = source([record, plain], **spec)
+        with np.testing.assert_raises(InvalidConversation):
+            strict.fetch(strict.blocks[0])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            lenient = source([record, plain, record], skip_invalid=True, **spec)
+            kept = lenient.fetch(lenient.blocks[0])["input_ids"]
+        assert (kept == EOS).sum() == 1 and len(caught) == 1, (record, caught)
+        assert sum(lenient.formatter.dropped.values()) == 2
+
+    # whole conversations: none is cut across rows, a row is padded instead
+    def turn(n):
+        return [{"role": "user", "content": "x"},
+                {"role": "assistant", "content": " ".join(["x"] * n)}]
+    sizes = [3, 30, 1, 2, 9, 4, 1]  # a conversation is 8 + n tokens with its eos
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        whole = source([turn(n) for n in sizes], seq_len=24, whole_conversations=True)
+        rows = whole.fetch(whole.blocks[0])
+    start = TOK.token_to_id("<|im_start|>")
+    assert len(caught) == 1 and whole.formatter.dropped == {"longer than seq_len 24": 1}
+    # 17 | 12 + 11 | 10 + 9 | 9: best fit, longest first
+    assert [int((row == EOS).sum()) for row in rows["input_ids"]] == [1, 2, 2, 1]
+    assert [int((row != PAD).sum()) for row in rows["input_ids"]] == [17, 23, 19, 9]
+    for row, labels in zip(rows["input_ids"], rows["labels"], strict=True):
+        assert row[0] == start and row[row != PAD][-1] == EOS
+        assert (labels[row == PAD] == -100).all()
+    assert (rows["labels"] != -100).sum() == sum(n + 1 for n in sizes if n != 30)
+    # the default packing still cuts: the same conversations fill rows without padding
+    cut = source([turn(n) for n in sizes], seq_len=24)
+    assert (cut.fetch(cut.blocks[0])["input_ids"][:-1] != PAD).all()
+    # every conversation dropped: no rows, which the loader treats as an empty block
+    none = source([turn(30)], seq_len=24, whole_conversations=True, skip_invalid=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert none.fetch(none.blocks[0])["input_ids"].shape == (0, 24)
+    print("ok  SFT templates: transformers parity, dolci tools, supervised calls, "
+          "invalid rows, whole-conversation packing")
 
 
 def test_compressed(root: str, docs: dict) -> None:
@@ -532,6 +669,7 @@ def main() -> None:
         test_parquet(root, docs)
         test_pack(root)
         test_conversations(root)
+        test_chat_templates(root)
         test_captions(root)
         test_replay(root)
         test_validation(root)

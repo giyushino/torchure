@@ -21,6 +21,7 @@ from torchure.dataloader.sources import (
     open_source,
     parse_spec,
     pin_location,
+    spec_identity,
 )
 
 
@@ -102,7 +103,7 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
     remote = location.startswith(("hf://", "http://", "https://"))
     spec = replace(spec, path=location if remote else os.path.abspath(location), window_blocks=None)
     identity = {
-        "version": 1, "source": asdict(spec), "subset_seed": seed,
+        "version": 1, "source": spec_identity(spec), "subset_seed": seed,
         "tokenizer": tokenizer_hash, "eos_id": rows.eos_id, "block_mb": cfg["block_mb"],
     }
     split = None

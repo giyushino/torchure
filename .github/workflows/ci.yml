@@ -68,7 +68,7 @@ jobs:
         run: uv run --no-sync tests/dtensor.py --world-size 4
       - name: mixture loader (schedule, rank split, resume, http range reads)
         run: uv run --no-sync tests/mixture_loader.py
-      - name: "raw sources: jsonl byte ranges, zst/gz, parquet, captions, resume, http"
+      - name: "raw sources: jsonl byte ranges, zst/gz, parquet, captions, chat templates, resume, http"
         run: uv run --no-sync tests/data_sources.py
       - name: doc mask (packed row == each doc alone, qwen3, llama3, olmo3 windows)
         run: uv run --no-sync tests/doc_mask.py

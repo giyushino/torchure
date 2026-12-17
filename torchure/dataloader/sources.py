@@ -39,6 +39,9 @@ decoded and resized here, on the fetch threads. jpegs use PIL's draft mode
 (downscale by 2/4/8 inside the decoder, before the bicubic resize): ~25%
 faster, with pixels slightly different from a full-size decode.
 pixel_values stay uint8 (3, S, S); the model normalizes them on the gpu.
+
+conversation rows (the source sets messages_field): chat.py. the row
+formatters themselves live in rows.py and chat.py; this file reads blocks.
 """
 
 import fnmatch
@@ -54,10 +57,14 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from torchure.dataloader.chat import FORMATS, ChatRows
+from torchure.dataloader.rows import CaptionRows, TextRows, tokenize
 from torchure.dataloader.shards import Reader, TokenSource
 
 TEXT_EXTS = (".jsonl", ".jsonl.zst", ".jsonl.gz", ".parquet")
-SPEC_KEYS = {"path", "files", "text_field", "image_field", "window_blocks", "messages_field"}
+CHAT_KEYS = {"format", "chat_template", "whole_conversations", "skip_invalid"}
+SPEC_KEYS = {"path", "files", "text_field", "image_field", "window_blocks", "messages_field",
+             *CHAT_KEYS}
 
 
 @dataclass(frozen=True)
@@ -71,6 +78,13 @@ class SourceSpec:
     messages_field: str | None = None
     # blocks per shuffle window for this source; None = the source's default
     window_blocks: int | None = None
+    # conversation options (chat.py): the dataset's message schema, a jinja chat
+    # template ("tokenizer" or a path), never cutting a conversation across rows,
+    # and dropping conversations that cannot be rendered instead of raising
+    format: str | None = None
+    chat_template: str | None = None
+    whole_conversations: bool = False
+    skip_invalid: bool = False
 
 
 def parse_spec(spec: str | dict) -> SourceSpec:
@@ -83,7 +97,17 @@ def parse_spec(spec: str | dict) -> SourceSpec:
     assert not (spec.get("messages_field") and spec.get("image_field")), (
         "messages_field and image_field cannot be combined"
     )
+    chat = {key for key in CHAT_KEYS if spec.get(key)}
+    assert not chat or spec.get("messages_field"), (
+        f"source {spec['path']!r}: {sorted(chat)} need messages_field")
+    assert spec.get("format") is None or spec["format"] in FORMATS, (
+        f"source {spec['path']!r}: format {spec['format']!r} is not one of {sorted(FORMATS)}")
     return SourceSpec(**spec)
+
+
+def spec_identity(spec: SourceSpec) -> dict:
+    """asdict without unset conversation options: identities predate them."""
+    return {key: value for key, value in asdict(spec).items() if key not in CHAT_KEYS or value}
 
 
 @dataclass(frozen=True)
@@ -209,7 +233,7 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
             f"{spec.path} sets image_field, but the model has no vision tower"
         )
     cls = {".jsonl": JsonlSource, ".parquet": ParquetSource}.get(kind, CompressedJsonlSource)
-    return cls(reader, files, spec, rows, block_mb, min_blocks)
+    return cls(reader, files, spec, rows, block_mb, min_blocks, tokenizer_name)
 
 
 def source_manifest(source) -> dict:
@@ -243,6 +267,7 @@ def source_manifest(source) -> dict:
             messages_field=source.spec.messages_field,
             ignore_index=source.rows.ignore_index,
             vision=asdict(source.rows.vision) if source.rows.vision else None,
+            **source.formatter.fingerprint(),
         )
     encoded = json.dumps(description, sort_keys=True, separators=(",", ":")).encode()
     # Keep file identity in launch manifests; avoid copying all block descriptors.
@@ -285,7 +310,8 @@ class RawSource:
     window_blocks: int | None = None
 
     def __init__(self, reader: Reader, files: list[tuple[str, int]], spec: SourceSpec,
-                 rows: RowConfig, block_mb: float, min_blocks: int):
+                 rows: RowConfig, block_mb: float, min_blocks: int,
+                 tokenizer_name: str | None = None):
         self.reader = reader
         self.location = spec.path
         self.files = [p for p, _ in files]
@@ -298,34 +324,15 @@ class RawSource:
         if spec.window_blocks is not None:
             self.window_blocks = spec.window_blocks
         self.images = spec.image_field is not None
-        if self.images:
-            self.keys = ("input_ids", "labels", "pixel_values")
-            tok = rows.tokenizer
-
-            def token(text: str) -> int:
-                id_ = tok.token_to_id(text)
-                assert id_ is not None, f"{text!r} not in the tokenizer vocab"
-                return id_
-
-            assert rows.pad_id is not None, "caption rows need a pad token"
-            self.prefix = [token("<|vision_start|>"),
-                           *[token("<|image_pad|>")] * rows.vision.num_image_tokens,
-                           token("<|vision_end|>")]
-            assert rows.seq_len > len(self.prefix), (
-                f"seq_len {rows.seq_len} leaves no room for a caption after "
-                f"{len(self.prefix)} image tokens"
-            )
-        elif spec.messages_field:
-            self.keys = ("input_ids", "labels")
-            assert rows.pad_id is not None, "conversation sources need a pad token"
-            for special in ("<|im_start|>", "<|im_end|>"):
-                assert rows.tokenizer.token_to_id(special) is not None, (
-                    f"conversation sources use ChatML and require token {special!r}"
-                )
-        else:
-            self.keys = ("input_ids",)
         vocab = rows.tokenizer.get_vocab_size()
         self.dtype = np.uint16 if vocab <= 2**16 else np.uint32
+        if self.images:
+            self.formatter = CaptionRows(rows, spec, self.dtype)
+        elif spec.messages_field:
+            self.formatter = ChatRows(rows, spec, self.dtype, tokenizer_name)
+        else:
+            self.formatter = TextRows(rows, spec, self.dtype)
+        self.keys = self.formatter.keys
         self.blocks = self._make_blocks(block_mb, min_blocks)
         assert len(self.blocks) >= min_blocks, (
             f"{self.location}: {len(self.blocks)} blocks, fewer than the {min_blocks} "
@@ -340,86 +347,11 @@ class RawSource:
         raise NotImplementedError
 
     def fetch(self, block) -> dict[str, np.ndarray]:
-        recs = self.records(block)
-        if self.images:
-            return self._caption_rows(recs[self.spec.text_field], recs[self.spec.image_field])
-        if self.spec.messages_field:
-            return self._conversation_rows(recs[self.field])
-        return {"input_ids": self.pack(recs[self.spec.text_field])}
-
-    def _conversation_rows(self, conversations: list) -> dict[str, np.ndarray]:
-        """Pack complete ChatML conversations; padding and prompts have ignored labels."""
-        ids, labels = [], []
-        for messages in conversations:
-            if not isinstance(messages, list) or not messages:
-                raise ValueError("a conversation must be a nonempty list of role/content messages")
-            supervised = False
-            for message in messages:
-                if not isinstance(message, dict):
-                    raise ValueError("each conversation message must be a role/content object")
-                role, content = message.get("role"), message.get("content")
-                if role not in ("system", "user", "assistant") or not isinstance(content, str):
-                    raise ValueError("ChatML messages need system/user/assistant roles and text content")
-                header = f"<|im_start|>{role}\n"
-                body = header + content + "<|im_end|>"
-                encoded = self.rows.tokenizer.encode(body + "\n", add_special_tokens=False)
-                ids.extend(encoded.ids)
-                labels.extend(
-                    token if role == "assistant" and start >= len(header) and end <= len(body)
-                    else self.rows.ignore_index
-                    for token, (start, end) in zip(encoded.ids, encoded.offsets, strict=True)
-                )
-                supervised |= role == "assistant"
-            if not supervised:
-                raise ValueError("a training conversation needs at least one assistant message")
-            # Distinct from im_end: doc masking separates conversations, not turns.
-            ids.append(self.eos_id)
-            labels.append(self.rows.ignore_index)
-        length = -(-len(ids) // self.seq_len) * self.seq_len
-        ids.extend([self.rows.pad_id] * (length - len(ids)))
-        labels.extend([self.rows.ignore_index] * (length - len(labels)))
-        return {
-            "input_ids": np.array(ids, dtype=self.dtype).reshape(-1, self.seq_len),
-            "labels": np.array(labels, dtype=np.int64).reshape(-1, self.seq_len),
-        }
+        return self.formatter.rows(self.records(block))
 
     def tokenize(self, texts: list[str]) -> np.ndarray:
         """docs -> one flat token array, each doc followed by eos."""
-        encodings = self.rows.tokenizer.encode_batch(texts)
-        lengths = np.fromiter((len(e) + 1 for e in encodings), np.int64, len(encodings))
-        flat = np.empty(int(lengths.sum()), dtype=self.dtype)
-        end = 0
-        for enc, n in zip(encodings, lengths, strict=True):
-            flat[end:end + n - 1] = enc.ids
-            end += n
-            flat[end - 1] = self.eos_id
-        return flat
-
-    def pack(self, texts: list[str]) -> np.ndarray:
-        flat = self.tokenize(texts)
-        n = len(flat) // self.seq_len
-        return flat[:n * self.seq_len].reshape(n, self.seq_len)
-
-    def _caption_rows(self, captions: list[str], images: list) -> dict[str, np.ndarray]:
-        from PIL import Image
-
-        rows = self.rows
-        n, L, P = len(captions), self.seq_len, len(self.prefix)
-        ids = np.full((n, L), rows.pad_id, dtype=np.int32)
-        labels = np.full((n, L), rows.ignore_index, dtype=np.int32)
-        encodings = rows.tokenizer.encode_batch(captions, add_special_tokens=False)
-        for i, enc in enumerate(encodings):
-            seq = (self.prefix + enc.ids + [self.eos_id])[:L]
-            ids[i, :len(seq)] = seq
-            labels[i, P:len(seq)] = seq[P:]
-        S = rows.vision.image_size
-        pixels = np.empty((n, 3, S, S), dtype=np.uint8)
-        for i, data in enumerate(images):
-            image = Image.open(io.BytesIO(data))
-            image.draft("RGB", (S, S))  # jpeg only; a no-op otherwise
-            image = image.convert("RGB").resize((S, S), Image.Resampling.BICUBIC)
-            pixels[i] = np.asarray(image).transpose(2, 0, 1)
-        return {"input_ids": ids, "labels": labels, "pixel_values": pixels}
+        return tokenize(self.rows.tokenizer, texts, self.eos_id, self.dtype)
 
 
 class ByteRanges:

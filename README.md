@@ -246,6 +246,23 @@ Conversations are packed, separated by `data.eos_token`; the SFT config
 enables document masking. This formatter supports text system/user/assistant
 messages and requires ChatML special tokens in the tokenizer.
 
+Conversation sources take four more options (`torchure/dataloader/chat.py`):
+
+| Key | Default | Effect |
+|---|---|---|
+| `chat_template` | unset: built-in plain ChatML | `"tokenizer"` renders with the Jinja template shipped in `data.tokenizer`'s repo; a path uses that `.jinja` file. Needed for tool use. Requires `uv sync --extra sft`. |
+| `format` | `"openai"` | Message schema of the dataset. `"openai"` is role/content with optional `tool_calls` and a `tool` role. `"dolci"` maps `allenai/Dolci-Instruct-SFT` (`functions`, `function_calls`, `environment`) onto it. |
+| `whole_conversations` | `false` | Never cut a conversation across rows: a block's conversations are best-fit into rows, the remainder is padding, and one longer than `seq_len` is dropped. |
+| `skip_invalid` | `false` | Drop conversations that cannot be adapted or rendered, with one warning per reason, instead of raising. |
+
+With a template, the text is exactly what `transformers`' `apply_chat_template`
+produces, every assistant turn including its tool calls is supervised, and HF
+export writes the same template. Qwen3's template adds an empty `<think>` block
+to the final assistant turn; it is supervised with the rest of that turn.
+`configs/qwen3_sft_dolci.json` streams Dolci from the Hub this way, holding out
+files 00003 and 00013 for evaluation. Conversation sources use the streaming
+loader; `data.replay` and token-budgeted evaluation remain plain text only.
+
 Export causal Qwen3 checkpoints as a portable HF directory:
 
 ```bash

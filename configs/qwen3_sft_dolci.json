@@ -1,0 +1,29 @@
+{
+  "base": "qwen3_sft.json",
+  "run_name": "qwen3_sft_dolci",
+  "data": {
+    "source": {
+      "path": "hf://datasets/allenai/Dolci-Instruct-SFT@bd3c8f3a9b2cc5a9682e44b96ddd0bb2ff027221/data",
+      "files": "train-000[01][0-24-9]-*",
+      "messages_field": "messages",
+      "format": "dolci",
+      "chat_template": "tokenizer",
+      "whole_conversations": true,
+      "skip_invalid": true
+    },
+    "global_batch_size": 16,
+    "micro_batch_size": 1,
+    "seq_len": 4096
+  },
+  "eval": {
+    "source": {
+      "path": "hf://datasets/allenai/Dolci-Instruct-SFT@bd3c8f3a9b2cc5a9682e44b96ddd0bb2ff027221/data",
+      "files": "train-000[01]3-*",
+      "messages_field": "messages",
+      "format": "dolci",
+      "chat_template": "tokenizer",
+      "whole_conversations": true,
+      "skip_invalid": true
+    }
+  }
+}

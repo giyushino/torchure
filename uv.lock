@@ -1708,6 +1708,9 @@ export = [
 hf = [
     { name = "transformers" },
 ]
+sft = [
+    { name = "jinja2" },
+]
 vision = [
     { name = "pillow" },
 ]
@@ -1718,6 +1721,7 @@ wandb = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=1" },
+    { name = "jinja2", marker = "extra == 'sft'", specifier = ">=3.1" },
     { name = "lm-eval", extras = ["hf"], marker = "extra == 'eval'", specifier = ">=0.4.13" },
     { name = "numpy", specifier = "==2.4.6" },
     { name = "pillow", marker = "extra == 'vision'" },
@@ -1728,7 +1732,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'hf'", specifier = ">=5.17,<6" },
     { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.16" },
 ]
-provides-extras = ["wandb", "export", "eval", "vision", "hf"]
+provides-extras = ["wandb", "export", "sft", "eval", "vision", "hf"]
 
 [[package]]
 name = "tqdm"

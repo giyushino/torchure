@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from torchure.dataloader.chat import load_template
 from torchure.models.hf_import import _QWEN3_LAYER
 
 CHAT_TEMPLATE = (
@@ -28,6 +29,8 @@ def export_hf(model, config: dict, tokenizer, destination: str) -> None:
     eos = tokenizer.token_to_id(config["data"]["eos_token"])
     pad = tokenizer.token_to_id(config["data"]["pad_token"])
     context = config["data"].get("seq_len", 32768)
+    source = config["data"].get("source")
+    trained = isinstance(source, dict) and source.get("chat_template")
     hf = {
         "architectures": ["Qwen3ForCausalLM"],
         "model_type": "qwen3",
@@ -72,7 +75,9 @@ def export_hf(model, config: dict, tokenizer, destination: str) -> None:
         "eos_token": config["data"]["eos_token"],
         "pad_token": config["data"]["pad_token"],
         "model_max_length": context,
-        "chat_template": CHAT_TEMPLATE,
+        # the template the conversations were rendered with, when one was set
+        "chat_template": (load_template(trained, config["data"]["tokenizer"])
+                          if trained else CHAT_TEMPLATE),
     }, indent=2))
     end_turn = tokenizer.token_to_id("<|im_end|>")
     (root / "generation_config.json").write_text(json.dumps({
