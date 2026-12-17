@@ -48,6 +48,7 @@ import io
 import json
 import os
 import urllib.parse
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
@@ -142,11 +143,7 @@ def list_files(reader: Reader) -> list[tuple[str, int]]:
     return sorted(out)
 
 
-def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: int,
-                tokenizer_name: str | None = None):
-    """the source at spec's location: token shards if it holds an index.json, else raw files."""
-    spec = parse_spec(spec)
-    location = spec.path
+def pin_location(location: str) -> str:
     if location.startswith("hf://datasets/"):
         # Resolve moving branches once before listing or reading any files.
         # The resulting immutable URL is also part of the replay fingerprint.
@@ -159,6 +156,14 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
         location = f"hf://datasets/{org}/{name}@{revision}"
         if sub:
             location += "/" + "/".join(sub)
+    return location
+
+
+def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: int,
+                tokenizer_name: str | None = None):
+    """the source at spec's location: token shards if it holds an index.json, else raw files."""
+    spec = parse_spec(spec)
+    location = pin_location(spec.path)
     single = _ext(location)
     if single is not None:
         # one file: read it relative to its directory
@@ -417,11 +422,29 @@ class RawSource:
         return {"input_ids": ids, "labels": labels, "pixel_values": pixels}
 
 
+class ByteRanges:
+    """Index small replay ranges without allocating one object per corpus block."""
+
+    def __init__(self, sizes, size):
+        self.sizes, self.size = sizes, size
+        self.ends = np.cumsum([(n + size - 1) // size for n in sizes]).tolist()
+
+    def __len__(self):
+        return self.ends[-1]
+
+    def __getitem__(self, i):
+        f = bisect_right(self.ends, i)
+        start = (i - (self.ends[f - 1] if f else 0)) * self.size
+        return ByteRange(f, start, min(start + self.size, self.sizes[f]))
+
+
 class JsonlSource(RawSource):
     """byte-range blocks over uncompressed jsonl."""
 
-    def _make_blocks(self, block_mb: float, min_blocks: int) -> list[ByteRange]:
+    def _make_blocks(self, block_mb: float, min_blocks: int) -> list[ByteRange] | ByteRanges:
         size = max(4096, int(block_mb * 2**20))
+        if min_blocks == 0:  # replay has no per-rank block requirement
+            return ByteRanges(self.sizes, size)
         while True:
             blocks = [ByteRange(f, start, min(start + size, n))
                       for f, n in enumerate(self.sizes) for start in range(0, n, size)]

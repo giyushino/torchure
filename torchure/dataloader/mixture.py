@@ -474,6 +474,10 @@ class MixtureLoader:
             batch["source"] = source
         return batch
 
+    @property
+    def manifests(self) -> dict:
+        return {name: stream.manifest for name, stream in self.streams.items()}
+
     def epochs(self) -> dict[str, float]:
         """
         how many times this rank's stream of each source has been through its
