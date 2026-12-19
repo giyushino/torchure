@@ -339,12 +339,15 @@ def test_prompts_and_packing() -> None:
     assert labels[0].tolist() == [6, 7, 2, -100, -100]
     assert labels[1].tolist() == [-100, -100, -100, -100, -100]
 
-    # advantages (grouped vs groupless)
+    # advantages (grouped vs groupless, plus 1e-11 metagrad-scale rewards)
     rew = torch.tensor([1.0, 3.0, 10.0, 20.0])
     adv_g = compute_advantages(rew, group_size=2, groupless=False)
     assert torch.allclose(adv_g, torch.tensor([-1.0, 1.0, -1.0, 1.0]), atol=1e-5)
     adv_gl = compute_advantages(rew, group_size=2, groupless=True)
     assert abs(adv_gl.mean().item()) < 1e-6 and abs(adv_gl.std(unbiased=False).item() - 1.0) < 1e-5
+    tiny_rew = torch.tensor([1e-11, 3e-11, -2e-11, 2e-11])
+    adv_tiny = compute_advantages(tiny_rew, group_size=2, groupless=False)
+    assert torch.allclose(adv_tiny, torch.tensor([-1.0, 1.0, -1.0, 1.0]), atol=1e-5)
 
     # inverse groups for cross_group_batching=False
     ig = partition_inverse_groups(12, group_size=4)

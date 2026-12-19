@@ -151,18 +151,22 @@ def compute_advantages(
     group_size: int,
     *,
     groupless: bool = False,
-    eps: float = 1e-8,
+    eps: float = 1e-20,
 ) -> torch.Tensor:
     """
     GRPO advantages: normalize within each prompt's `group_size` rollouts, or
     globally across the batch when `groupless=True` (the paper's naive baseline).
+
+    computed in float64 with a tiny eps because metagradient rewards can have
+    std ~1e-9..1e-12 (especially once AdamW updates saturate); a standard 1e-8
+    RL epsilon would zero out valid gradient signal.
     """
-    r = rewards.float()
+    r = rewards.double()
     if groupless:
         std = r.std(unbiased=False)
-        if std.item() < eps:
-            return torch.zeros_like(r)
-        return (r - r.mean()) / (std + eps)
+        if std.item() <= eps:
+            return torch.zeros_like(rewards, dtype=torch.float32)
+        return ((r - r.mean()) / (std + eps)).float()
 
     assert r.numel() % group_size == 0, (
         f"rewards length {r.numel()} must be divisible by group_size={group_size}"
@@ -171,7 +175,7 @@ def compute_advantages(
     mean = grouped.mean(dim=-1, keepdim=True)
     std = grouped.std(dim=-1, unbiased=False, keepdim=True)
     adv = torch.where(std > eps, (grouped - mean) / (std + eps), torch.zeros_like(grouped))
-    return adv.reshape_as(r)
+    return adv.reshape_as(rewards).float()
 
 
 def _response_log_probs(
