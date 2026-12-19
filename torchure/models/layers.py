@@ -260,19 +260,65 @@ def _doc_block_mask(doc: torch.Tensor, mask_mod, window: int | None) -> BlockMas
 
 # compiled once: eager flex_attention materializes the full score matrix
 _flex_attention = torch.compile(flex_attention, dynamic=False)
+_CAUSAL_MASKS: dict[tuple[int, int | None, torch.device], BlockMask] = {}
+
+
+@torch.compiler.disable
+def causal_block_mask(S: int, window: int | None, device: torch.device) -> BlockMask:
+    """cached causal (and optional sliding-window) BlockMask built without vmap."""
+    key = (S, window, device)
+    bm = _CAUSAL_MASKS.get(key)
+    if bm is not None:
+        return bm
+    blocks = -(-S // FLEX_BLOCK)
+    first = torch.arange(blocks, device=device) * FLEX_BLOCK
+    last = (first + FLEX_BLOCK - 1).clamp_max(S - 1)
+    i, j = first[:, None] // FLEX_BLOCK, first[None, :] // FLEX_BLOCK
+    full_tile = (
+        (last - first + 1 == FLEX_BLOCK)[:, None]
+        & (last - first + 1 == FLEX_BLOCK)[None, :]
+    )
+    some = j <= i
+    every = (j < i) & full_tile
+    if window is not None:
+        some = some & ((i - j - 1) * FLEX_BLOCK + 1 < window)
+        every = every & ((i - j + 1) * FLEX_BLOCK - 1 < window)
+
+    def ordered(dense: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        dense = dense[None, None].to(torch.int32)
+        return (
+            dense.sum(dim=-1, dtype=torch.int32),
+            dense.argsort(dim=-1, descending=True, stable=True).to(torch.int32),
+        )
+
+    if window is None:
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+    else:
+        def mask_mod(b, h, q, kv):
+            d = q - kv
+            return (d >= 0) & (d < window)
+
+    bm = BlockMask.from_kv_blocks(
+        *ordered(some & ~every), *ordered(every),
+        BLOCK_SIZE=FLEX_BLOCK, mask_mod=mask_mod, seq_lengths=(S, S),
+    )
+    _CAUSAL_MASKS[key] = bm
+    return bm
 
 
 def masked_attention(
     Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, block_mask: BlockMask
 ) -> torch.Tensor:
-    """flex attention under a doc_mask BlockMask; (B, H, S, D) in and out, gqa ok."""
+    """flex attention under a BlockMask; (B, H, S, D) in and out, gqa ok."""
     gqa = Q.size(1) != K.size(1)
     if Q.device.type == "cpu":
         # compiled flex backward fails on cpu (torch 2.10): same mask, dense, through sdpa
         B, _, S, _ = Q.shape
         dense = create_mask(block_mask.mask_mod, B, 1, S, S, device=Q.device)
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=dense, enable_gqa=gqa)
-    return _flex_attention(Q, K, V, block_mask=block_mask, enable_gqa=gqa)
+    fn = flex_attention if torch.compiler.is_compiling() else _flex_attention
+    return fn(Q, K, V, block_mask=block_mask, enable_gqa=gqa)
 
 
 def swiglu_ffn_dim(emb_dim: int) -> int:

@@ -31,9 +31,11 @@ import torch.nn.functional as F
 
 from torchure.models.dense import BlockLayout, DenseDecoder
 from torchure.models.layers import (
+    FLEX_BLOCK,
     RotaryEmbedding,
     SwiGLU,
     apply_rotary,
+    causal_block_mask,
     doc_mask,
     masked_attention,
     swiglu_ffn_dim,
@@ -147,6 +149,8 @@ class Olmo3Attention(nn.Module):
             return masked_attention(Q, K, V, attention_mask[window if window and S > window else None])
         if attention_mask is None and (window is None or S <= window):
             return F.scaled_dot_product_attention(Q, K, V, is_causal=True, enable_gqa=True)
+        if Q.is_cuda and attention_mask is None and window is not None and S >= FLEX_BLOCK:
+            return masked_attention(Q, K, V, causal_block_mask(S, window, Q.device))
 
         # explicit mask: causal (& sliding) (& padding). True = attend.
         causal = torch.ones(S, S, dtype=torch.bool, device=Q.device).tril()
