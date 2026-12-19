@@ -60,6 +60,8 @@ jobs:
           uv pip install --no-sources --torch-backend=cpu -e '.[vision,hf]' -c constraints.txt
       - name: config validation
         run: uv run --no-sync tests/config.py
+      - name: "torchure command: each subcommand reaches its module's parser, argv passes through"
+        run: uv run --no-sync tests/cli.py
       - name: placement types (no process group)
         run: uv run --no-sync tests/placement.py
       - name: collective ops (gloo, 4 ranks)

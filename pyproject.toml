@@ -6,32 +6,75 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name="giyushino", email="allanzhang440@gmail.com" }]
 
+# 3.14 is the floor the code needs today: dataloader/replay.py and sources.py
+# read .zst through the stdlib `compression.zstd` (new in 3.14), and the
+# trainer imports replay.py. docs/install.md has what was tested and what a
+# 3.12 floor would take.
 requires-python = "==3.14.*"
 keywords = ["pytorch", "training"]
 
+# the ranges are what the cpu suites were run on (docs/install.md), not a
+# guess. uv.lock holds the exact versions a dev box and ci install.
 dependencies = [
-    "torch==2.14.1",
-    "numpy==2.4.6",
-    "tokenizers",
+    # < 2.13 has no dist.all_gather_single / reduce_scatter_single
+    "torch>=2.13,<2.17",
+    "numpy>=2.3,<2.6",
+    # 1.0 dropped Tokenizer.token_to_id, which the loaders call
+    "tokenizers>=0.23,<1",
     # revision-aware weight downloads; also used by tokenizers
     "huggingface-hub>=1",
     # parquet sources (dataloader/sources.py)
-    "pyarrow",
+    "pyarrow>=24",
 ]
 
+[project.scripts]
+torchure = "torchure.cli:main"
 
-# torch comes from pytorch's cuda 13.2 index, not pypi's default build:
-# cuda 13's cublas/cudnn are +22% tok/s on h100 over cuda 12 (0.6B ddp,
-# 195k -> 238k; notes/TORCHTITAN_COMPARE.md), and b300s need cuda >= 13.1.
-# needs nvidia driver >= 580.
-# for an older driver, delete [tool.uv.sources] below and `uv lock`.
+# which torch build `uv sync` installs is a dependency group, so choosing
+# another one is a flag and not an edit to this file:
+#
+#   uv sync                                      cuda 13.2 build (the default group)
+#   uv sync --no-default-groups --group cu126    cuda 12.6 build, for nvidia drivers < 580
+#   uv sync --no-default-groups --group cpu      cpu-only build
+#   uv sync --no-default-groups                  pypi's torch for your platform
+#
+# cu132 is the default because it is what the numbers in notes/ were
+# measured on: cuda 13's cublas/cudnn are +22% tok/s on h100 over cuda 12
+# (0.6B ddp, 195k -> 238k; notes/TORCHTITAN_COMPARE.md), and b300s need
+# cuda >= 13.1. it needs nvidia driver >= 580; with an older driver use
+# cu126 (pypi's linux build is cuda 13.0, so it is no help there).
+# pip and `uv pip install` do not read groups: they take whatever torch
+# build you point them at (docs/install.md).
+[dependency-groups]
+cu132 = ["torch==2.14.1"]
+cu126 = ["torch==2.14.1"]
+cpu = ["torch==2.14.1"]
+
+[tool.uv]
+default-groups = ["cu132"]
+conflicts = [[{ group = "cu132" }, { group = "cu126" }, { group = "cpu" }]]
+
 [[tool.uv.index]]
 name = "pytorch-cu132"
 url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
-torch = { index = "pytorch-cu132" }
+torch = [
+    { index = "pytorch-cu132", group = "cu132" },
+    { index = "pytorch-cu126", group = "cu126" },
+    { index = "pytorch-cpu", group = "cpu" },
+]
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.16"]
