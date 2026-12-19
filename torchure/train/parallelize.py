@@ -13,7 +13,7 @@ from torchure.parallelism.expert_parallel import EP
 from torchure.parallelism.fsdp2 import FSDP
 from torchure.parallelism.pipeline_parallel import PP
 from torchure.parallelism.tensor_parallel import TP
-from torchure.utils import debug_time
+from torchure.profiling.phases import timed
 
 # config dtype names (fsdp param / reduce dtype, ddp reduce dtype)
 _DTYPES = {
@@ -50,7 +50,7 @@ class ParallelContext:
         self.cp: CP | None = None
         self.pp: PP | None = None
 
-    @debug_time
+    @timed("build_model")
     def build_model(self) -> nn.Module:
         """
         build, initialize and parallelize the model. sets self.dp,
@@ -92,6 +92,37 @@ class ParallelContext:
             self._init_shards(model)
             self._parallelize(model)  # ddp, replicating what tp left
         return model
+
+    def plan(self) -> nn.Module:
+        """
+        the --dry-run build: the model on the meta device, cut the way
+        build_model cuts it (pp keeps this stage's layers, tp and ep rewrite
+        shapes, cp checks its plan), and nothing allocated or initialized.
+        what comes back holds this rank's shapes before fsdp's dim-0 split,
+        which `local_numel` accounts for. sets self.pp / tp / cp / ep.
+        """
+        model_cfg = self.config["model"]
+        with torch.device("meta"):
+            model = build_model(model_cfg["name"], model_cfg["config"])
+        self.pp = self._pipeline_parallelize(model)
+        self.tp = self._tensor_parallelize(model)
+        self.cp = self._context_parallelize(model)
+        self.ep = self._expert_parallelize(model)
+        return model
+
+    def local_numel_of(self, param: nn.Parameter) -> int:
+        """
+        elements of `param` (of a model from `plan`) this rank stores: its
+        shape as it is under ddp; under fsdp its rows are split over
+        dp_shard, padded up to a whole row per rank (fsdp2.py).
+        """
+        shards = self.mesh.size("dp_shard") if self.parallelism == "fsdp" else 1
+        rows = param.shape[0] if param.dim() else 1
+        return -(-rows // shards) * (param.numel() // max(rows, 1))
+
+    def local_numel(self, model: nn.Module) -> int:
+        """elements of every param this rank stores, for a model from `plan`."""
+        return sum(self.local_numel_of(param) for param in model.parameters())
 
     def _parallelize(self, model: nn.Module) -> None:
         """
@@ -244,7 +275,7 @@ class ParallelContext:
             overlap=tp_cfg["overlap"] if sequence_parallel else "none",
         )
 
-    @debug_time
+    @timed("compile")
     def compile(self, model: nn.Module) -> None:
         """
         compile each block's forward: identical blocks share one graph, and

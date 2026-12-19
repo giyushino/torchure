@@ -15,16 +15,29 @@ benchmark mode (fixed step count, no checkpointing, prints tokens/sec, peak
 memory and the steady-state tokens/sec past --warmup-steps):
 
     uv run -m torchure.train.train --config configs/qwen3_dense_climbmix.json --steps 20
+
+preflight (nothing trained or written; train/preflight.py), under the same
+launcher and rank count as the run:
+
+    uv run torchrun --nproc-per-node 8 -m torchure.train.train --config ... --dry-run
+
+exit status: 0 done (or stopped by SIGTERM with a checkpoint); 3 stopped by a
+non-finite loss or grad norm, on every rank, with no checkpoint past the last
+finite save.
 """
 
 import argparse
 import os
+import sys
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 
-from torchure.train.trainer import Trainer
+from torchure.train.trainer import NonFiniteError, Trainer
+
+# exit status of a run stopped by a non-finite loss / grad norm
+NONFINITE_EXIT = 3
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,7 +69,15 @@ def parse_args() -> argparse.Namespace:
         "--stop-after", type=int,
         help="train at most this many additional steps, checkpoint, and exit; keep the full LR schedule",
     )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="preflight: build the mesh and the model on the meta device, open the data and "
+             "eval sources, print parameter / token / FLOP counts and a per-rank memory "
+             "estimate, and exit 0 without training or writing anything (train/preflight.py)",
+    )
     args = parser.parse_args()
+    if args.dry_run and (args.steps is not None or args.stop_after is not None):
+        parser.error("--dry-run cannot be combined with --steps or --stop-after")
     if args.stop_after is not None and (args.stop_after < 1 or args.steps is not None):
         parser.error("--stop-after must be positive and cannot be combined with --steps")
     return args
@@ -89,6 +110,8 @@ def main() -> None:
     backend = args.backend or ("nccl" if torch.cuda.is_available() else "gloo")
     dist.init_process_group(backend, timeout=timedelta(minutes=10))
 
+    code = 0
+    trainer = None
     try:
         trainer = Trainer(
             args.config,
@@ -97,14 +120,28 @@ def main() -> None:
             world_size=world_size,
             benchmark=args.steps is not None,
             flex_cp=args.flex_cp,
+            dry_run=args.dry_run,
         )
-        if args.steps is not None:
+        if args.dry_run:
+            # the report is printed; nothing to train
+            pass
+        elif args.steps is not None:
             trainer.train_n_step_test(args.steps, args.warmup_steps)
         else:
             trainer.train(max_steps=args.stop_after)
+    except NonFiniteError as error:
+        # every rank raised it on the same step (Trainer._abort_nonfinite),
+        # so all leave together; nonzero so a launcher doesn't call it done
+        print(f"rank {rank}: {error}", file=sys.stderr)
+        code = NONFINITE_EXIT
     finally:
+        if trainer is not None:
+            # the data workers, before interpreter exit (Trainer.close)
+            trainer.close()
         if dist.is_initialized():
             dist.destroy_process_group()
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
