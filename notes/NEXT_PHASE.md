@@ -1,3 +1,5 @@
+> **Superseded (2026-12-18):** the current roadmap is [ROADMAP_2027.md](ROADMAP_2027.md). This file is kept as the dated record and is no longer updated.
+
 # Reproducible training and architecture experiments
 
 Authorized December 16, 2026. Development uses GPUs 2 and 3, both H100 NVL
