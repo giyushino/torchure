@@ -111,6 +111,7 @@ def main() -> None:
     dist.init_process_group(backend, timeout=timedelta(minutes=10))
 
     code = 0
+    failed = False
     trainer = None
     try:
         trainer = Trainer(
@@ -134,11 +135,16 @@ def main() -> None:
         # so all leave together; nonzero so a launcher doesn't call it done
         print(f"rank {rank}: {error}", file=sys.stderr)
         code = NONFINITE_EXIT
+    except BaseException:
+        # don't block on destroy_process_group() if a single rank failed
+        # (e.g. CUDA OOM while peers are inside NCCL); let torchrun tear down
+        failed = True
+        raise
     finally:
         if trainer is not None:
             # the data workers, before interpreter exit (Trainer.close)
             trainer.close()
-        if dist.is_initialized():
+        if dist.is_initialized() and not failed:
             dist.destroy_process_group()
     if code:
         sys.exit(code)
