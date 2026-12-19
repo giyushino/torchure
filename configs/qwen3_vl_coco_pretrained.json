@@ -1,0 +1,11 @@
+{
+  "base": "qwen3_vl_coco.json",
+  "model": {
+    "config": {
+      "ffn_dim": 3072,
+      "vision_weights": "hf://google/siglip-base-patch16-224",
+      "text_weights": "hf://Qwen/Qwen3-0.6B"
+    }
+  },
+  "run_name": "qwen3_vl_coco_pretrained"
+}

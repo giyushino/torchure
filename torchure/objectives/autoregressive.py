@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from torchure.loss.cross_entropy import cross_entropy_loss
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
+from torchure.objectives.image_control import shuffle_images
 
 
 def model_inputs(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -49,12 +50,16 @@ class ARObjective:
         ignore_index: int = -100,
         fused_linear_ce: bool = True,
         ce_chunk_size: int = 4096,
+        # the vlm control (objectives/image_control.py): in eval mode, give
+        # every row another row's image
+        shuffle_images: bool = False,
     ):
         # fused_linear_ce needs the model to expose lm_head.weight and accept
         # return_final_hidden
         self.ignore_index = ignore_index
         self.fused_linear_ce = fused_linear_ce
         self.ce_chunk_size = ce_chunk_size
+        self.shuffle_images = shuffle_images
         # the run's tensor parallel, if any (set by the trainer). the fused
         # path reads the head weight directly, so it has to do what the head's
         # tp hooks would have done
@@ -69,6 +74,8 @@ class ARObjective:
         return (labels[:, 1:] != self.ignore_index).sum()
 
     def compute_loss(self, model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        if self.shuffle_images and not model.training:
+            batch = shuffle_images(batch)
         # a batch held by an older checkpoint has no source
         source = batch.get("source") if self.source_loss is not None else None
         if self.fused_linear_ce:
