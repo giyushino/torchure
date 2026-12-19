@@ -92,6 +92,8 @@ jobs:
         run: uv run --no-sync tests/models.py
       - name: "experimental archs: diffusion, looped, vlm, dit (gloo, 2 ranks)"
         run: uv run --no-sync tests/experimental_archs.py
+      - name: "looped: random depth, truncated backprop, state injection; ranks agree on depth; fsdp / tp / pp resume (gloo, up to 4 ranks)"
+        run: uv run --no-sync tests/looped_depth.py
       - name: "hf import against transformers: local safetensors, selective range reads (no network)"
         run: uv run --no-sync tests/hf_import.py --repo none
 
