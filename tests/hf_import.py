@@ -4,13 +4,17 @@ reference here and only an optional dependency (the `hf` extra).
 
 run: uv run --extra hf tests/hf_import.py [--repo hf://Qwen/Qwen3-0.6B] [--device cpu]
 
-  1. local: a small random Qwen3ForCausalLM saved by transformers, as one
-     file and as several shards, read back by the importer. no network.
+  1. local: a small random Qwen3ForCausalLM and LlamaForCausalLM (tied, the
+     3.2 1B layout, and untied, 8B's) saved by transformers, as one file and
+     as several shards, read back by the importer. no network.
   2. hub (skip with --repo none): the real weights, using the same Hub
-     snapshot cache as transformers.
+     snapshot cache as transformers. llama's repos are gated:
+     --repo hf://meta-llama/Llama-3.2-1B needs HF_TOKEN and an accepted license.
 
 each compares fp32 logits on the same ids, with and without right padding,
-and every tensor bit for bit.
+and every tensor bit for bit. also: range-read (streaming) loads, sharded /
+pipeline-stage initialization, export back to transformers, and kv-cached
+against uncached decoding.
 """
 
 import argparse
@@ -21,25 +25,63 @@ from unittest.mock import Mock
 
 import torch
 from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    LlamaConfig,
+    LlamaForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 from tokenizers import Tokenizer, models
 
 from torchure.models.hf_import import from_hf, open_repo, read_header, read_tensors, weight_files
-from torchure.models.hf_import import load_hf_weights
+from torchure.models.hf_import import hf_weight_key, load_hf_weights
 from torchure.checkpoint.layout import ShardLayout
 from torchure.inference.hf_export import export_hf
-from torchure.models.hf_import import hf_model_config
+from torchure.inference.kv_cache import CachedDecoder
+from torchure.models.hf_import import IMPORTERS, MODEL_TYPES, hf_model_config
+from torchure.models.llama3.llama3 import Llama3
+from torchure.models.qwen3.qwen3 import Qwen3
 
 TINY = Qwen3Config(
     vocab_size=512, hidden_size=64, intermediate_size=160, num_hidden_layers=3,
     num_attention_heads=4, num_key_value_heads=2, head_dim=24, rope_theta=1_000_000,
     tie_word_embeddings=True,
 )
+# the llama 3.2 1B layout in small: tied head, rope base 500k, eps 1e-5, an
+# mlp width that is not 4x, gqa. head_dim is hidden_size / heads
+LLAMA = dict(
+    vocab_size=512, hidden_size=64, intermediate_size=176, num_hidden_layers=3,
+    num_attention_heads=4, num_key_value_heads=2, rope_theta=500_000.0, rms_norm_eps=1e-5,
+    bos_token_id=1, eos_token_id=2,
+)
+TINY_LLAMA = LlamaConfig(**LLAMA, tie_word_embeddings=True)
+# llama 3 8B's: its own lm_head.weight in the file
+TINY_LLAMA_UNTIED = LlamaConfig(**LLAMA, tie_word_embeddings=False)
+# (label, transformers class, its config, our model name, our class)
+FAMILIES = (
+    ("qwen3", Qwen3ForCausalLM, TINY, "qwen3_dense", Qwen3),
+    ("llama tied", LlamaForCausalLM, TINY_LLAMA, "llama3", Llama3),
+    ("llama untied", LlamaForCausalLM, TINY_LLAMA_UNTIED, "llama3", Llama3),
+)
+
+
+def random_reference(cls, config):
+    """transformers' init leaves every norm weight at 1: perturb, so a swapped norm shows."""
+    reference = cls(config)
+    with torch.no_grad():
+        for name, param in reference.named_parameters():
+            if param.ndim == 1:
+                param.add_(0.3 * torch.randn_like(param))
+            elif "embed_tokens" in name or "lm_head" in name:
+                param.mul_(8)  # logits of order 1-10 instead of 0.1
+    return reference.eval()
 
 
 @torch.no_grad()
 def compare(location: str, reference, vocab: int, device: str, tol: float, *,
-            stream: bool = False) -> str:
+            stream: bool = False, expect: type | None = None) -> str:
     reference = reference.float().to(device).eval()
     saved = reference.state_dict()
     tensors = 0
@@ -48,6 +90,9 @@ def compare(location: str, reference, vocab: int, device: str, tol: float, *,
         tensors += 1
 
     model = from_hf(location, stream=stream).to(device).eval()
+    assert expect is None or type(model) is expect, type(model)
+    tied = model.lm_head.weight is model.token_emb.weight
+    assert tied == reference.config.tie_word_embeddings, "the tie was not carried over"
     torch.manual_seed(0)
     ids = torch.randint(0, vocab, (3, 48), device=device)
     ours, theirs = model(ids), reference(input_ids=ids).logits
@@ -69,16 +114,63 @@ def compare(location: str, reference, vocab: int, device: str, tol: float, *,
 
 
 def test_local():
-    torch.manual_seed(0)
-    reference = Qwen3ForCausalLM(TINY)
-    for shard_size in (None, "200KB"):
-        with tempfile.TemporaryDirectory() as path:
-            kwargs = {} if shard_size is None else {"max_shard_size": shard_size}
-            reference.save_pretrained(path, **kwargs)
-            files = weight_files(open_repo(path))
-            assert (len(files) > 1) == (shard_size is not None), files
-            print(f"local, {len(files)} file(s): "
-                  f"{compare(path, reference, TINY.vocab_size, 'cpu', 1e-4)}")
+    for label, cls, tiny, name, ours in FAMILIES:
+        torch.manual_seed(0)
+        # qwen3 keeps transformers' own init, as this test always had
+        reference = cls(tiny) if name == "qwen3_dense" else random_reference(cls, tiny)
+        for shard_size in (None, "200KB"):
+            with tempfile.TemporaryDirectory() as path:
+                kwargs = {} if shard_size is None else {"max_shard_size": shard_size}
+                reference.save_pretrained(path, **kwargs)
+                files = weight_files(open_repo(path))
+                assert (len(files) > 1) == (shard_size is not None), files
+                stored = {name for file in files for name in read_header(open_repo(path), file)[0]}
+                assert ("lm_head.weight" in stored) == (not tiny.tie_word_embeddings), label
+                print(f"local {label}, {len(files)} file(s): "
+                      f"{compare(path, reference, tiny.vocab_size, 'cpu', 1e-4, expect=ours)}")
+                # the streaming path: only byte ranges, in small chunks, as over http
+                ranges = Mock(wraps=open_repo(path))
+                ranges.http = True
+                want = from_hf(path)
+                model = from_hf(path)
+                params = dict(model.named_parameters())
+                with torch.no_grad():
+                    for param in params.values():
+                        param.zero_()
+                load_hf_weights(model, path, name, tensors=read_tensors(
+                    ranges, chunk_mb=0.01, threads=2,
+                    include=lambda key, name=name, params=params: (
+                        hf_weight_key(key, name, params) in params),
+                ))
+                assert ranges.read.call_count > len(params) and not ranges.local_path.called
+                for key, param in want.named_parameters():
+                    assert torch.equal(params[key], param), key
+
+
+def test_llama_config():
+    """config.json -> models/llama3 arguments, and what the importer refuses."""
+    hf = json.loads(TINY_LLAMA.to_json_string())
+    assert MODEL_TYPES[hf["model_type"]] == "llama3"
+    config_of = IMPORTERS["llama3"][0]
+    assert config_of(hf) == {
+        "num_layers": 3, "num_heads": 4, "num_kv_heads": 2, "emb_dim": 64, "vocab_size": 512,
+        "ffn_dim": 176, "norm_eps": 1e-5, "rope_base": 500_000.0, "tie_embeddings": True,
+    }
+    assert not config_of(json.loads(TINY_LLAMA_UNTIED.to_json_string()))["tie_embeddings"]
+    # transformers 4.x wrote rope_theta at the top level (the hub's llama repos do)
+    flat = {k: v for k, v in hf.items() if k != "rope_parameters"}
+    flat |= {"rope_theta": 500_000.0, "rope_scaling": None}
+    assert config_of(flat) == config_of(hf)
+    for bad in ({"hidden_act": "gelu"}, {"attention_bias": True}, {"mlp_bias": True},
+                {"head_dim": 24}, {"model_type": "qwen3"},
+                {"rope_parameters": {"rope_theta": 500_000.0, "rope_type": "llama3", "factor": 8}}):
+        try:
+            config_of(hf | bad)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"imported an unsupported llama config: {bad}")
+    print("llama config mapping: rope base, eps, mlp width, tie; unsupported variants rejected")
 
 
 def test_selective_reads():
@@ -121,8 +213,12 @@ def test_selective_reads():
 
 
 def test_sharded_initialization():
+    for label, cls, tiny, name, _ in FAMILIES:
+        sharded_initialization(label, cls(tiny), name, tiny.tie_word_embeddings)
+
+
+def sharded_initialization(label: str, reference, model_name: str, tied: bool):
     torch.manual_seed(42)
-    reference = Qwen3ForCausalLM(TINY)
     with tempfile.TemporaryDirectory() as path:
         reference.save_pretrained(path)
         full = dict(from_hf(path).named_parameters())
@@ -135,7 +231,7 @@ def test_sharded_initialization():
                 size = (param.shape[0] + 2) // 3
                 param.data = torch.empty((size, *param.shape[1:]))
             layout = ShardLayout((3,), (rank,), splits, shapes)
-            load_hf_weights(model, path, layout=layout)
+            load_hf_weights(model, path, model_name, layout=layout)
             for name, param in model.named_parameters():
                 start = rank * param.shape[0]
                 expected = torch.zeros_like(param)
@@ -143,40 +239,73 @@ def test_sharded_initialization():
                 expected[:len(part)] = part
                 torch.testing.assert_close(param, expected, atol=0, rtol=0)
         # A final pipeline stage owns lm_head but not token_emb. HF only
-        # stores the embedding copy of this tied parameter.
+        # stores the embedding copy of a tied parameter; an untied repo has
+        # both, and the head must get its own in either read order.
+        tensors = list(read_tensors(open_repo(path)))
+        for order in (tensors, tensors[::-1]):
+            stage = from_hf(path)
+            stage.token_emb = torch.nn.Identity()
+            stage.blocks[0] = torch.nn.Identity()
+            with torch.no_grad():
+                for param in stage.parameters():
+                    param.zero_()
+            params = dict(stage.named_parameters())
+            load_hf_weights(stage, path, model_name, tensors=(
+                (name, tensor) for name, tensor in order
+                if hf_weight_key(name, model_name, params) in params
+            ))
+            for name, param in stage.named_parameters():
+                key = "token_emb.weight" if tied and name == "lm_head.weight" else name
+                torch.testing.assert_close(param, full[key], atol=0, rtol=0)
+        # the first stage: the embedding, no head
         stage = from_hf(path)
-        stage.token_emb = torch.nn.Identity()
-        stage.blocks[0] = torch.nn.Identity()
+        stage.lm_head = torch.nn.Identity()
         with torch.no_grad():
             for param in stage.parameters():
                 param.zero_()
         load_hf_weights(stage, path)
         for name, param in stage.named_parameters():
-            key = "token_emb.weight" if name == "lm_head.weight" else name
-            torch.testing.assert_close(param, full[key], atol=0, rtol=0)
-    print("local HF initialization: uneven shards and padding match full weights")
+            torch.testing.assert_close(param, full[name], atol=0, rtol=0)
+        if not tied:
+            assert not torch.equal(full["lm_head.weight"], full["token_emb.weight"])
+    print(f"local HF initialization, {label}: uneven shards, padding and pipeline stages "
+          "match full weights")
 
 
 def test_export():
+    for label, cls, tiny, name, _ in FAMILIES:
+        export_round_trip(label, random_reference(cls, tiny), name)
+
+
+def export_round_trip(label: str, reference, model_name: str):
+    tiny = reference.config
     with tempfile.TemporaryDirectory() as path:
-        reference = Qwen3ForCausalLM(TINY).eval()
         reference.save_pretrained(path)
         model = from_hf(path).eval()
         tok = Tokenizer(models.WordLevel(
             {"[UNK]": 0, "<|endoftext|>": 1, "<|fim_pad|>": 2}, unk_token="[UNK]",
         ))
         config = {
-            "model": {"name": "qwen3_dense", "config": hf_model_config(path)},
+            "model": {"name": model_name, "config": hf_model_config(path)},
             "data": {"eos_token": "<|endoftext|>", "pad_token": "<|fim_pad|>"},
         }
         destination = str(Path(path) / "export")
         export_hf(model, config, tok, destination)
         restored = AutoModelForCausalLM.from_pretrained(destination).float().eval()
-        ids = torch.randint(0, TINY.vocab_size, (2, 13))
+        assert type(restored) is type(reference), type(restored)
+        assert restored.config.tie_word_embeddings == tiny.tie_word_embeddings
+        ids = torch.randint(0, tiny.vocab_size, (2, 13))
         with torch.no_grad():
             torch.testing.assert_close(
                 restored(ids).logits, reference(ids).logits, atol=1e-5, rtol=1e-5,
             )
+            # torchure -> transformers on the exported files, not via the reference
+            torch.testing.assert_close(restored(ids).logits, model(ids), atol=1e-5, rtol=1e-5)
+        # and back: the export is itself importable, bit for bit
+        again = dict(from_hf(destination).named_parameters())
+        for name, param in model.named_parameters():
+            assert torch.equal(again[name], param), name
+        assert hf_model_config(destination) == hf_model_config(path)
         assert Tokenizer.from_file(str(Path(destination) / "tokenizer.json")).to_str() == tok.to_str()
         tokenizer = AutoTokenizer.from_pretrained(destination)
         assert tokenizer.apply_chat_template(
@@ -188,7 +317,41 @@ def test_export():
             pass
         else:
             raise AssertionError("export overwrote an existing directory")
-    print("HF export: transformers logits match, tokenizer preserved, overwrite rejected")
+    print(f"HF export, {label}: transformers logits match, reimport identical, "
+          "tokenizer preserved, overwrite rejected")
+
+
+@torch.no_grad()
+def test_kv_cache():
+    """kv-cached decoding of an imported model: same logits and greedy tokens as without."""
+    for label, cls, tiny, _, _ in FAMILIES:
+        torch.manual_seed(1)
+        reference = random_reference(cls, tiny)
+        with tempfile.TemporaryDirectory() as path:
+            reference.save_pretrained(path)
+            model = from_hf(path).eval()
+        prompt = torch.randint(0, tiny.vocab_size, (2, 9))
+        new = 24
+        plain, cached = prompt, prompt
+        cache = CachedDecoder(model, prompt.size(1) + new)
+        worst = 0.0
+        for _ in range(new):
+            want = model(plain)[:, -1]
+            got = cache(cached[:, cache.length:])
+            worst = max(worst, (got - want).abs().max().item())
+            assert torch.equal(got.argmax(-1), want.argmax(-1)), f"{label}: greedy token differs"
+            plain = torch.cat([plain, want.argmax(-1, keepdim=True)], dim=1)
+            cached = torch.cat([cached, got.argmax(-1, keepdim=True)], dim=1)
+        assert torch.equal(plain, cached)
+        assert worst < 1e-4, f"{label}: cached logits differ by {worst}"
+        # and the same continuation as transformers' own (cached) greedy decoding
+        theirs = reference.generate(
+            prompt, max_new_tokens=new, do_sample=False, pad_token_id=0, eos_token_id=None,
+            use_cache=True,
+        )
+        assert torch.equal(theirs, cached), f"{label}: greedy continuation differs from transformers"
+        print(f"kv cache, {label}: {new} greedy tokens equal uncached and transformers.generate, "
+              f"logits max abs diff {worst:.2e}")
 
 
 def test_hub(repo: str, device: str, *, stream: bool = False):
@@ -205,9 +368,11 @@ if __name__ == "__main__":
     parser.add_argument("--stream", action="store_true", help="test cold Hub weight streaming")
     args = parser.parse_args()
     test_selective_reads()
+    test_llama_config()
     test_local()
     test_sharded_initialization()
     test_export()
+    test_kv_cache()
     if args.repo != "none":
         test_hub(args.repo, args.device, stream=args.stream)
     print("all hf import tests passed")

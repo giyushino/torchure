@@ -19,11 +19,13 @@ locations:
     https://host/prefix              any server that honors Range
     /abs/or/relative/dir             local disk
 
-proof of concept: qwen3 only, loaded unsharded on one process. another
-model needs a `<name>_config` (config.json -> model config) and a
-`<name>_key` (hf tensor name -> state_dict name) in IMPORTERS.
+models: qwen3 (`qwen3_dense`) and llama (`llama3`: llama 3 / 3.1 / 3.2, tied
+or untied head), picked by config.json's model_type. another model needs a
+`<name>_config` (config.json -> model config) and a `<name>_key` (hf tensor
+name -> state_dict name) in IMPORTERS, and its model_type in MODEL_TYPES.
 
 run: uv run -m torchure.models.hf_import hf://Qwen/Qwen3-0.6B --prompt "The capital of France is"
+     uv run -m torchure.models.hf_import hf://meta-llama/Llama-3.2-1B --prompt "The capital of France is"
 """
 
 import json
@@ -188,18 +190,22 @@ def read_tensors(reader: Reader, chunk_mb: float = 16, threads: int = 8, *,
 # qwen3
 
 
-def qwen3_config(hf: dict) -> dict:
-    """a `qwen3_dense` model config from the repo's config.json."""
-    assert hf["model_type"] == "qwen3", f"model_type {hf['model_type']!r}, not qwen3"
-    # what models/qwen3 hardcodes
+def _rope(hf: dict) -> dict:
     # transformers 5 nests the rope settings; 4.x has them at the top level
     rope = hf.get("rope_parameters") or {
         "rope_theta": hf["rope_theta"],
         "rope_type": (hf.get("rope_scaling") or {}).get("rope_type", "default"),
     }
-    assert rope["rope_theta"] == 1_000_000 and rope["rope_type"] == "default", (
-        f"unsupported rope {rope}"
-    )
+    assert rope.get("rope_type", "default") == "default", f"unsupported rope {rope}"
+    return rope
+
+
+def qwen3_config(hf: dict) -> dict:
+    """a `qwen3_dense` model config from the repo's config.json."""
+    assert hf["model_type"] == "qwen3", f"model_type {hf['model_type']!r}, not qwen3"
+    # what models/qwen3 hardcodes
+    rope = _rope(hf)
+    assert rope["rope_theta"] == 1_000_000, f"unsupported rope {rope}"
     assert hf["hidden_act"] == "silu" and not hf["attention_bias"]
     assert hf["tie_word_embeddings"], "models/qwen3 ties lm_head to the embedding"
     return {
@@ -233,19 +239,95 @@ def qwen3_key(name: str) -> str | None:
     return f"blocks.{m[1]}.{_QWEN3_LAYER[m[2]]}.{m[3]}"
 
 
-IMPORTERS = {"qwen3_dense": (qwen3_config, qwen3_key)}
+# llama 3
+
+
+def llama3_config(hf: dict) -> dict:
+    """
+    a `llama3` model config from the repo's config.json. models/llama3 takes
+    the rope base, norm eps, mlp width and the tie as arguments, so any plain
+    LlamaForCausalLM maps (3.2 1B / 3B tie the head, 3 / 3.1 8B do not).
+    """
+    assert hf["model_type"] == "llama", f"model_type {hf['model_type']!r}, not llama"
+    assert hf["hidden_act"] == "silu", f"unsupported activation {hf['hidden_act']!r}"
+    assert not hf.get("attention_bias") and not hf.get("mlp_bias"), "models/llama3 has no biases"
+    head_dim = hf["hidden_size"] // hf["num_attention_heads"]
+    # models/llama3 has no separate head_dim (and no qk-norm)
+    assert hf.get("head_dim") in (None, head_dim), f"head_dim {hf['head_dim']} != {head_dim}"
+    return {
+        "num_layers": hf["num_hidden_layers"],
+        "num_heads": hf["num_attention_heads"],
+        "num_kv_heads": hf.get("num_key_value_heads") or hf["num_attention_heads"],
+        "emb_dim": hf["hidden_size"],
+        "vocab_size": hf["vocab_size"],
+        "ffn_dim": hf["intermediate_size"],
+        "norm_eps": hf["rms_norm_eps"],
+        "rope_base": _rope(hf)["rope_theta"],
+        "tie_embeddings": bool(hf.get("tie_word_embeddings", True)),
+    }
+
+
+_LLAMA3_LAYER = {
+    "self_attn": "attn", "mlp": "ffn",
+    "input_layernorm": "norm1", "post_attention_layernorm": "norm2",
+}
+
+
+def llama3_key(name: str) -> str | None:
+    """
+    an hf tensor name -> its models/llama3 state_dict name. lm_head.weight
+    keeps its name: an untied model has that parameter, a tied one does not
+    (named_parameters lists the shared weight once, as token_emb.weight) and
+    hf_weight_key drops it.
+    """
+    if name == "lm_head.weight":
+        return "lm_head.weight"
+    if name == "model.embed_tokens.weight":
+        return "token_emb.weight"
+    if name == "model.norm.weight":
+        return "norm.weight"
+    m = re.fullmatch(r"model\.layers\.(\d+)\.(\w+)\.(.+)", name)
+    assert m and m[2] in _LLAMA3_LAYER, f"unexpected tensor {name!r}"
+    return f"blocks.{m[1]}.{_LLAMA3_LAYER[m[2]]}.{m[3]}"
+
+
+# model name -> (config.json -> model config, hf tensor name -> state_dict name)
+IMPORTERS = {
+    "qwen3_dense": (qwen3_config, qwen3_key),
+    "llama3": (llama3_config, llama3_key),
+}
+# config.json's model_type -> model name
+MODEL_TYPES = {"qwen3": "qwen3_dense", "llama": "llama3"}
+
+
+def hf_model_name(hf: dict) -> str:
+    """the IMPORTERS entry for a repo's config.json."""
+    model_type = hf.get("model_type")
+    assert model_type in MODEL_TYPES, (
+        f"no importer for model_type {model_type!r}; supported: {sorted(MODEL_TYPES)}"
+    )
+    return MODEL_TYPES[model_type]
 
 
 def hf_weight_key(name: str, model_name: str, params: dict) -> str | None:
-    """Resolve tied embeddings on a pipeline stage that holds only the head."""
+    """
+    the parameter of `params` an hf tensor fills, given what this process
+    holds. a tied head is stored once, as the embedding: a pipeline stage
+    that holds only the head takes it from there. a head tensor the model
+    has no parameter for (tied, or another stage's) is not loaded.
+    """
     key = IMPORTERS[model_name][1](name)
     if key == "token_emb.weight" and key not in params and "lm_head.weight" in params:
         return "lm_head.weight"
+    if key == "lm_head.weight" and key not in params:
+        return None
     return key
 
 
-def hf_model_config(location: str, model_name: str = "qwen3_dense") -> dict:
-    return IMPORTERS[model_name][0](json.loads(open_repo(location).read("config.json")))
+def hf_model_config(location: str, model_name: str | None = None) -> dict:
+    """the model config for a repo; model_name None = by config.json's model_type."""
+    hf = json.loads(open_repo(location).read("config.json"))
+    return IMPORTERS[model_name or hf_model_name(hf)][0](hf)
 
 
 def _model_tensors(reader: Reader, model_name: str):
@@ -254,19 +336,25 @@ def _model_tensors(reader: Reader, model_name: str):
 
 
 @torch.no_grad()
-def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_dense",
+def load_hf_weights(model: nn.Module, location: str, model_name: str | None = None,
                     tensors=None, *, stream: bool = False,
                     layout: ShardLayout | None = None) -> None:
     """
     copy the repo's weights into `model` (already built, any float dtype).
     every parameter must be filled exactly once, with the stored shape.
     `tensors`: a read_tensors() of the location that is already running.
+    model_name None = by the repo's config.json.
     """
+    if model_name is None:
+        model_name = hf_model_name(json.loads(open_repo(location).read("config.json")))
     params = dict(model.named_parameters())  # a tied weight appears once
     def key_of(name):
         return hf_weight_key(name, model_name, params)
 
     missing = set(params)
+    # a head filled from the embedding (hf_weight_key). an untied repo also
+    # stores the real lm_head.weight, which wins in either file order
+    borrowed = set()
     layout = layout or ShardLayout()
     if tensors is None:
         tensors = read_tensors(
@@ -276,6 +364,13 @@ def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_de
         key = key_of(name)
         if key is None:
             continue
+        if key != IMPORTERS[model_name][1](name):
+            if key not in missing:
+                continue
+            borrowed.add(key)
+        elif key in borrowed:
+            borrowed.remove(key)
+            missing.add(key)
         assert key in missing, f"{name!r} -> {key!r}: not a parameter, or loaded twice"
         param = params[key]
         shape = layout.shapes.get(id(param), tuple(param.shape))
@@ -290,10 +385,15 @@ def load_hf_weights(model: nn.Module, location: str, model_name: str = "qwen3_de
     assert not missing, f"{location}: no weights for {sorted(missing)}"
 
 
-def from_hf(location: str, model_name: str = "qwen3_dense", *, stream: bool = False) -> nn.Module:
-    """Build and fill the model; stream=True bypasses the Hub weight cache."""
+def from_hf(location: str, model_name: str | None = None, *, stream: bool = False) -> nn.Module:
+    """
+    Build and fill the model; stream=True bypasses the Hub weight cache.
+    model_name None = by config.json's model_type.
+    """
     reader = open_repo(location, stream=stream)
-    config = IMPORTERS[model_name][0](json.loads(reader.read("config.json")))
+    hf = json.loads(reader.read("config.json"))
+    model_name = model_name or hf_model_name(hf)
+    config = IMPORTERS[model_name][0](hf)
     tensors = _model_tensors(reader, model_name)
     # Importing the model implementations is appreciable on a cold process;
     # do it while the first network requests are already in flight.
