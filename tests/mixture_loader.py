@@ -377,7 +377,7 @@ def test_http(tmp: str, local_mix: str) -> None:
 
 
 def test_config(mix: str) -> None:
-    base = os.path.join(ROOT, "configs/qwen3_dense_climbmix.json")
+    base = os.path.join(ROOT, "configs/examples/qwen3_dense_climbmix.json")
     with tempfile.TemporaryDirectory() as tmp:
         both = os.path.join(tmp, "both.json")
         with open(both, "w") as f:

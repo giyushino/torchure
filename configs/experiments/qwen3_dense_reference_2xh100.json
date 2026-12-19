@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_dense_climbmix.json",
+  "base": "../examples/qwen3_dense_climbmix.json",
   "run_name": "qwen3_dense_reference_10bt",
   "mesh": {"dp": 2},
   "log_every": 10,

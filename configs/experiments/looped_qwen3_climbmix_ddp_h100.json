@@ -1,5 +1,5 @@
 {
-  "base": "looped_qwen3_climbmix.json",
+  "base": "../examples/looped_qwen3_climbmix.json",
   "mesh": {
     "dp": 4
   },

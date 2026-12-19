@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_dit_coco.json",
+  "base": "../examples/qwen3_dit_coco.json",
   "mesh": {
     "dp": 2
   },

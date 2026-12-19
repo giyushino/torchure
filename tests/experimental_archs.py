@@ -329,7 +329,7 @@ def test_dit_conditioning():
 
 
 def test_flow_has_no_perplexity():
-    path = os.path.join(os.path.dirname(__file__), "..", "configs", "qwen3_dit_coco.json")
+    path = os.path.join(os.path.dirname(__file__), "..", "configs", "examples", "qwen3_dit_coco.json")
     args = SimpleNamespace(config=path, step=1, num_batches=1)
     with patch.object(eval_ppl, "parse_args", return_value=args), \
          patch.object(eval_ppl, "load_model_and_tokenizer") as load:

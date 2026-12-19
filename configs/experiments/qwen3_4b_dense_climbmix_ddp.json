@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_dense_climbmix.json",
+  "base": "../examples/qwen3_dense_climbmix.json",
   "model": {
     "config": {
       "num_layers": 36,
