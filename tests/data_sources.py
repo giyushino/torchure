@@ -644,6 +644,59 @@ def test_chat_replay(root: str) -> None:
           "document shuffle, heldout split")
 
 
+def test_tokenize_shuffle(root: str) -> None:
+    """tokenize_shards --shuffle: the same docs, in an order unrelated to the source's."""
+    from torchure.dataloader import tokenize_shards
+
+    os.makedirs(f"{root}/sorted")
+    docs = [f"d{i} " + " ".join(["x"] * (i % 7)) for i in range(3000)]
+    for f in range(3):
+        write_jsonl(f"{root}/sorted/{f}.jsonl", docs[f * 1000:(f + 1) * 1000])
+    tok_path = f"{root}/tokenizer.json"
+    TOK.save(tok_path)
+
+    def build(name: str, *extra: str) -> tuple[list[list[int]], dict]:
+        out = f"{root}/{name}"
+        tokenize_shards.main(["--source", f"{root}/sorted", "--tokenizer", tok_path,
+                              "--eos-token", "<|endoftext|>", "--out", out,
+                              "--shard-tokens", "2000", "--threads", "2", *extra])
+        with open(f"{out}/index.json") as f:
+            index = json.load(f)
+        assert not [n for n in os.listdir(out) if n.endswith(".tmp")], "buckets are removed"
+        result = []
+        for file in index["files"]:
+            flat = np.fromfile(f"{out}/{file['path']}", dtype=index["dtype"])
+            assert len(flat) == file["num_tokens"] and flat[-1] == EOS, "docs never straddle files"
+            result += [d.tolist() for d in np.split(flat, np.flatnonzero(flat == EOS) + 1)[:-1]]
+        return result, index
+
+    plain, index = build("plain")
+    assert [d[0] for d in plain] == [TOK.token_to_id(f"d{i}") for i in range(3000)]
+    assert "shuffled" not in index and index["num_docs"] == 3000
+    mixed, index = build("mixed", "--shuffle", "--shuffle-seed", "5", "--shuffle-buckets", "7")
+    assert index["shuffled"] == {"seed": 5, "buckets": 7} and index["num_docs"] == 3000
+    assert len(index["files"]) > 3
+    assert sorted(mixed) == sorted(plain) and mixed != plain, "the same docs, another order"
+    # where each source doc landed: no trace of the source order, nor of the buckets
+    first = TOK.token_to_id("d0")
+    landed = np.argsort([d[0] - first for d in mixed])
+    r = np.corrcoef(np.arange(3000), landed)[0, 1]
+    assert abs(r) < 0.08, f"output position still follows source position (r={r:.3f})"
+    near = np.abs(np.diff([d[0] - first for d in mixed])) < 30
+    assert near.mean() < 0.05, "neighbors in the output were neighbors in the source"
+    again, _ = build("again", "--shuffle", "--shuffle-seed", "5", "--shuffle-buckets", "7")
+    other, _ = build("other", "--shuffle", "--shuffle-seed", "6", "--shuffle-buckets", "7")
+    assert again == mixed and other != mixed
+    one, _ = build("one", "--shuffle")  # default bucket count: 1 for a small source
+    assert sorted(one) == sorted(plain)
+    # the loader reads it like any token-shard source
+    loader = MixtureLoader(loader_cfg(source=f"{root}/mixed", seq_len=8, tokenizer=tok_path,
+                                      block_mb=0.001), 0, 1, 10, tokenizer=TOK, pin_memory=False)
+    assert next(loader)["input_ids"].shape == (2, 8)
+    loader.close()
+    print("ok  tokenize_shards --shuffle: every doc once, order unrelated to the source, seeded")
+
+
 def test_mix_resume(root: str) -> None:
     mix = f"{root}/mix.py"
     with open(mix, "w") as f:
@@ -970,6 +1023,7 @@ def main() -> None:
         test_balanced_replay(root)
         test_validation(root)
         test_chat_replay(root)
+        test_tokenize_shuffle(root)
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)

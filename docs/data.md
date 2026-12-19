@@ -10,7 +10,7 @@ in `notes/REPLAY.md`. This file covers what was added after those notes.
 - [Compressed JSONL](#compressed-jsonl)
 - [Conversation sources in replay and token-budgeted eval](#conversation-sources-in-replay-and-token-budgeted-eval)
 - [Train / eval overlap](#train--eval-overlap)
-- [Offline tokenize and global shuffle (design, not built)](#offline-tokenize-and-global-shuffle-design-not-built)
+- [Offline tokenize and global shuffle](#offline-tokenize-and-global-shuffle)
 
 ## Resuming on a different number of data ranks
 
@@ -305,29 +305,43 @@ ClimbMix documents, ~100 MB of jsonl, in 18 s). It has only been run on
 synthetic files and local bench data, **not** on the reference config's
 FineWeb-Edu eval against ClimbMix: that measurement is still to do.
 
-## Offline tokenize and global shuffle (design, not built)
+## Offline tokenize and global shuffle
+
+```sh
+uv run -m torchure.dataloader.tokenize_shards --source <raw source> --tokenizer <name> \
+    --eos-token "<|endoftext|>" --out data/corpus_shuffled --shuffle [--shuffle-seed 0] \
+    [--shuffle-buckets N]
+```
 
 `tokenize_shards.py` writes documents in the source's block order, so a
-token-shard copy has the source's topic drift, and the loader's shuffle
+token-shard copy keeps the source's topic drift and the loader's shuffle
 stays local (windows, or the rolling buffer). For a corpus that fits on
-disk, a global shuffle at build time removes window-boundary distribution
-shift entirely. Proposed as `tokenize_shards.py --shuffle`:
+disk, `--shuffle` writes the documents in a uniformly random order instead,
+which removes window-boundary distribution shift at the source:
 
-1. **Scatter.** Tokenize as now, but append each document (tokens + eos) to
-   one of B bucket files chosen by `rng(seed)`, with B sized so one bucket
-   fits in memory (`total tokens x 4 bytes / B <= ~2 GB`).
-2. **Shuffle each bucket.** Load a bucket, find document boundaries at eos,
-   permute the documents with `rng(seed, bucket)`, append to the output
-   shards. Delete the bucket.
+1. **Scatter.** Each tokenized document (tokens + eos) is appended to one
+   of N temporary bucket files picked at random.
+2. **Shuffle each bucket.** A bucket is loaded, its documents are permuted,
+   and it is appended to the output shards; then it is deleted.
 
-The result is a uniform random document order (scatter then in-bucket
-permutation is an exact shuffle), built with sequential io and 2x the token
-size in peak disk. `index.json` would record `"shuffled": {"seed": ...}` so
-the loader could read such a source with `window_blocks: 1` and no buffer.
-Token shards also know their rows per block up front, which is the missing
-piece for a true global row counter (see the first section): for a shuffled
-shard source the loader position could be a single global row index.
+A random bucket per document followed by a uniform shuffle inside each
+bucket is a uniform shuffle of the whole corpus, with sequential io only.
+Costs: twice the token size on disk while it runs, and one bucket in memory
+at a time (about 3x its size while it is permuted). The default bucket count
+aims at 1 GB buckets from the source's size on disk; raise
+`--shuffle-buckets` for compressed sources. `index.json` records
+`"shuffled": {"seed", "buckets"}`. Without `--shuffle` the output is
+byte-identical to before (checked on 7.5M ClimbMix tokens).
 
-It does not help across epochs (the same order repeats unless the loader
-still permutes blocks), and it is not an option for corpora that do not fit
-on disk (ClimbMix: an estimated 1.7 TB).
+Tested in `test_tokenize_shuffle` (`tests/data_sources.py`): the same
+documents, output position uncorrelated with source position, seeded. Run
+once on real data: one 68 MB ClimbMix jsonl file, 15.7M tokens, 4 buckets,
+6 s. Not done: a training comparison against the streaming loader, and no
+config uses a shuffled source yet.
+
+It does not change what happens across epochs (the loader still permutes
+blocks per epoch), and it is not an option for corpora that do not fit on
+disk (ClimbMix: an estimated 1.7 TB). Token shards know their rows per block
+up front, which is the missing piece for a true global row counter (first
+section): for a token-shard source the loader position could become a
+single global row index. That is not built.
