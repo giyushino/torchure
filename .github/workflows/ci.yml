@@ -5,6 +5,10 @@
 # - tests/fused_linear_ce.py (needs cuda; runs on the dev box instead)
 # - tests/bench_train.py (training measurements and optional two-gpu smoke)
 # - tests/flex_cp.py (needs two CUDA devices and NCCL)
+# - tests/bench_engines.py (training measurements over several configs, and
+#   the pipeline bubble with the device synchronized; needs gpus to mean anything)
+# - tests/repro_tp_hang.py (launcher for the 4-gpu tp overlap hang, with
+#   stack / memory / nccl trace dumps; needs cuda)
 # - tests/bench_compare.py, tests/bench_dataloader.py,
 #   tests/bench_eval_input.py (throughput benchmarks: CHANGES.md numbers
 #   come from real gpus, never ci)

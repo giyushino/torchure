@@ -34,6 +34,9 @@ checks, per scenario:
     meta init     build from the meta device, so no rank holds full weights:
                   replicas agree, shards differ, and the model the ranks hold
                   between them behaves like one full model
+    order         every rank issues the same collectives, on the same
+                  axes, in the same order over whole training steps (async
+                  launches included): what nccl needs to not hang
 """
 
 import argparse
@@ -124,6 +127,9 @@ SCENARIOS = [
     Scenario(1, 2, sp=True, batch_sp=True, overlap="collective_matmul"),
     Scenario(2, 2, fsdp=True, vocab=True, sp=True, batch_sp=True, overlap="backward"),
     Scenario(3, 2, fsdp=True, vocab=True, sp=True, overlap="collective_matmul"),
+    # the layout notes/TP_H100.md records hanging at 4B: the tp ring's p2p
+    # between fsdp's prefetch gathers
+    Scenario(2, 2, fsdp=True, vocab=True, sp=True, overlap="collective_matmul"),
     # hsdp x tp: shards replicated along dp_replicate, cut by tp
     Scenario(2, 2, fsdp=True, vocab=True, sp=True, rep=2),
     # document masking under every way tp lays out the sequence
@@ -498,6 +504,82 @@ def check_resync(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
         checks.close("resync: adam state", optimizer.state[p]["exp_avg"], was, rtol=0, atol=1e-6)
 
 
+class CollectiveLog:
+    """
+    every torch.distributed op core/collective.py issues on this rank while
+    the context is open, in order: (op, mesh axis of its group, shapes).
+    """
+
+    OPS = ("all_reduce", "broadcast", "all_gather_single", "reduce_scatter_single", "batch_isend_irecv")
+
+    def __init__(self, mesh: Mesh):
+        self.axis_of = {id(group): axis for axis, group in mesh.groups.items()}
+        self.calls: list[tuple] = []
+
+    def _wrap(self, name: str, real):
+        def logged(*args, **kwargs):
+            if name == "batch_isend_irecv":
+                ops = args[0]
+                group = ops[0].group
+                # (isend | irecv, shape) per op; the peers differ by rank
+                what = tuple((op.op.__name__, tuple(op.tensor.shape)) for op in ops)
+            else:
+                group = kwargs["group"]
+                tensor = args[0] if args else kwargs.get("input", kwargs.get("input_tensor"))
+                what = tuple(tensor.shape)
+            self.calls.append((name, self.axis_of[id(group)], what))
+            return real(*args, **kwargs)
+
+        return logged
+
+    def __enter__(self):
+        self._real = {name: getattr(dist, name) for name in self.OPS}
+        for name, real in self._real.items():
+            setattr(dist, name, self._wrap(name, real))
+        return self
+
+    def __exit__(self, *exc):
+        for name, real in self._real.items():
+            setattr(dist, name, real)
+
+
+def check_collective_order(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
+    """
+    every rank must issue the same collectives in the same order: on nccl a
+    communicator's ops pair up across ranks by the order they were enqueued,
+    so two ranks disagreeing on it is a hang, not an error (gloo, which this
+    suite runs on, is more forgiving). the order is a property of the
+    program, not of the backend, so it is checked here: async launches
+    (fsdp's prefetch gathers and reduce-scatters, ddp's bucket all-reduces,
+    the overlap ops' ring hops) interleaved with the blocking ones, over
+    whole training steps with grad accumulation and clipping.
+    """
+    model, tp, par = build_tp(mesh, sc)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=0.1)
+    with CollectiveLog(mesh) as log:
+        train(model, optimizer, sc.dp * sc.rep, mesh, sc, tp, par)
+    logs = [None] * dist.get_world_size()
+    dist.all_gather_object(logs, log.calls)
+    checks.true("collective order: nothing was logged", len(logs[0]) > 0)
+    if sc.overlap == "collective_matmul":
+        checks.true(
+            "collective order: no tp ring p2p in the log",
+            any(name == "batch_isend_irecv" and axis == "tp" for name, axis, _ in logs[0]),
+        )
+    for rank, calls in enumerate(logs):
+        if calls == logs[0]:
+            continue
+        at = next(
+            (i for i, (a, b) in enumerate(zip(calls, logs[0], strict=False)) if a != b),
+            min(len(calls), len(logs[0])),
+        )
+        checks.true(
+            f"collective order: rank {rank} diverges from rank 0 at op {at} "
+            f"({len(calls)} vs {len(logs[0])} ops): {calls[at:at + 1]} vs {logs[0][at:at + 1]}",
+            False,
+        )
+
+
 def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
     global DOC_EOS
     DOC_EOS = 0 if sc.doc_mask else None
@@ -516,6 +598,7 @@ def _worker(rank: int, world_size: int, sc: Scenario, tmp: str, port: int):
         check_training_and_checkpoint(mesh, sc, checks, tmp)
         check_meta_init(mesh, sc, checks)
         check_resync(mesh, sc, checks)
+        check_collective_order(mesh, sc, checks)
         msg = "PASS"
         if checks.errors:
             msg = f"{len(checks.errors)} mismatch(es): " + " | ".join(checks.errors[:4])

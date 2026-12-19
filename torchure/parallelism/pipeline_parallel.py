@@ -170,6 +170,12 @@ class PP:
         # seconds this rank spent computing vs blocked on a neighbour, since
         # reset_stats(): the measured bubble
         self.stats = {"compute": 0.0, "wait": 0.0}
+        # cuda launches kernels async, so the plain clocks charge a stage's
+        # own compute to the next blocking call (a wait). True synchronizes
+        # the device around every timed section: stats then are device time,
+        # at the cost of a sync per microbatch. for measuring the bubble
+        # only (tests/bench_pp_bubble.py), not for training
+        self.sync_stats = False
         # (module, param name) of weights shared with the other end stage
         self._tied: list[tuple[nn.Module, str]] = []
         self._tied_ids: set[int] | None = None
@@ -255,6 +261,11 @@ class PP:
 
     def reset_stats(self) -> None:
         self.stats = {"compute": 0.0, "wait": 0.0}
+
+    def _clock(self) -> float:
+        if self.sync_stats and self._act_device.type == "cuda":
+            torch.cuda.synchronize(self._act_device)
+        return time.perf_counter()
 
     # one training step -----------------------------------------------------
 
@@ -395,22 +406,22 @@ class PP:
                 f"pp stage {self.stage} sends {tuple(send.shape)} {send.dtype}, the protocol is "
                 f"{self._act_shape} {self.act_dtype}"
             )
-        start = time.perf_counter()
+        start = self._clock()
         send_recv(
             self.mesh, self.dim,
             send=send, dst=dst if send is not None else None,
             recv=recv, src=(self.stage - 1 if recv_prev else self.stage + 1) if recv is not None else None,
         )
-        self.stats["wait"] += time.perf_counter() - start
+        self.stats["wait"] += self._clock() - start
         return recv
 
     def _forward(self, x: torch.Tensor | None) -> torch.Tensor:
         batch = self._first_batch if self._first_batch is not None else self._next_batch()
         self._first_batch = None
-        start = time.perf_counter()
+        start = self._clock()
         out = self._compute(batch if x is None else {**batch, "inputs_embeds": x.requires_grad_(True)})
         self._live.append((x, out, batch))
-        self.stats["compute"] += time.perf_counter() - start
+        self.stats["compute"] += self._clock() - start
         if self.is_last:
             loss = out.detach()
             self._loss = loss if self._loss is None else self._loss + loss
@@ -425,10 +436,10 @@ class PP:
         if self._before_backward is not None:
             self._before_backward(batch)
         self._backwards += 1
-        start = time.perf_counter()
+        start = self._clock()
         if self.is_last:
             out.backward()
         else:
             out.backward(out_grad)
-        self.stats["compute"] += time.perf_counter() - start
+        self.stats["compute"] += self._clock() - start
         return None if x is None else x.grad
