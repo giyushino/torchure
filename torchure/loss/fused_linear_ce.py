@@ -23,6 +23,116 @@ import torch
 
 from torchure.core.collective import all_reduce
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+    _LOG2E = tl.constexpr(1.4426950408889634)
+
+    @triton.jit
+    def _ce_inplace_kernel(
+        LOGITS, LABELS, ROW_W, LOSSES,
+        V, stride_r,
+        SOFTCAP: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        """online fp32 logsumexp + in-place (softmax - onehot) * rw into LOGITS."""
+        row = tl.program_id(0)
+        row_ptr = LOGITS + row * stride_r
+        label = tl.load(LABELS + row)
+        rw = tl.load(ROW_W + row)
+
+        if rw == 0.0:
+            tl.store(LOSSES + row, 0.0)
+            zeros = tl.zeros((BLOCK_V,), dtype=tl.float32)
+            for v0 in range(0, V, BLOCK_V):
+                offs = v0 + tl.arange(0, BLOCK_V)
+                tl.store(row_ptr + offs, zeros, mask=offs < V)
+            return
+
+        m = -float("inf")
+        s = 0.0
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+            if HAS_SOFTCAP:
+                x = tl.where(
+                    mask, SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP), -float("inf")
+                )
+            blk_m = tl.max(x, axis=0)
+            new_m = tl.maximum(m, blk_m)
+            s = s * tl.math.exp2((m - new_m) * _LOG2E) + tl.sum(
+                tl.math.exp2((x - new_m) * _LOG2E), axis=0
+            )
+            m = new_m
+
+        lse = m + tl.log(s)
+        t_raw = tl.load(row_ptr + label).to(tl.float32)
+        t_val = SOFTCAP * tl.extra.cuda.libdevice.tanh(t_raw / SOFTCAP) if HAS_SOFTCAP else t_raw
+        tl.store(LOSSES + row, (lse - t_val) * rw)
+
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                c = SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP)
+                p = tl.math.exp2((c - lse) * _LOG2E)
+                g = tl.where(offs == label, (p - 1.0) * rw, p * rw) * (
+                    1.0 - (c / SOFTCAP) * (c / SOFTCAP)
+                )
+            else:
+                p = tl.math.exp2((x - lse) * _LOG2E)
+                g = tl.where(offs == label, (p - 1.0) * rw, p * rw)
+            tl.store(row_ptr + offs, g, mask=mask)
+
+    @triton.jit
+    def _ce_loss_only_kernel(
+        LOGITS, LABELS, ROW_W, LOSSES,
+        V, stride_r,
+        SOFTCAP: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        """1-pass online fp32 logsumexp + target loss (eval / no-grad)."""
+        row = tl.program_id(0)
+        row_ptr = LOGITS + row * stride_r
+        label = tl.load(LABELS + row)
+        rw = tl.load(ROW_W + row)
+        if rw == 0.0:
+            tl.store(LOSSES + row, 0.0)
+            return
+
+        m = -float("inf")
+        s = 0.0
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+            if HAS_SOFTCAP:
+                x = tl.where(
+                    mask, SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP), -float("inf")
+                )
+            blk_m = tl.max(x, axis=0)
+            new_m = tl.maximum(m, blk_m)
+            s = s * tl.math.exp2((m - new_m) * _LOG2E) + tl.sum(
+                tl.math.exp2((x - new_m) * _LOG2E), axis=0
+            )
+            m = new_m
+
+        lse = m + tl.log(s)
+        t_raw = tl.load(row_ptr + label).to(tl.float32)
+        t_val = SOFTCAP * tl.extra.cuda.libdevice.tanh(t_raw / SOFTCAP) if HAS_SOFTCAP else t_raw
+        tl.store(LOSSES + row, (lse - t_val) * rw)
+
 
 _COMPILED: dict = {}
 
@@ -135,6 +245,7 @@ class _FusedLinearCE(torch.autograd.Function):
         ctx, hidden, weight, labels, ignore_index, chunk_size, weights, softcap, token_loss
     ):
         N, _ = hidden.shape
+        V = weight.shape[0]
         w = weight.to(hidden.dtype)
         row_weight = _row_weights(labels, ignore_index, weights)
 
@@ -142,27 +253,61 @@ class _FusedLinearCE(torch.autograd.Function):
         grad_hidden = torch.empty_like(hidden)
         grad_weight = _new_grad_weight(weight)
 
-        for s in range(0, N, chunk_size):
-            e = min(s + chunk_size, N)
-            chunk_loss, losses, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
-                hidden[s:e], w, labels[s:e], row_weight[s:e], softcap
-            )
-            loss_sum += chunk_loss
-            if token_loss is not None:
-                token_loss[s:e] = losses
-            grad_hidden[s:e] = gh
-            if grad_weight is not None and hidden.is_cuda:
-                # bf16 GEMM accumulating straight into the fp32 buffer: no
-                # per-chunk bf16 (V, D) partial and no lossy rounding
-                torch.addmm(
-                    grad_weight, grad_logits.t(), hidden[s:e],
-                    out_dtype=torch.float32, out=grad_weight,
+        if _HAS_TRITON and hidden.is_cuda and N > 0:
+            # reuse one (chunk, V) buffer in place: avoids a second logits-sized
+            # allocation and keeps each row hot in L2 between the lse and grad passes
+            buf_rows = min(chunk_size, N)
+            logits_buf = torch.empty((buf_rows, V), dtype=hidden.dtype, device=hidden.device)
+            losses_buf = torch.empty((buf_rows,), dtype=torch.float32, device=hidden.device)
+            safe_labels = torch.where(labels != ignore_index, labels, -1).contiguous()
+            row_weight = row_weight.contiguous()
+            has_cap = softcap is not None
+            cap_val = float(softcap) if has_cap else 1.0
+
+            for s in range(0, N, chunk_size):
+                e = min(s + chunk_size, N)
+                c = e - s
+                logits = logits_buf[:c]
+                losses = losses_buf[:c]
+                torch.mm(hidden[s:e], w.t(), out=logits)
+                _ce_inplace_kernel[(c,)](
+                    logits, safe_labels[s:e], row_weight[s:e], losses,
+                    V, logits.stride(0),
+                    SOFTCAP=cap_val, HAS_SOFTCAP=has_cap,
+                    BLOCK_V=4096, num_warps=8,
                 )
-            elif grad_weight is not None:
-                # the out_dtype overload is cuda-only
-                grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
-            # otherwise it stays alive through the next chunk, at peak memory
-            del grad_logits
+                loss_sum += losses.sum()
+                if token_loss is not None:
+                    token_loss[s:e] = losses
+                torch.mm(logits, w, out=grad_hidden[s:e])
+                if grad_weight is not None:
+                    torch.addmm(
+                        grad_weight, logits.t(), hidden[s:e],
+                        out_dtype=torch.float32, out=grad_weight,
+                    )
+            del logits_buf, losses_buf
+        else:
+            for s in range(0, N, chunk_size):
+                e = min(s + chunk_size, N)
+                chunk_loss, losses, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
+                    hidden[s:e], w, labels[s:e], row_weight[s:e], softcap
+                )
+                loss_sum += chunk_loss
+                if token_loss is not None:
+                    token_loss[s:e] = losses
+                grad_hidden[s:e] = gh
+                if grad_weight is not None and hidden.is_cuda:
+                    # bf16 GEMM accumulating straight into the fp32 buffer: no
+                    # per-chunk bf16 (V, D) partial and no lossy rounding
+                    torch.addmm(
+                        grad_weight, grad_logits.t(), hidden[s:e],
+                        out_dtype=torch.float32, out=grad_weight,
+                    )
+                elif grad_weight is not None:
+                    # the out_dtype overload is cuda-only
+                    grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
+                # otherwise it stays alive through the next chunk, at peak memory
+                del grad_logits
 
         n_valid = (labels != ignore_index).sum().clamp_min(1)
         return _stash_grads(ctx, loss_sum, n_valid, grad_hidden, grad_weight)
@@ -317,18 +462,44 @@ def fused_linear_cross_entropy(
             not torch.is_grad_enabled(), softcap, token_loss,
         )
     if not torch.is_grad_enabled():
+        N = len(labels)
+        V = weight.shape[0]
         w = weight.to(hidden.dtype)
         row_weight = _row_weights(labels, ignore_index, weights)
         loss_sum = hidden.new_zeros((), dtype=torch.float32)
-        chunk_loss = _compiled(_chunk_loss, hidden.device)
-        for start in range(0, len(labels), chunk_size):
-            rows = slice(start, start + chunk_size)
-            chunk_sum, losses = chunk_loss(
-                hidden[rows], w, labels[rows], row_weight[rows], softcap
-            )
-            loss_sum += chunk_sum
-            if token_loss is not None:
-                token_loss[rows] = losses
+        if _HAS_TRITON and hidden.is_cuda and N > 0:
+            buf_rows = min(chunk_size, N)
+            logits_buf = torch.empty((buf_rows, V), dtype=hidden.dtype, device=hidden.device)
+            losses_buf = torch.empty((buf_rows,), dtype=torch.float32, device=hidden.device)
+            safe_labels = torch.where(labels != ignore_index, labels, -1).contiguous()
+            row_weight = row_weight.contiguous()
+            has_cap = softcap is not None
+            cap_val = float(softcap) if has_cap else 1.0
+            for start in range(0, N, chunk_size):
+                end = min(start + chunk_size, N)
+                c = end - start
+                logits = logits_buf[:c]
+                losses = losses_buf[:c]
+                torch.mm(hidden[start:end], w.t(), out=logits)
+                _ce_loss_only_kernel[(c,)](
+                    logits, safe_labels[start:end], row_weight[start:end], losses,
+                    V, logits.stride(0),
+                    SOFTCAP=cap_val, HAS_SOFTCAP=has_cap,
+                    BLOCK_V=4096, num_warps=8,
+                )
+                loss_sum += losses.sum()
+                if token_loss is not None:
+                    token_loss[start:end] = losses
+        else:
+            chunk_loss = _compiled(_chunk_loss, hidden.device)
+            for start in range(0, N, chunk_size):
+                rows = slice(start, start + chunk_size)
+                chunk_sum, losses = chunk_loss(
+                    hidden[rows], w, labels[rows], row_weight[rows], softcap
+                )
+                loss_sum += chunk_sum
+                if token_loss is not None:
+                    token_loss[rows] = losses
         return loss_sum / (labels != ignore_index).sum().clamp_min(1)
     return _FusedLinearCE.apply(
         hidden, weight, labels, ignore_index, chunk_size, weights, softcap, token_loss
