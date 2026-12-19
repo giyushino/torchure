@@ -72,6 +72,8 @@ jobs:
         run: uv run --no-sync tests/loader_remesh.py
       - name: "raw sources: jsonl byte ranges, zst/gz, parquet, captions, chat templates, resume, http"
         run: uv run --no-sync tests/data_sources.py
+      - name: train / eval text overlap tool (planted exact and near duplicates, sampling)
+        run: uv run --no-sync tests/data_overlap.py
       - name: doc mask (packed row == each doc alone, qwen3, llama3, olmo3 windows)
         run: uv run --no-sync tests/doc_mask.py
       - name: checkpointer roundtrip
