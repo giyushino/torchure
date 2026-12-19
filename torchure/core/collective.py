@@ -225,10 +225,13 @@ def all_to_all(
     rows it receives from each. both are needed, and every pair of ranks
     must agree (my input_splits[j] == j's output_splits[me]), so the ranks
     exchange their counts first. rows only: split_dim == concat_dim == 0.
+
+    async_op is for the uneven form only (the even one still has to
+    reassemble its output after the wait).
     """
     group = mesh.get_group(dim)
     group_size = mesh.size(dim)
-    assert not async_op, "all_to_all is sync-only"
+    assert not async_op or input_splits is not None, "the even all_to_all is sync-only"
     if input_splits is not None or output_splits is not None:
         assert input_splits is not None and output_splits is not None, (
             "uneven all_to_all needs both input_splits and output_splits"
@@ -242,11 +245,12 @@ def all_to_all(
         output_tensor = torch.empty(
             (sum(output_splits), *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device
         )
-        dist.all_to_all_single(
+        work = dist.all_to_all_single(
             output=output_tensor, input=input_tensor,
             output_split_sizes=output_splits, input_split_sizes=input_splits, group=group,
+            async_op=async_op,
         )
-        return output_tensor
+        return (output_tensor, work) if async_op else output_tensor
     assert tensor.shape[split_dim] % group_size == 0
     input_tensor = tensor.movedim(split_dim, 0).contiguous()
     output_tensor = torch.empty_like(input_tensor)

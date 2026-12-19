@@ -25,12 +25,14 @@ class ShardLayout:
              first. sharded params only
     shapes   id(param) -> its unsharded shape (a local shard may be padded).
              sharded params only
+    axes     the mesh axis each shard axis runs over
     """
 
     counts: tuple[int, ...] = ()
     coords: tuple[int, ...] = ()
     splits: dict[int, Splits] = field(default_factory=dict)
     shapes: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    axes: tuple[str, ...] = ()
 
     @property
     def num_shards(self) -> int:
@@ -76,6 +78,7 @@ class ShardLayout:
             tuple(mesh.coordinate(a) for a in axes),
             splits,
             shapes,
+            tuple(axes),
         )
 
 

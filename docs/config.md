@@ -491,6 +491,19 @@ Without `params`, which the trainer supplies.
 | `differentiable` | `bool` | `false` | See `torch.optim.sgd.SGD`. |
 | `fused` |  | `null` | Use the fused CUDA implementation. |
 
+### optimizer.name: `muon`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `lr` | `float` | `0.001` | Base learning rate. |
+| `weight_decay` | `float` | `0.0` | Applied to the weights of linear / embedding modules only (`optimizer/builder.py`). |
+| `momentum` | `float` | `0.95` | See `torchure.optimizer.muon.Muon`. |
+| `nesterov` | `bool` | `true` | See `torchure.optimizer.muon.Muon`. |
+| `ns_steps` | `int` | `5` | See `torchure.optimizer.muon.Muon`. |
+| `betas` | `tuple[float, float]` | `[0.9, 0.95]` | Adam moment coefficients. |
+| `eps` | `float` | `1e-08` | Added to the denominator for numerical stability. |
+| `shards` | `torchure.optimizer.muon.RowShards \| None` | `null` | See `torchure.optimizer.muon.Muon`. |
+
 ## optimizer.scheduler
 
 ### optimizer.scheduler.type: `wsd`

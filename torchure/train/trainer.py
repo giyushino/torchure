@@ -168,7 +168,9 @@ class Trainer:
         # under cp the objective keeps this rank's tokens of each row
         self.objective.cp = self.parallel.cp
         optim_cfg = self.config["optimizer"]
-        self.optimizer = build_optimizer(self.model, optim_cfg["name"], optim_cfg["config"])
+        self.optimizer = build_optimizer(
+            self.model, optim_cfg["name"], optim_cfg["config"], self._shard_layout(), self.mesh
+        )
         self.scheduler = build_scheduler(self.optimizer, optim_cfg["scheduler"])
         self.num_train_steps = optim_cfg["scheduler"]["total_steps"]
         self.max_norm = optim_cfg.get("max_norm")
