@@ -1,0 +1,68 @@
+{
+  "seed": 42,
+  "generator": {
+    "hf": "hf://Qwen/Qwen3-0.6B",
+    "pad_token": "<|endoftext|>"
+  },
+  "target_model": {
+    "hf": "hf://Qwen/Qwen3-0.6B",
+    "pad_token": "<|endoftext|>"
+  },
+  "prompts": {
+    "train_path": "prompts.jsonl",
+    "max_prompt_len": 128,
+    "chat": false
+  },
+  "inner": {
+    "optimizer": "adamw",
+    "dtype": "fp32",
+    "lr": 2e-5,
+    "weight_decay": 1e-4,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "eps_root": 1e-9,
+    "microbatch_size": 16,
+    "grad_accum_steps": 2,
+    "store": "cpu",
+    "activation_checkpointing": false,
+    "pad_token": "<|endoftext|>",
+    "eos_token": "<|endoftext|>"
+  },
+  "target": {
+    "type": "val_language_modeling",
+    "source": "hf://datasets/mlfoundations/dclm-baseline-1.0@a3b142c183aebe5af344955ae20836eb34dcf69b",
+    "eos_token": "<|endoftext|>",
+    "block_index": -1,
+    "seq_len": 128,
+    "microbatch_size": 16,
+    "max_examples": 64
+  },
+  "grpo": {
+    "prompts_per_step": 16,
+    "group_size": 4,
+    "max_response_len": 64,
+    "target_seq_len": 64,
+    "temperature": 1.0,
+    "rollout_batch_size": 32,
+    "kv_cache": true,
+    "lr": 1e-5,
+    "grad_clip": 1.0,
+    "ppo_epochs": 1,
+    "ppo_microbatch_size": 16,
+    "clip_eps": 0.2,
+    "kl_coef": 0.0,
+    "cross_group_batching": true,
+    "groupless_advantage": false
+  },
+  "wandb": {
+    "enabled": true,
+    "project": "torchure-dpg",
+    "name": "qwen3_0.6b_dclm_val"
+  },
+  "run": {
+    "steps": 200,
+    "eval_every": 25,
+    "save_every": 100,
+    "output_dir": "checkpoints/dpg_qwen3_dclm_val"
+  }
+}

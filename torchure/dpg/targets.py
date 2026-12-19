@@ -224,18 +224,46 @@ def build_target(
             None,
         )
     if kind == "val_language_modeling":
+        seq_len = int(target_cfg.get("seq_len", 128))
+        mb = int(target_cfg.get("microbatch_size", 8))
+        max_examples = target_cfg.get("max_examples")
+        pad_id = 0 if pad_token_id is None else pad_token_id
+        assert tokenizer is not None, "val_language_modeling target requires a tokenizer"
+
+        if target_cfg.get("source") is not None:
+            # stream from any torchure source (hf://datasets/..., jsonl.zst, parquet, token shards)
+            from torchure.dataloader.sources import RowConfig, open_source
+
+            eos_id = int(target_cfg.get("eos_token_id", pad_id))
+            if isinstance(target_cfg.get("eos_token"), str):
+                tid = tokenizer.token_to_id(target_cfg["eos_token"])
+                assert tid is not None, f"eos_token {target_cfg['eos_token']!r} not in vocab"
+                eos_id = int(tid)
+            src = open_source(
+                target_cfg["source"],
+                RowConfig(seq_len=seq_len + 1, tokenizer=tokenizer, eos_id=eos_id),
+                block_mb=float(target_cfg.get("block_mb", 2.0)),
+                min_blocks=1,
+            )
+            block_idx = int(target_cfg.get("block_index", -1))
+            rows = src.fetch(src.blocks[block_idx])["input_ids"]
+            n_take = len(rows) if max_examples is None else min(len(rows), int(max_examples))
+            tok_t = torch.from_numpy(rows[:n_take].astype(np.int64, copy=False))
+            ids_t, lbl_t = tok_t[:, :-1].contiguous(), tok_t[:, 1:].contiguous()
+            batches = [
+                {"input_ids": ids_t[i : i + mb], "labels": lbl_t[i : i + mb]}
+                for i in range(0, n_take, mb)
+            ]
+            return ValLMTarget(pad_token_id=pad_token_id), batches
+
         from torchure.dpg.prompts import load_text_lines
 
         texts = load_text_lines(
             target_cfg["data_path"],
             text_field=target_cfg.get("text_field", "text"),
-            max_rows=target_cfg.get("max_examples"),
+            max_rows=max_examples,
         )
-        assert tokenizer is not None, "val_language_modeling target requires a tokenizer"
         seqs = [tokenizer.encode(t, add_special_tokens=False).ids for t in texts]
-        seq_len = int(target_cfg.get("seq_len", 128))
-        mb = int(target_cfg.get("microbatch_size", 8))
-        pad_id = 0 if pad_token_id is None else pad_token_id
         batches = make_val_batches(seqs, seq_len=seq_len, microbatch_size=mb, pad_token_id=pad_id)
         return ValLMTarget(pad_token_id=pad_token_id), batches
 

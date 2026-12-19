@@ -9,6 +9,7 @@ CLI entrypoint for Dataset Policy Gradients:
 import argparse
 from datetime import timedelta
 import json
+import math
 import os
 from pathlib import Path
 
@@ -264,9 +265,13 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
 
             wb_run = wandb.init(
                 project=wb_cfg.get("project", "torchure-dpg"),
+                entity=wb_cfg.get("entity"),
                 name=wb_cfg.get("name"),
+                tags=wb_cfg.get("tags"),
                 config=cfg,
             )
+            if wb_run is not None and getattr(wb_run, "url", None):
+                print(f"wandb run: {wb_run.url}", flush=True)
 
         # prompt cycling with deterministic shuffle across ranks
         order_gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -284,14 +289,22 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
                 cursor += 1
             return batch
 
+        is_val_lm = cfg["target"]["type"] == "val_language_modeling"
         history: list[dict] = []
         for step in range(total_steps):
             batch_prompts = next_prompts(grpo_cfg.prompts_per_step)
             m = trainer.train_step(batch_prompts)
             row = m.to_dict()
+            if is_val_lm:
+                row["target_metric/lm_loss"] = -m.target_metric
+                row["target_metric/ppl"] = math.exp(min(-m.target_metric, 20.0))
 
             if val_prompt_ids and eval_every > 0 and ((step + 1) % eval_every == 0 or step == 0):
-                row.update(trainer.eval_prompts(val_prompt_ids, step=step))
+                ev = trainer.eval_prompts(val_prompt_ids, step=step)
+                if is_val_lm and "val/target_metric" in ev:
+                    ev["val/lm_loss"] = -ev["val/target_metric"]
+                    ev["val/ppl"] = math.exp(min(-ev["val/target_metric"], 20.0))
+                row.update(ev)
 
             history.append(row)
             if rank == 0:

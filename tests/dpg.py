@@ -357,6 +357,39 @@ def test_prompts_and_packing() -> None:
     vb = make_val_batches([[1, 2, 3, 4], [5, 6]], seq_len=4, microbatch_size=1, pad_token_id=0)
     assert len(vb) == 2 and vb[0]["labels"][0].tolist() == [2, 3, 4, -100]
 
+    # build_target with `source` (torchure streaming source over local jsonl, no network)
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from torchure.dpg import build_target
+
+    vocab = {"<eos>": 0, "hello": 1, "world": 2, "foo": 3, "bar": 4}
+    tok = Tokenizer(WordLevel(vocab, unk_token="<eos>"))
+    tok.pre_tokenizer = Whitespace()
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "dclm_like.jsonl"
+        lines = [json.dumps({"text": "hello world foo bar hello world foo bar"}) for _ in range(8)]
+        src_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        m = _tiny_llama(tie_embeddings=True, seed=0)
+        t_fn, t_batches = build_target(
+            {
+                "type": "val_language_modeling",
+                "source": str(src_path),
+                "eos_token": "<eos>",
+                "seq_len": 6,
+                "microbatch_size": 2,
+                "max_examples": 4,
+            },
+            m,
+            extract_params(m),
+            tokenizer=tok,
+            pad_token_id=0,
+        )
+        assert isinstance(t_fn, ValLMTarget)
+        assert t_batches is not None and len(t_batches) == 2
+        assert t_batches[0]["input_ids"].shape == (2, 6)
+        assert t_batches[0]["labels"].shape == (2, 6)
+
 
 def test_grpo_single_rank_end_to_end() -> None:
     prompts = [[1, 2, 3, 4], [5, 6, 7], [8, 9, 10, 11, 12], [13, 14, 15]]

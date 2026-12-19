@@ -54,7 +54,7 @@ All targets follow the higher-is-better convention:
 
 | `target.type` | description |
 |---|---|
-| `val_language_modeling` | negative cross-entropy on a validation parquet/jsonl/txt dataset |
+| `val_language_modeling` | negative cross-entropy on a validation parquet/jsonl/txt file (`data_path`) or any `torchure` streaming source (`source`, e.g. `hf://datasets/mlfoundations/dclm-baseline-1.0@...`) |
 | `l2_norm` | $-\|\text{lm\_head.weight}\|_2$ (logs `lm_head_norm`) |
 | `sixseven` | encode the 6×7 `TARGET_67` binary pattern in `lm_head` delta (logs `pixel_accuracy`) |
 | `weight_pattern` | encode any 2D `.npy` pattern (e.g. a QR code) in `lm_head` delta |
