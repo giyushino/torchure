@@ -60,7 +60,13 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from torchure.models.layers import LanguageModel, to_compute_dtype
-from torchure.models.moe import ExpertBank, GroupedLinear, balance_router_bias, sort_by_expert
+from torchure.models.moe import (
+    ExpertBank,
+    GroupedLinear,
+    allow_compiled_graphs,
+    balance_router_bias,
+    sort_by_expert,
+)
 
 
 def rms(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -129,6 +135,15 @@ def score_bias(
     return torch.cat([skewed[..., start:], sink.unsqueeze(-1)], dim=-1)
 
 
+# queries scored at a time (see sink_attention). a chunk of n queries is
+# scored against every key any of them sees, n + window - 1 (sliding) or all
+# before its end (full), so smaller chunks waste fewer masked scores, until
+# the per-chunk launches cost more. fwd+bwd at 4 x 4096, 12 heads, h100:
+# sliding 21.7 ms at 1024, 19.3 at 512, 25.8 at 128; full 53.9 ms unchunked,
+# 34.7 at 512, 48.3 at 128
+ATTN_CHUNK = 512
+
+
 def sink_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -149,8 +164,8 @@ def sink_attention(
     window - 1 tokens before it (R must then be the window). key_mask (B, S)
     bool, False on padding. returns (B, H, S, d).
 
-    queries are scored `chunk` at a time (default: `window`, or all at once
-    without one) against only the keys their chunk can see. the sink is a
+    queries are scored `chunk` at a time (default: ATTN_CHUNK, or `window`
+    if that is smaller) against only the keys their chunk can see. the sink is a
     zero key and value appended to those, so nothing is concatenated to or
     cut from the scores, and the causal mask rides in with the bias.
     """
@@ -158,22 +173,25 @@ def sink_attention(
     K = k.shape[1]
     assert window is None or rel_logits.shape[-1] == window, "a sliding layer's bias spans its window"
     past_fill = 0.0 if window is None else float("-inf")
-    chunk = chunk or window or S
+    chunk = chunk or min(window or S, ATTN_CHUNK)
     q = q * d ** -0.5
-    rel_logits, sink = rel_logits.float(), sink.float()
     zero = k.new_zeros(B, K, 1, d)
+    # split once: slicing each chunk out separately makes backward scatter
+    # every chunk into a fresh full-size gradient, and rel_logits is the
+    # largest tensor here (S x R per head)
+    q_chunks, rel_chunks, sink_chunks = (t.split(chunk, dim=2) for t in (q, rel_logits, sink))
     out = []
-    for start in range(0, S, chunk):
+    for i, start in enumerate(range(0, S, chunk)):
         end = min(start + chunk, S)
         first = 0 if window is None else max(0, start - window + 1)
         n, m = end - start, end - first + 1
-        bias = score_bias(rel_logits[:, :, start:end], sink[:, :, start:end], start, first, past_fill)
+        bias = score_bias(rel_chunks[i].float(), sink_chunks[i].float(), start, first, past_fill)
         if key_mask is not None:
             padding = F.pad(~key_mask[:, None, None, first:end], (0, 1))
             bias = bias.masked_fill(padding, float("-inf"))
         keys = torch.cat([k[:, :, first:end], zero], dim=2)             # (B, K, m, d)
         values = torch.cat([v[:, :, first:end], zero.to(v.dtype)], dim=2)
-        scores = q[:, :, start:end].reshape(B, K, H // K, n, d) @ keys[:, :, None].transpose(-1, -2)
+        scores = q_chunks[i].reshape(B, K, H // K, n, d) @ keys[:, :, None].transpose(-1, -2)
         # (a bf16 score plus the fp32 bias is fp32, for the softmax)
         probs = (scores.reshape(B, H, n, m) + bias).softmax(dim=-1).to(v.dtype)
         mixed = probs.reshape(B, K, H // K, n, m) @ values[:, :, None]
@@ -490,6 +508,25 @@ class InklingCore(nn.Module):
         # set per forward by Inkling2.run_block
         self.activation_checkpointing = False
 
+    def adopt_compile(self) -> None:
+        """
+        the trainer compiles a block by replacing its `forward` with a
+        torch.compile'd one (train/parallelize.py). for the core that reaches
+        nothing: with activation checkpointing each layer runs under its own
+        checkpoint, which dynamo does not trace into, so all 36 layer visits
+        ran eager (inkling2 mini 2b, one h100, micro 4: 5.1k tok/s; 8.5k with
+        the layers compiled). take the compiled `forward` as the request, put
+        the python loop back and compile each layer's forward instead, like
+        the layers outside the core. (default compile mode: the trainer's
+        `compile_mode` is not readable from its wrapper.)
+        """
+        wrapped = vars(self).get("forward")
+        if wrapped is None or not hasattr(wrapped, "_torchdynamo_orig_callable"):
+            return
+        del self.forward
+        for layer in self.layers:
+            layer.forward = torch.compile(layer.forward)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -591,6 +628,9 @@ class Inkling2(LanguageModel):
         # an index, not a submodule attribute: registering the core twice
         # would duplicate its weights in the state_dict
         self.core_index = loop_start
+        # a layer's graph depends on its place in its block, how many sources
+        # it mixes and, in the core, whether it gets messages (passes 2+)
+        allow_compiled_graphs(num_layers + (loop_end - loop_start))
         self.final_res_q = nn.Parameter(torch.zeros(1, emb_dim))
         self.norm = nn.RMSNorm(emb_dim, eps=norm_eps)
         # untied
@@ -687,6 +727,7 @@ class Inkling2(LanguageModel):
     def run_block(self, block: nn.Module, x: torch.Tensor, sources, key_mask):
         use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
         if isinstance(block, InklingCore):
+            block.adopt_compile()
             block.activation_checkpointing = use_checkpoint
             h, *finished = block(x, sources, key_mask)
             # the core's entry and the blocks its last pass finished

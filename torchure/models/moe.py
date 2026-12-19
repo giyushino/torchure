@@ -32,6 +32,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def allow_compiled_graphs(kinds: int) -> None:
+    """
+    for a model whose blocks are not all alike (kimi, inkling). the trainer
+    compiles each block's forward, every block of a class shares one code
+    object, and dynamo keeps at most `recompile_limit` (8) graphs per code
+    object. a block whose kind comes after that silently runs eager for the
+    rest of the run: 11 of kimi's 28 blocks at the default layout. `kinds`
+    is how many different graphs the model's blocks trace to; the limit is
+    raised to fit them twice, since graphs are guarded on the grad mode and
+    eval traces its own. process-wide, and a no-op when nothing is compiled.
+    """
+    import torch._dynamo
+
+    config = torch._dynamo.config
+    config.recompile_limit = max(config.recompile_limit, 2 * kinds + 2)
+
+
 class GroupedLinear(nn.Module):
     """num_groups bias-free linears as one weight (num_groups, out, in)."""
 
@@ -57,6 +74,10 @@ class GroupedLinear(nn.Module):
 
 def grouped_linear(x: torch.Tensor, weight: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     """`x[group g's rows] @ weight[g].T` for every group, rows staying in place."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        # an fp32 x (after a norm with an fp32 gain) would take the per-group
+        # loop below, whose matmuls autocast casts to the same dtype anyway
+        x = x.to(torch.get_autocast_dtype("cuda"))
     weight = weight.to(x.dtype)
     if x.is_cuda and x.dtype == torch.bfloat16:
         # jagged grouped gemm: one kernel for all groups (bf16 cuda only)
