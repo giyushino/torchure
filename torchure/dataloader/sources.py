@@ -57,7 +57,9 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from torchure.dataloader import shards
 from torchure.dataloader.chat import FORMATS, ChatRows
+from torchure.dataloader.manifest import cached
 from torchure.dataloader.rows import CaptionRows, TextRows, tokenize
 from torchure.dataloader.shards import Reader, TokenSource
 
@@ -132,8 +134,17 @@ def _ext(path: str) -> str | None:
     return next((e for e in TEXT_EXTS if path.endswith(e)), None)
 
 
-def list_files(reader: Reader) -> list[tuple[str, int]]:
+def list_files(reader: Reader, cache_dir: str | None = None) -> list[tuple[str, int]]:
     """(path relative to the location, size in bytes) of every file, sorted."""
+    if reader.immutable():
+        # a commit's tree never changes: one process lists, the rest read
+        listing = cached("listing", {"base": reader.base},
+                         lambda: json.dumps(_list_files(reader)).encode(), cache_dir)
+        return [(path, size) for path, size in json.loads(listing)]
+    return _list_files(reader)
+
+
+def _list_files(reader: Reader) -> list[tuple[str, int]]:
     if not reader.http:
         out = []
         for root, dirs, names in os.walk(reader.base):
@@ -142,7 +153,7 @@ def list_files(reader: Reader) -> list[tuple[str, int]]:
                 full = os.path.join(root, name)
                 out.append((os.path.relpath(full, reader.base), os.path.getsize(full)))
         return sorted(out)
-    prefix = "https://huggingface.co/datasets/"
+    prefix = shards.HUB + "/datasets/"
     assert reader.base.startswith(prefix), (
         f"{reader.base}: can't list files over plain http. point at one file, a "
         "token-shard directory (index.json), or an hf://datasets/ location"
@@ -150,7 +161,7 @@ def list_files(reader: Reader) -> list[tuple[str, int]]:
     # .../datasets/<org>/<name>/resolve/<rev>[/<subdir>]
     org, name, _, rev, *sub = reader.base[len(prefix):].split("/")
     subdir = "/".join(sub)
-    url = (f"https://huggingface.co/api/datasets/{org}/{name}/tree/{rev}/{subdir}"
+    url = (f"{shards.HUB}/api/datasets/{org}/{name}/tree/{rev}/{subdir}"
            "?recursive=true").replace("//?", "/?")
     out = []
     while url:
@@ -183,9 +194,20 @@ def pin_location(location: str) -> str:
     return location
 
 
+def _read_index(reader: Reader) -> bytes:
+    """index.json's bytes; empty if the location has none."""
+    try:
+        return reader.read("index.json")
+    except FileNotFoundError:
+        return b""
+
+
 def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: int,
-                tokenizer_name: str | None = None):
-    """the source at spec's location: token shards if it holds an index.json, else raw files."""
+                tokenizer_name: str | None = None, cache_dir: str | None = None):
+    """
+    the source at spec's location: token shards if it holds an index.json, else raw files.
+    cache_dir: where shared startup metadata is kept (manifest.py); None = its default.
+    """
     spec = parse_spec(spec)
     location = pin_location(spec.path)
     single = _ext(location)
@@ -202,22 +224,25 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
     reader = Reader(location)
 
     if single is None:
-        try:
-            has_index = (reader.read("index.json") is not None if reader.http
-                         else os.path.isfile(os.path.join(reader.base, "index.json")))
-        except FileNotFoundError:
-            has_index = False
-        if has_index:
+        index = None
+        if reader.immutable():
+            index = cached("index", {"base": reader.base}, lambda: _read_index(reader), cache_dir)
+        elif reader.http:
+            index = _read_index(reader)
+        elif os.path.isfile(os.path.join(reader.base, "index.json")):
+            index = reader.read("index.json")
+        if index:
             assert spec.image_field is None, f"{spec.path}: token shards have no images"
             assert spec.messages_field is None, f"{spec.path}: token shards have no messages"
-            src = TokenSource(location, rows.seq_len, block_mb, min_blocks=min_blocks)
+            src = TokenSource(location, rows.seq_len, block_mb, min_blocks=min_blocks,
+                              index=index)
             assert tokenizer_name is None or src.tokenizer == tokenizer_name, (
                 f"source {spec.path!r} was tokenized with {src.tokenizer!r}, "
                 f"the config's tokenizer is {tokenizer_name!r}"
             )
             src.window_blocks = spec.window_blocks
             return src
-        files = [(p, n) for p, n in list_files(reader) if _ext(p) is not None]
+        files = [(p, n) for p, n in list_files(reader, cache_dir) if _ext(p) is not None]
         if spec.files is not None:
             files = [(p, n) for p, n in files if fnmatch.fnmatch(p, spec.files)]
     else:
@@ -233,7 +258,7 @@ def open_source(spec: str | dict, rows: RowConfig, block_mb: float, min_blocks: 
             f"{spec.path} sets image_field, but the model has no vision tower"
         )
     cls = {".jsonl": JsonlSource, ".parquet": ParquetSource}.get(kind, CompressedJsonlSource)
-    return cls(reader, files, spec, rows, block_mb, min_blocks, tokenizer_name)
+    return cls(reader, files, spec, rows, block_mb, min_blocks, tokenizer_name, cache_dir)
 
 
 def source_manifest(source) -> dict:
@@ -311,8 +336,9 @@ class RawSource:
 
     def __init__(self, reader: Reader, files: list[tuple[str, int]], spec: SourceSpec,
                  rows: RowConfig, block_mb: float, min_blocks: int,
-                 tokenizer_name: str | None = None):
+                 tokenizer_name: str | None = None, cache_dir: str | None = None):
         self.reader = reader
+        self.cache_dir = cache_dir
         self.location = spec.path
         self.files = [p for p, _ in files]
         self.sizes = [n for _, n in files]
@@ -341,6 +367,21 @@ class RawSource:
 
     def _make_blocks(self, block_mb: float, min_blocks: int) -> list:
         raise NotImplementedError
+
+    def _files_identity(self) -> dict | None:
+        """
+        what pins these files' bytes, for caching metadata read from them
+        (manifest.py): a hub commit, or local size + mtime. None over plain
+        http, where nothing does.
+        """
+        if self.reader.immutable():
+            return {"base": self.reader.base, "files": list(zip(self.files, self.sizes, strict=True))}
+        if self.reader.http:
+            return None
+        stats = [os.stat(self.reader.local_path(path)) for path in self.files]
+        return {"base": os.path.abspath(self.reader.base),
+                "files": [(path, st.st_size, st.st_mtime_ns)
+                          for path, st in zip(self.files, stats, strict=True)]}
 
     def records(self, block) -> dict[str, list]:
         """the block's fields, in file order."""
@@ -476,16 +517,34 @@ class ParquetSource(RawSource):
     """row-group blocks over parquet; each file's footer is read once, at startup."""
 
     def _make_blocks(self, block_mb: float, min_blocks: int) -> list[RowGroup]:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
-        def footer(f: int):
+        def footer(f: int) -> bytes:
+            """the file's end: thrift metadata, its 4-byte length, the magic."""
             path, size = self.files[f], self.sizes[f]
-            lo = max(0, size - (1 << 16))
-            tail = _SpanFile(self.reader, path, size, [(lo, self.reader.read(path, lo, size - lo))])
-            return pq.ParquetFile(tail).metadata
+            tail = self.reader.read(path, max(0, size - (1 << 16)), min(size, 1 << 16))
+            need = int.from_bytes(tail[-8:-4], "little") + 8
+            assert tail[-4:] == b"PAR1" and need <= size, f"{self.location}/{path}: not parquet"
+            if need > len(tail):
+                return self.reader.read(path, size - need, need)
+            return tail[-need:]
 
-        with ThreadPoolExecutor(32) as pool:
-            self.meta = list(pool.map(footer, range(len(self.files))))
+        def footers() -> bytes:
+            with ThreadPoolExecutor(32) as pool:
+                tails = list(pool.map(footer, range(len(self.files))))
+            head = json.dumps([len(t) for t in tails]).encode()
+            return head + b"\n" + b"".join(tails)
+
+        identity = self._files_identity()
+        blob = footers() if identity is None else cached(
+            "parquet-footers", identity, footers, self.cache_dir)
+        head, _, body = blob.partition(b"\n")
+        self.meta, end = [], 0
+        for n in json.loads(head):
+            # magic + footer is a parquet metadata-only file
+            self.meta.append(pq.read_metadata(pa.BufferReader(b"PAR1" + body[end:end + n])))
+            end += n
         self.fields = [self.field] + ([self.spec.image_field] if self.images else [])
         for path, meta in zip(self.files, self.meta, strict=True):
             names = set(meta.schema.to_arrow_schema().names)

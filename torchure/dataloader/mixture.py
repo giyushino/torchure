@@ -529,7 +529,8 @@ class MixtureLoader:
         # opened in parallel: listing a dataset and reading parquet footers is
         # a few seconds of round trips per source
         opened = self.pool.map(
-            lambda spec: open_source(spec, rows, data_cfg["block_mb"], dp_size, tokenizer_name),
+            lambda spec: open_source(spec, rows, data_cfg["block_mb"], dp_size, tokenizer_name,
+                                     data_cfg.get("metadata_cache")),
             self.mix.SOURCES.values(),
         )
         self.sources = dict(zip(self.names, opened, strict=True))

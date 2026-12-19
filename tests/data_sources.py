@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,7 +37,8 @@ from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.chat import FORMATS, InvalidConversation
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.replay import cached_eval, eval_sources
-from torchure.dataloader.sources import RowConfig, Vision, open_source
+from torchure.dataloader.shards import write_index
+from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
 
 SPECIALS = [
     "<|endoftext|>", "<|fim_pad|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
@@ -648,12 +650,47 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
     uses: dict = {}
     redirects = 0
     lock = threading.Lock()
+    # the hub's api, for test_manifest_cache: every request path, and the
+    # files each revision of the fake repo org/name leaves out
+    seen: list = []
+    hidden: dict = {}
 
     def log_message(self, *args):
         pass
 
+    def hub_tree(self) -> None:
+        """/api/datasets/org/name/tree/<rev>/<subdir>?recursive=true&page=<n>, 2 files a page."""
+        path, _, query = self.path.partition("?")
+        rev, *sub = path.split("/")[6:]
+        base = os.path.join(self.directory, *sub)
+        files = sorted(
+            os.path.relpath(os.path.join(d, name), self.directory)
+            for d, _, names in os.walk(base) for name in names
+        )
+        files = [f for f in files if f not in RangeHandler.hidden.get(rev, ())]
+        page = int(query.rpartition("page=")[2]) if "page=" in query else 0
+        body = json.dumps([
+            {"type": "file", "path": f, "size": os.path.getsize(os.path.join(self.directory, f))}
+            for f in files[2 * page:2 * page + 2]
+        ]).encode()
+        self.send_response(200)
+        if 2 * page + 2 < len(files):
+            host = self.headers["Host"]
+            self.send_header("Link", f'<http://{host}{path}?recursive=true&page={page + 1}>; '
+                                     'rel="next"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         cls = RangeHandler
+        with cls.lock:
+            cls.seen.append(self.path)
+        if self.path.startswith("/api/datasets/"):
+            return self.hub_tree()
+        if self.path.startswith("/datasets/org/name/resolve/"):
+            # /datasets/org/name/resolve/<rev>/<path>: the same files at every revision
+            self.path = "/" + self.path.split("/", 6)[6]
         if self.path.startswith("/hub/"):
             with cls.lock:
                 cls.sig += 1
@@ -726,7 +763,102 @@ def test_http(root: str) -> None:
           "through cached redirects that expire")
 
 
+def test_manifest_cache(root: str) -> None:
+    """N ranks starting at once fetch a hub source's listing and footers once between them."""
+    import torchure.dataloader.shards as shards
+
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(RangeHandler, directory=root)
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    rev, moved = "a" * 40, "b" * 40
+    RangeHandler.hidden = {moved: {"parquet/part2.parquet"}}
+    local = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir="off")
+
+    def start(location: str, cache_dir: str, ranks: int = 4) -> tuple[list, list[str]]:
+        """open the source on `ranks` threads at once; the sources and the requests made."""
+        RangeHandler.seen = []
+        gate = threading.Barrier(ranks)
+
+        def one(_):
+            gate.wait()
+            return open_source(location, rows_cfg(), 16, 1, cache_dir=cache_dir)
+
+        with ThreadPoolExecutor(ranks) as pool:
+            return list(pool.map(one, range(ranks))), list(RangeHandler.seen)
+
+    def count(seen: list[str]) -> tuple[int, int]:
+        return (sum(p.startswith("/api/") for p in seen),
+                sum(p.endswith(".parquet") for p in seen))
+
+    with tempfile.TemporaryDirectory() as cache, patch.object(shards, "HUB", base):
+        hub = f"hf://datasets/org/name@{rev}/parquet"
+        srcs, seen = start(hub, "off")
+        # 3 files, 2 a page: 2 listing requests and 3 footers per rank
+        assert count(seen) == (8, 12), count(seen)
+        srcs, seen = start(hub, cache)
+        assert count(seen) == (2, 3), f"4 ranks must share one fetch, made {count(seen)}"
+        for src in srcs:
+            assert src.files == local.files and src.blocks == local.blocks
+            assert source_manifest(src)["fingerprint"] == source_manifest(srcs[0])["fingerprint"]
+        block = local.blocks[5]
+        assert np.array_equal(srcs[2].fetch(block)["input_ids"], local.fetch(block)["input_ids"])
+        srcs, seen = start(hub, cache)
+        assert count(seen) == (0, 0), f"a restart must read the cache, made {count(seen)}"
+        assert srcs[0].blocks == local.blocks
+        assert not [f for f in os.listdir(cache) if not f.endswith((".bin", ".lock"))], (
+            "temp files must be renamed away")
+
+        # a branch is resolved to a commit before anything is opened: when it
+        # moves, the key moves with it
+        from types import SimpleNamespace
+        branch = "hf://datasets/org/name/parquet"
+        with patch("huggingface_hub.HfApi.dataset_info", return_value=SimpleNamespace(sha=rev)):
+            srcs, seen = start(branch, cache)
+            assert count(seen) == (0, 0) and srcs[0].blocks == local.blocks
+        with patch("huggingface_hub.HfApi.dataset_info", return_value=SimpleNamespace(sha=moved)):
+            srcs, seen = start(branch, cache)
+            assert count(seen) == (1, 2), count(seen)
+            assert srcs[0].files == local.files[:2], "the moved branch has one file fewer"
+            assert len(srcs[0].blocks) < len(local.blocks)
+
+        # a token-shard index is cached too; an unpinned plain url never is
+        os.makedirs(f"{root}/shards")
+        np.arange(640, dtype=np.uint32).tofile(f"{root}/shards/000000.bin")
+        write_index(f"{root}/shards", dtype="uint32", tokenizer="test/tokenizer", eos_id=EOS,
+                    files=[{"path": "000000.bin", "num_tokens": 640}])
+        tokens = f"hf://datasets/org/name@{rev}/shards"
+        srcs, seen = start(tokens, cache)
+        assert sum(p.endswith("index.json") for p in seen) == 1, seen
+        srcs, seen = start(tokens, cache)
+        assert not seen and srcs[0].num_rows == 20, seen
+        srcs, seen = start(f"{base}/parquet/part1.parquet", cache, ranks=2)
+        assert sum(p.endswith(".parquet") for p in seen) == 4, "plain http: size + footer per rank"
+
+        # local files: keyed by size and mtime, so an edit is seen
+        entries = len(os.listdir(cache))
+        first = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert first.blocks == local.blocks and len(os.listdir(cache)) == entries + 2
+        with patch.object(shards.Reader, "read", side_effect=AssertionError("footer was cached")):
+            again = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert again.blocks == local.blocks and len(os.listdir(cache)) == entries + 2
+        texts = all_texts(local)
+        table = pq.read_table(f"{root}/parquet/part0.parquet")
+        pq.write_table(table, f"{root}/parquet/part0.parquet", row_group_size=5)
+        edited = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert len(edited.blocks) > len(local.blocks), "a rewritten file must not hit the cache"
+        assert all_texts(edited) == texts
+        pq.write_table(table, f"{root}/parquet/part0.parquet", row_group_size=7)
+    server.shutdown()
+    print("ok  manifest cache: 4 ranks share one listing + footer fetch, restarts fetch none, "
+          "moved revisions and edited local files miss")
+
+
 def main() -> None:
+    # shared startup metadata (manifest.py) goes to a scratch dir, not ~/.cache
+    scratch = tempfile.TemporaryDirectory()
+    os.environ["TORCHURE_METADATA_CACHE"] = scratch.name
     with tempfile.TemporaryDirectory() as root:
         docs = make_text_dir(root)
         test_jsonl_blocks(root, docs)
@@ -745,6 +877,8 @@ def main() -> None:
         test_ranks_disjoint(root, buffer_rows=10000)
         test_empty_windows(root)
         test_http(root)
+        test_manifest_cache(root)
+    scratch.cleanup()
     print("all data source tests passed")
 
 

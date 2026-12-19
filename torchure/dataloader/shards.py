@@ -34,6 +34,8 @@ from email.message import Message
 import numpy as np
 
 FORMAT = "torchure-tokens"
+# the hub, or a mirror of it
+HUB = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 
 # 408/425/429 and 5xx are worth retrying; any other 4xx is our fault
 _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
@@ -48,7 +50,7 @@ def resolve(location: str) -> str:
         )
         name, _, revision = parts[2].partition("@")
         repo, subdir = f"{parts[1]}/{name}", "/".join(parts[3:])
-        url = f"https://huggingface.co/datasets/{repo}/resolve/{revision or 'main'}"
+        url = f"{HUB}/datasets/{repo}/resolve/{revision or 'main'}"
         return f"{url}/{subdir}".rstrip("/")
     return location.rstrip("/")
 
@@ -94,7 +96,7 @@ class Reader:
         self.timeout = timeout
         self.headers = {}
         token = os.environ.get("HF_TOKEN")
-        if token and self.base.startswith("https://huggingface.co/"):
+        if token and self.base.startswith(HUB + "/"):
             self.headers["Authorization"] = f"Bearer {token}"
         self._redirects: dict[str, str] = {}
         self._local = threading.local()
@@ -107,6 +109,15 @@ class Reader:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._local = threading.local()
+
+    def immutable(self) -> bool:
+        """a hub location at a commit sha: its files can never change."""
+        prefix = HUB + "/datasets/"
+        if not self.base.startswith(prefix):
+            return False
+        parts = self.base[len(prefix):].split("/")
+        return (len(parts) >= 4 and parts[2] == "resolve" and len(parts[3]) == 40
+                and all(c in "0123456789abcdef" for c in parts[3]))
 
     def url(self, path: str) -> str:
         return f"{self.base}/{path}" if path else self.base
@@ -264,10 +275,12 @@ class TokenSource:
     keys = ("input_ids",)
     kind = "tokens"
 
-    def __init__(self, location: str, seq_len: int, block_mb: float = 16, min_blocks: int = 1):
+    def __init__(self, location: str, seq_len: int, block_mb: float = 16, min_blocks: int = 1,
+                 index: bytes | None = None):
         self.location = location
         self.reader = Reader(location)
-        index = json.loads(self.reader.read("index.json"))
+        # index: index.json's bytes, if the caller already has them
+        index = json.loads(index if index is not None else self.reader.read("index.json"))
         assert index.get("format") == FORMAT, f"{location}: not a {FORMAT} source"
         assert index.get("version") == 1, f"{location}: unknown version {index.get('version')}"
         self.index = index
