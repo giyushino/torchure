@@ -35,6 +35,7 @@ from torchure.models.looped.looped import LoopedQwen3
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.models.vlm.vlm import Qwen3VL
 from torchure.objectives.autoregressive import ARObjective
+from torchure.objectives.image_control import image_control
 from torchure.objectives.flow_matching import FlowMatchingObjective, to_unit_range
 from torchure.objectives.masked_diffusion import MaskedDiffusionObjective
 from torchure.parallelism.fsdp2 import FSDP
@@ -275,6 +276,76 @@ def test_vlm_uint8_pixels():
     assert torch.allclose(got, want, atol=1e-5), (got - want).abs().max()
 
 
+def caption_task(batch, seed, informative=True):
+    """
+    caption rows whose 2 caption tokens name the image's class (one of 8
+    constant-colour images), or, not informative, a class drawn independently.
+    """
+    g = torch.Generator().manual_seed(seed)
+    size, tokens = VISION["image_size"], 4
+    cls = torch.randint(0, 8, (batch,), generator=g)
+    colours = torch.linspace(-1, 1, 8)
+    pixels = colours[cls].view(-1, 1, 1, 1).expand(-1, 3, size, size).clone()
+    pixels[:, 1] = -pixels[:, 1]
+    pixels += 0.05 * torch.randn(pixels.shape, generator=g)
+    named = cls if informative else torch.randint(0, 8, (batch,), generator=g)
+    x = torch.full((batch, SEQ), 1)
+    x[:, 1:1 + tokens] = IMAGE_TOKEN
+    x[:, 6], x[:, 7], x[:, 8] = 10 + named, 20 + named, 2
+    labels = torch.full_like(x, -100)
+    labels[:, 6:9] = x[:, 6:9]
+    return {"input_ids": x, "labels": labels, "pixel_values": pixels}
+
+
+def test_vlm_image_control():
+    """
+    the shuffled-image control separates a model that reads the image from
+    one that can't have learned to: trained on captions that name the image,
+    the true pairing scores far below the shuffled one; trained on captions
+    drawn independently of the image, the two score the same.
+    """
+    gaps = {}
+    for informative in (True, False):
+        model = build(Qwen3VL, VLM)
+        objective = ARObjective()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+        for step in range(150):
+            loss = objective.compute_loss(model, caption_task(32, step, informative))
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+        held_out = [caption_task(32, 10_000 + i, informative) for i in range(4)]
+        stats = image_control(model, objective, held_out)
+        assert model.training and stats["tokens"] == 4 * 32 * 3
+        gaps[informative] = stats
+
+        # the same two numbers through the objective, as an eval inside a run reports them
+        model.eval()
+        with torch.no_grad():
+            for name, flag in (("true", False), ("shuffled", True)):
+                obj = ARObjective(shuffle_images=flag)
+                mean = sum(float(obj.compute_loss(model, b)) for b in held_out) / len(held_out)
+                assert abs(mean - stats[name]) < 1e-5, (name, mean, stats)
+            # training batches are never shuffled
+            model.train()
+            a = ARObjective(shuffle_images=True).compute_loss(model, held_out[0])
+            assert torch.equal(a, objective.compute_loss(model, held_out[0]))
+
+    uses, ignores = gaps[True], gaps[False]
+    # 7 of 8 shuffled rows get another class's image: the 2 class tokens are then wrong
+    assert uses["true"] < 0.5 and uses["gap"] > 1.0, uses
+    # (ln 8 for the first class token, the other two follow from it)
+    assert abs(ignores["gap"]) < 0.05 and ignores["true"] > 0.5, ignores
+    # an untrained model already depends on the image (the plumbing), a little
+    fresh = image_control(build(Qwen3VL, VLM), ARObjective(fused_linear_ce=False), [caption_task(8, 0)])
+    assert fresh["gap"] != 0, fresh
+    try:
+        image_control(model, objective, [caption_task(1, 0)])
+    except AssertionError:
+        return
+    raise AssertionError("a batch of one row has nothing to shuffle with")
+
+
 # --- dit -------------------------------------------------------------------
 
 
@@ -446,15 +517,32 @@ def _fsdp_worker(rank: int, world_size: int, port: int, failures):
     x_text = ids(batch=world_size, seed=7)
     x_vlm, pixels = vlm_batch(world_size, seed=7)
     cases = [
-        ("looped", LoopedQwen3, LOOPED, x_text, {}),
-        ("vlm", Qwen3VL, VLM, x_vlm, {"pixel_values": pixels}),
+        ("looped", LoopedQwen3, LOOPED, x_text, {}, False),
+        # what the trainer passes today: the decoder blocks; the tower is in the root unit
+        ("vlm", Qwen3VL, VLM, x_vlm, {"pixel_values": pixels}, False),
+        # the tower's layers as units of their own, ahead of the decoder's
+        ("vlm, vision units", Qwen3VL, VLM, x_vlm, {"pixel_values": pixels}, True),
     ]
-    for name, cls, cfg, x, extra in cases:
+    for name, cls, cfg, x, extra, model_units in cases:
         reference = build(cls, cfg)
         loss_fn(reference, x, extra).backward()
 
         model = build(cls, cfg)
-        fsdp = FSDP(model, mesh, model.blocks, shard_dim="dp", replicate_dim=None)
+        units = model.fsdp_units() if model_units else model.blocks
+        fsdp = FSDP(model, mesh, units, shard_dim="dp", replicate_dim=None)
+        if model_units:
+            root = {st.name for st in fsdp._units[0].params}
+            if len(units) != VISION["num_layers"] + VLM["num_layers"] or any(
+                n.startswith(("vision.layers.", "blocks.")) for n in root
+            ) or not {"vision.patch_embedding.weight", "projector.fc1.weight"} <= root:
+                errors.append(f"{name}: root unit holds {sorted(root)}")
+            # a layer is gathered while it computes and freed after: at the
+            # 2nd vision layer the 1st is free again, and no decoder block
+            # beyond the prefetched one is gathered
+            live = []
+            hook = model.vision.layers[1].register_forward_pre_hook(
+                lambda *_, live=live, fsdp=fsdp: live.append([u.status for u in fsdp._units[1:]])
+            )
         local = {k: v[rank:rank + 1] for k, v in extra.items()}
         for _ in range(2):  # twice: catches buffers not re-armed after a step
             loss_fn(model, x[rank:rank + 1], local).backward()
@@ -467,6 +555,14 @@ def _fsdp_worker(rank: int, world_size: int, port: int, failures):
                     errors.append(f"{name}.{pname}")
             for p in model.parameters():
                 p.grad = None
+        if model_units:
+            hook.remove()
+            # (free, this layer, the prefetched first decoder block, free)
+            if len(live) != 2 or any(
+                s[0] != "free" or s[1] != "unsharded" or s[2] == "free" or s[3:] != ["free"]
+                for s in live
+            ):
+                errors.append(f"{name}: unit states inside the tower {live}")
     _check_weighted_vocab_parallel(mesh, rank, world_size, errors)
     _check_caption_accumulation(mesh, rank, world_size)
     if errors:

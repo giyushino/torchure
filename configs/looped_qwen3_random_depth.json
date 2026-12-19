@@ -1,0 +1,14 @@
+{
+  "base": "looped_qwen3_climbmix.json",
+  "model": {
+    "config": {
+      "loop_dist": "poisson_lognormal",
+      "loop_sigma": 0.5,
+      "loop_min": 1,
+      "loop_max": 12,
+      "grad_loops": 4,
+      "injection": "add"
+    }
+  },
+  "run_name": "looped_qwen3_random_depth"
+}

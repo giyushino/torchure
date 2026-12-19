@@ -8,12 +8,21 @@ then the qwen3 decoder runs as usual (1d rope over the whole sequence).
 `pixel_shuffle` r > 1 folds each r x r patch neighbourhood into one token
 (idefics3 / smolvlm), cutting the image's share of the sequence by r^2.
 
-the vision tower and projector sit in fsdp's root unit (only the decoder
-blocks are units) and are not compiled. tensor parallel is not supported:
-tp's embedding hooks shard the sequence before the image features land.
-context parallel is not supported either: a cp rank sees only its tokens of
-a row, so it can't tell which image features its placeholders take. under
-pipeline parallel the vision tower and projector live on stage 0.
+fsdp: `fsdp_units()` lists the vision tower's layers ahead of the decoder
+blocks, so each is gathered only while it computes; only the patch / position
+embeddings, the tower's last norm and the projector are left in the root
+unit. (the trainer passes `model.blocks`, the decoder alone, until
+train/parallelize.py asks the model for its units; the tower then sits in
+the root unit, gathered for the whole step and uncompiled.) tensor parallel
+is not supported: tp's embedding hooks shard the sequence before the image
+features land. context parallel is not supported either: a cp rank sees only
+its tokens of a row, so it can't tell which image features its placeholders
+take. under pipeline parallel the vision tower and projector live on stage 0.
+
+pretrained weights (models/vlm/pretrained.py): `vision_weights` / `text_weights`
+name a siglip and a qwen3 checkpoint (hf://, http(s) or a local directory)
+that init_weights loads over the random init. unsharded params only (ddp,
+with or without pp): under fsdp a rank holds shards, and the load refuses.
 """
 
 import torch
@@ -59,11 +68,17 @@ class Qwen3VL(Qwen3):
         pixel_shuffle: int = 1,
         ffn_dim: int | None = None,
         norm_eps: float = 1e-6,
+        # pretrained weights, loaded by init_weights: a siglip checkpoint for
+        # the tower and a qwen3 one for the decoder (the projector stays random)
+        vision_weights: str | None = None,
+        text_weights: str | None = None,
     ):
         super().__init__(
             num_layers, num_heads, num_kv_heads, emb_dim, head_dim, vocab_size,
             ffn_dim, norm_eps,
         )
+        self.vision_weights = vision_weights
+        self.text_weights = text_weights
         self.image_token_id = image_token_id
         self.vision = SiglipVisionTower(**vision)
         self.projector = Projector(self.vision.emb_dim, emb_dim, self.vision.grid, pixel_shuffle)
@@ -76,6 +91,22 @@ class Qwen3VL(Qwen3):
         # an Identity on every pipeline stage but the first
         if not isinstance(self.vision, nn.Identity):
             self.vision.init_weights(std)
+        if self.vision_weights or self.text_weights:
+            from torchure.models.vlm.pretrained import load_qwen3, load_siglip
+
+            if self.vision_weights and not isinstance(self.vision, nn.Identity):
+                load_siglip(self.vision, self.vision_weights)
+            if self.text_weights:
+                load_qwen3(self, self.text_weights)
+
+    def fsdp_units(self) -> list[nn.Module]:
+        """
+        the modules fsdp gathers and frees together, in the order a forward
+        runs them: the vision tower's layers, then the decoder blocks. (an
+        Identity is something another pipeline stage holds.)
+        """
+        vision = [] if isinstance(self.vision, nn.Identity) else list(self.vision.layers)
+        return vision + [block for block in self.blocks if not isinstance(block, nn.Identity)]
 
     def tp_plan(self, tp_size: int, vocab_parallel: bool = True):
         raise NotImplementedError("tensor parallel is not supported for the vlm yet")
