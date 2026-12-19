@@ -18,7 +18,7 @@ def build_dataloader(
     (a source with image_field set).
     """
     if data_cfg.get("replay") is not None:
-        return ReplayLoader(data_cfg, tokenizer, dp_rank, dp_size)
+        return ReplayLoader(data_cfg, tokenizer, dp_rank, dp_size, ignore_id)
     return MixtureLoader(
         data_cfg, dp_rank, dp_size, total_steps, tokenizer=tokenizer, ignore_index=ignore_id,
         vision=Vision(*vision) if vision is not None else None,

@@ -1,5 +1,15 @@
-"""Fixed text subsets: cache a token prefix once, then shuffle global rows."""
+"""
+Fixed text subsets: cache a token prefix once, then shuffle global rows.
 
+A conversation source (`messages_field`) caches a second file next to its
+tokens: one byte per token, 1 where the token is supervised (an assistant
+turn). Rows are cut from the one token stream, so a conversation can
+continue on the next row, as in the streaming loader's default packing;
+`whole_conversations` (padded best-fit rows) has no such stream and is
+refused.
+"""
+
+import contextlib
 import fcntl
 import gzip
 import hashlib
@@ -16,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from torchure.dataloader.chat import ChatRows
 from torchure.dataloader.sources import (
     CompressedJsonlSource,
     RawSource,
@@ -63,7 +74,9 @@ def _eligible(source, index, split):
     salt = str(split["seed"]).encode() + b":"
     for text in docs:
         # Membership must not depend on budgets, order, or block boundaries.
-        digest = hashlib.sha256(salt + text.encode()).digest()
+        key = text.encode() if isinstance(text, str) else json.dumps(
+            text, sort_keys=True, ensure_ascii=False).encode()
+        digest = hashlib.sha256(salt + key).digest()
         heldout = int.from_bytes(digest[:8], "little") % split["modulus"] == 0
         if heldout == split["heldout"]:
             yield text
@@ -73,12 +86,30 @@ def _batches(documents):
     texts, chars = [], 0
     for text in documents:
         texts.append(text)
-        chars += len(text)
+        chars += len(text if isinstance(text, str) else str(text))
         if chars >= 1 << 20 or len(texts) >= 4096:
             yield texts
             texts, chars = [], 0
     if texts:
         yield texts
+
+
+def _encode(source, docs):
+    """Per document: (tokens ending in eos, supervised mask or None when every token is)."""
+    if source.spec.messages_field:
+        ids, keeps = source.formatter.encode(docs)
+        return [(tokens.astype(source.dtype), keep) for tokens, keep in zip(ids, keeps, strict=True)]
+    return [(np.asarray([*enc.ids, source.eos_id], dtype=source.dtype), None)
+            for enc in source.rows.tokenizer.encode_batch(docs)]
+
+
+def _encode_flat(source, docs):
+    if not source.spec.messages_field:
+        return source.tokenize(docs), None
+    parts = _encode(source, docs)
+    if not parts:  # every conversation of the batch was invalid and skipped
+        return np.empty(0, dtype=source.dtype), np.empty(0, dtype=bool)
+    return np.concatenate([t for t, _ in parts]), np.concatenate([k for _, k in parts])
 
 
 def _balanced_block(source, index, seed, split, quota):
@@ -89,9 +120,8 @@ def _balanced_block(source, index, seed, split, quota):
     selected = []
     total = 0
     for texts in _batches(docs):
-        for enc in source.rows.tokenizer.encode_batch(texts):
-            tokens = np.asarray([*enc.ids, source.eos_id], dtype=source.dtype)
-            selected.append((total, tokens))
+        for tokens, keep in _encode(source, texts):
+            selected.append((total, tokens, keep))
             total += len(tokens)
             if total >= quota:
                 return selected
@@ -104,7 +134,7 @@ def _chunks(source, seed, split, budget, blocks):
     if blocks is None:
         docs = (text for i in order for text in _eligible(source, i, split))
         for texts in _batches(docs):
-            yield source.tokenize(texts)
+            yield _encode_flat(source, texts)
         return
     if blocks > len(source.blocks):
         raise ValueError(f"requested {blocks} replay blocks, source has {len(source.blocks)}")
@@ -113,24 +143,39 @@ def _chunks(source, seed, split, budget, blocks):
     quota = -(-budget // blocks)
     parts = [_balanced_block(source, i, seed, split, quota)
              for i in itertools.islice(order, blocks)]
-    for _, tokens in heapq.merge(*parts, key=lambda item: item[0]):
-        yield tokens
+    for _, tokens, keep in heapq.merge(*parts, key=lambda item: item[0]):
+        yield tokens, keep
+
+
+def _mask_path(path):
+    return path.with_suffix(".mask")
 
 
 def _build(path, source, seed, budget, split, blocks):
     if not isinstance(source, RawSource):
         raise TypeError("data.replay needs raw text, not token shards")
     written = 0
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
-        for chunk in _chunks(source, seed, split, budget, blocks):
+    with contextlib.ExitStack() as stack:
+        tmp = stack.enter_context(
+            tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False))
+        masks = stack.enter_context(
+            tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False)
+        ) if source.spec.messages_field else None
+        for chunk, keep in _chunks(source, seed, split, budget, blocks):
             part = chunk[:budget - written]
             part.astype("<u4", copy=False).tofile(tmp)
+            if masks is not None:
+                keep[:len(part)].astype("u1").tofile(masks)
             written += len(part)
             if written == budget:
                 break
         if written < budget:
             raise ValueError(f"requested {budget} tokens, source yielded {written} for split {split}")
         tmp.close()
+        if masks is not None:
+            # First: the token file is what marks the pair complete.
+            masks.close()
+            os.replace(masks.name, _mask_path(path))
         # Existing mappings keep their old inode when a larger sweep replaces it.
         os.replace(tmp.name, path)
 
@@ -140,8 +185,13 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
     budget = opts["tokens"]
     seed = opts.get("subset_seed", cfg["seed"])
     spec = parse_spec(cfg["source"])
-    if cfg.get("mix") or spec.image_field or spec.messages_field:
-        raise ValueError("data.replay requires one plain text source")
+    if cfg.get("mix") or spec.image_field:
+        raise ValueError("data.replay requires one text or conversation source")
+    chat = bool(spec.messages_field)
+    if spec.whole_conversations:
+        raise ValueError(
+            "a fixed token subset cuts rows from one token stream, so it cannot keep "
+            "whole_conversations; drop the option or use the streaming loader")
     location = pin_location(spec.path)
     remote = location.startswith(("hf://", "http://", "https://"))
     spec = replace(spec, path=location if remote else os.path.abspath(location), window_blocks=None)
@@ -149,6 +199,10 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
         "version": 1, "source": spec_identity(spec), "subset_seed": seed,
         "tokenizer": tokenizer_hash, "eos_id": rows.eos_id, "block_mb": cfg["block_mb"],
     }
+    if chat:
+        # Rendering depends on the template and the pad token's text.
+        identity["chat"] = ChatRows(rows, spec, np.uint32, cfg.get("tokenizer")).fingerprint()
+        identity["pad_id"] = rows.pad_id
     split = None
     blocks = opts.get("validation_blocks" if heldout else "sample_blocks")
     if blocks is not None:
@@ -161,7 +215,8 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
             seed = identity["subset_seed"] = split["seed"]
 
     def open_text():
-        return open_source(asdict(spec), rows, cfg["block_mb"], min_blocks=0)
+        return open_source(asdict(spec), rows, cfg["block_mb"], min_blocks=0,
+                           tokenizer_name=cfg.get("tokenizer") if chat else None)
 
     # Pinned Hub hits need no network. Plain HTTP URLs must be immutable.
     source = None
@@ -181,11 +236,20 @@ def _cache(cfg, rows, tokenizer_hash, *, heldout=False):
         if not path.exists() or path.stat().st_size < 4 * budget:
             _build(path, source or open_text(), seed, budget, split, blocks)
         tokens = np.memmap(path, dtype="<u4", mode="r", shape=(budget,))
+        mask = np.memmap(_mask_path(path), dtype="u1", mode="r", shape=(budget,)) if chat else None
     manifest = {
         **identity, "cache_key": key, "tokens": budget,
         "tokens_sha256": hashlib.sha256(tokens).hexdigest(),
     }
-    return tokens, manifest
+    if chat:
+        manifest["supervised_sha256"] = hashlib.sha256(mask).hexdigest()
+    return tokens, manifest, mask
+
+
+def _rows(cfg, tokenizer, ignore_id=-100):
+    pad = cfg.get("pad_token")
+    return RowConfig(cfg["seq_len"], tokenizer, tokenizer.token_to_id(cfg["eos_token"]),
+                     tokenizer.token_to_id(pad) if pad else None, ignore_id)
 
 
 def eval_sources(config):
@@ -202,8 +266,10 @@ def eval_sources(config):
 class EvalRows:
     """Finite global token prefix. Keep ranks in lockstep with unscored padding."""
 
-    def __init__(self, tokens, manifest, cfg, ignore_id, rank, dp):
+    def __init__(self, tokens, manifest, cfg, ignore_id, rank, dp, mask=None):
         self.tokens = tokens
+        # conversations: 1 where a token is supervised; None scores every token
+        self.mask = mask
         self.manifest = {**manifest, "eval_tokens": len(tokens)}
         self.shape = (cfg["micro_batch_size"], cfg["seq_len"])
         self.size = self.shape[0] * self.shape[1]
@@ -221,9 +287,12 @@ class EvalRows:
             ids = torch.full(self.shape, self.manifest["eos_id"], dtype=torch.long)
             ids.numpy().reshape(-1)[:len(part)] = part
             labels = ids
-            if len(part) < self.size:
+            if len(part) < self.size or self.mask is not None:
                 labels = ids.clone()
                 labels.view(-1)[len(part):] = self.ignore_id
+            if self.mask is not None:
+                keep = torch.from_numpy(np.array(self.mask[start:start + len(part)], dtype=bool))
+                labels.view(-1)[:len(part)][~keep] = self.ignore_id
             yield {"input_ids": ids, "labels": labels}
 
 
@@ -246,10 +315,11 @@ def cached_eval(config, source, tokenizer, ignore_id, rank, dp, *, pinned_source
             replay["cache_dir"] = opts["cache_dir"]
         block_mb = spec.pop("block_mb", cfg["block_mb"])
         cfg = cfg | {"source": spec, "mix": None, "replay": replay, "block_mb": block_mb}
-    rows = RowConfig(cfg["seq_len"], tokenizer, tokenizer.token_to_id(cfg["eos_token"]))
+    rows = _rows(cfg, tokenizer, ignore_id)
     fingerprint = hashlib.sha256(tokenizer.to_str().encode()).hexdigest()
-    tokens, manifest = _cache(cfg, rows, fingerprint, heldout=heldout)
-    return EvalRows(tokens[:budget], manifest, cfg, ignore_id, rank, dp)
+    tokens, manifest, mask = _cache(cfg, rows, fingerprint, heldout=heldout)
+    return EvalRows(tokens[:budget], manifest, cfg, ignore_id, rank, dp,
+                    None if mask is None else mask[:budget])
 
 
 class ReplayLoader:
@@ -257,15 +327,20 @@ class ReplayLoader:
     keys = ("input_ids",)
     mix_text = None
 
-    def __init__(self, cfg, tokenizer, dp_rank, dp_size):
+    def __init__(self, cfg, tokenizer, dp_rank, dp_size, ignore_id=-100):
         self.eos_id = tokenizer.token_to_id(cfg["eos_token"])
         if self.eos_id is None:
             raise ValueError("data.eos_token is not in the tokenizer vocabulary")
         self.tokenizer_fingerprint = hashlib.sha256(tokenizer.to_str().encode()).hexdigest()
-        rows = RowConfig(cfg["seq_len"], tokenizer, self.eos_id)
-        tokens, manifest = _cache(cfg, rows, self.tokenizer_fingerprint)
+        rows = _rows(cfg, tokenizer, ignore_id)
+        tokens, manifest, mask = _cache(cfg, rows, self.tokenizer_fingerprint)
         n = len(tokens) // rows.seq_len
         self.rows = tokens[:n * rows.seq_len].reshape(n, rows.seq_len)
+        # conversations: which tokens are supervised, row for row
+        self.mask = None if mask is None else mask[:n * rows.seq_len].reshape(n, rows.seq_len)
+        self.ignore_id = ignore_id
+        if mask is not None:
+            self.keys = ("input_ids", "labels")
         self.manifests = {"data": manifest}
         self.global_batch = cfg["global_batch_size"]
         self.micro = cfg["micro_batch_size"]
@@ -300,9 +375,8 @@ class ReplayLoader:
             self._order = rng.permutation(len(self.rows))
         self._epoch = epoch
 
-    def _copy_documents(self, dest, start):
+    def _copy_documents(self, dest, start, tokens):
         """Read a contiguous span of virtual packed rows across shuffled documents."""
-        tokens = self.rows.reshape(-1)
         pos = start * self.rows.shape[1]
         doc = self._offsets.searchsorted(pos, side="right")
         written = 0
@@ -321,6 +395,7 @@ class ReplayLoader:
         batch = torch.empty((self.micro, self.rows.shape[1]), dtype=torch.long,
                             pin_memory=self.pin_memory)
         out = batch.numpy()
+        keep = None if self.mask is None else np.empty(out.shape, dtype=bool)
         i = 0
         while i < self.micro:
             epoch, start = divmod(self.cursor + self.offset + i, len(self.rows))
@@ -328,12 +403,21 @@ class ReplayLoader:
                 self._shuffle(epoch)
             count = min(self.micro - i, len(self.rows) - start)
             if self.shuffle_documents:
-                self._copy_documents(out[i:i + count].reshape(-1), start)
+                self._copy_documents(out[i:i + count].reshape(-1), start, self.rows.reshape(-1))
+                if keep is not None:
+                    self._copy_documents(keep[i:i + count].reshape(-1), start,
+                                         self.mask.reshape(-1))
             else:
                 out[i:i + count] = self.rows[self._order[start:start + count]]
+                if keep is not None:
+                    keep[i:i + count] = self.mask[self._order[start:start + count]]
             i += count
         self.cursor += self.width
-        return {"input_ids": batch, "labels": batch}
+        if keep is None:
+            return {"input_ids": batch, "labels": batch}
+        labels = batch.clone()
+        labels[torch.from_numpy(~keep)] = self.ignore_id
+        return {"input_ids": batch, "labels": labels}
 
     def state_dict(self, *, prefetched=False):
         cursor = self.cursor - (self.width if prefetched else 0)

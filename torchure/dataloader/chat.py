@@ -245,10 +245,14 @@ class ChatRows:
                           "(reported once per fetch process)", stacklevel=2)
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
 
-    def rows(self, records: dict[str, list]) -> dict[str, np.ndarray]:
+    def encode(self, records: list) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """
+        per conversation that renders: its tokens, eos included, and which of
+        them are supervised. also what fixed token subsets cache (replay.py).
+        """
         cfg, L = self.cfg, self.cfg.seq_len
         rendered = []
-        for record in records[self.field]:
+        for record in records:
             try:
                 rendered.append(self.render(record))
             except InvalidConversation as exc:
@@ -257,7 +261,7 @@ class ChatRows:
                 self._drop(str(exc))
         encodings = cfg.tokenizer.encode_batch([text for text, _ in rendered],
                                                add_special_tokens=False)
-        ids, labels = [], []
+        ids, keeps = [], []
         for (_, spans), enc in zip(rendered, encodings, strict=True):
             if self.spec.whole_conversations and len(enc.ids) + 1 > L:
                 self._drop(f"longer than seq_len {L}")
@@ -269,7 +273,14 @@ class ChatRows:
             for start, end in spans:
                 keep[:-1] |= (offsets[:, 0] >= start) & (offsets[:, 1] <= end)
             ids.append(tokens)
-            labels.append(np.where(keep, tokens, cfg.ignore_index))
+            keeps.append(keep)
+        return ids, keeps
+
+    def rows(self, records: dict[str, list]) -> dict[str, np.ndarray]:
+        cfg, L = self.cfg, self.cfg.seq_len
+        ids, keeps = self.encode(records[self.field])
+        labels = [np.where(keep, tokens, cfg.ignore_index)
+                  for tokens, keep in zip(ids, keeps, strict=True)]
         if not self.spec.whole_conversations:
             pad = -sum(map(len, ids)) % L
             ids.append(np.full(pad, cfg.pad_id, dtype=np.int64))

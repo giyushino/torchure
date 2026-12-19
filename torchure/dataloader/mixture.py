@@ -40,6 +40,12 @@ per step:
 by default resume refetches just the current window. optional rolling
 shuffle also checkpoints (block, row) references, not the buffered data.
 
+a checkpoint's position is per rank (each rank is somewhere in its own
+share), and resumes bit-identically on the same number of dp ranks. on a
+different number, load_states takes every old rank's state and deals what
+they had not consumed to the new ranks: each row of the epochs in progress
+is still read exactly once, in a new order (remesh.py, docs/data.md).
+
 no torch DataLoader. for text (`workers: 0`) blocks are fetched, tokenized
 and decoded on `fetch_threads` threads in the trainer's process, and the
 trainer's thread only gathers rows into a batch. with `workers: N`, N
@@ -65,6 +71,7 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 import torch
 
+from torchure.dataloader.remesh import dealt, remainder
 from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
 
 
@@ -137,12 +144,18 @@ class SourceStream:
     (epoch, window, pos): the window's rows are permuted and pos indexes
     that permutation. rows are dicts of arrays (input_ids, plus labels and
     pixel_values for caption sources).
+
+    `taken`, if given, is a list every take() appends the row's origin to
+    (resolved by `origin`); the loader clears it per batch. it is how a
+    checkpoint knows which rows the prefetcher's held batch is made of.
     """
 
     def __init__(self, source, name: str, seed: int, dp_rank: int, dp_size: int,
                  window_blocks: int, submit: Callable[[object], Future],
-                 prefetch_windows: int = 1, shuffle_buffer_rows: int = 0):
+                 prefetch_windows: int = 1, shuffle_buffer_rows: int = 0,
+                 taken: list | None = None):
         self.source = source
+        self.name = name
         self.key = _source_key(name)
         self.seed = seed
         self.dp_rank = dp_rank
@@ -152,6 +165,7 @@ class SourceStream:
         self.prefetch_windows = prefetch_windows
         # block -> future of source.fetch(block), on a thread or a worker process
         self.submit = submit
+        self.taken = taken
         self.epoch = 0
         self.window = 0
         self.pos = 0
@@ -162,22 +176,30 @@ class SourceStream:
         self._parts: list[dict[str, np.ndarray]] | None = None
         self._order: np.ndarray | None = None              # permutation of its rows
         self._where: np.ndarray | None = None              # window row -> (part, row)
-        self._blocks: dict[int, list[int]] = {}            # epoch -> this rank's blocks
+        # (epoch, block ids, row subsets, where) of the current window
+        self._win: tuple | None = None
+        # epoch -> (this rank's blocks, {index: rows of a partly read block})
+        self._blocks: dict[int, tuple[list[int], dict[int, np.ndarray]]] = {}
+        # epochs a mesh-changing resume dealt explicitly (remesh.py)
+        self._deal: dict[int, dict] = {}
         self.capacity = shuffle_buffer_rows
         self._refs: list[tuple[int, int]] = []
         self._buffer: list[dict[str, np.ndarray]] = []
         self._shuffle_rng = None
         self._draining = False
 
-    def _my_blocks(self, epoch: int) -> list[int]:
-        """this rank's blocks in epoch order: a per-epoch permutation, dealt round-robin."""
+    def _dealt(self, epoch: int) -> tuple[list[int], dict[int, np.ndarray]]:
         if epoch not in self._blocks:
-            perm = _rng(self.seed, self.key, epoch).permutation(len(self.source.blocks))
-            self._blocks[epoch] = perm[self.dp_rank::self.dp_size].tolist()
+            self._blocks[epoch] = dealt(self.seed, self.key, len(self.source.blocks),
+                                        self.dp_rank, self.dp_size, epoch, self._deal)
             # prefetching crosses at most one epoch boundary
             for old in [e for e in self._blocks if e < epoch - 1]:
                 del self._blocks[old]
         return self._blocks[epoch]
+
+    def _my_blocks(self, epoch: int) -> list[int]:
+        """this rank's blocks in epoch order: a per-epoch permutation, dealt round-robin."""
+        return self._dealt(epoch)[0]
 
     def _num_windows(self, epoch: int) -> int:
         n = len(self._my_blocks(epoch))
@@ -186,7 +208,10 @@ class SourceStream:
     def _next(self, epoch: int, window: int) -> tuple[int, int]:
         window += 1
         if window >= self._num_windows(epoch):
-            return epoch + 1, 0
+            epoch, window = epoch + 1, 0
+            # only an epoch dealt by a mesh-changing resume can leave a rank nothing
+            while epoch in self._deal and self._num_windows(epoch) == 0:
+                epoch += 1
         return epoch, window
 
     def _submit(self, epoch: int, window: int) -> None:
@@ -206,7 +231,7 @@ class SourceStream:
         else:
             self.epoch, self.window = epoch, window
         self.pos = 0
-        self._parts = self._order = self._where = None
+        self._parts = self._order = self._where = self._win = None
 
     def _load(self) -> None:
         """
@@ -223,6 +248,14 @@ class SourceStream:
             for _ in range(self.prefetch_windows):
                 ahead = self._next(*ahead)
                 self._submit(*ahead)
+            blocks, subsets = self._dealt(self.epoch)
+            lo = self.window * self.window_blocks
+            ids = blocks[lo:lo + self.window_blocks]
+            maps = [subsets.get(lo + p) for p in range(len(ids))] if subsets else None
+            if maps is not None:
+                # a block another mesh read part of: keep only what it left
+                parts = [part if rows is None else {k: v[rows] for k, v in part.items()}
+                         for part, rows in zip(parts, maps, strict=True)]
             n = sum(len(p["input_ids"]) for p in parts)
             if n:
                 break
@@ -238,6 +271,7 @@ class SourceStream:
         self._parts = parts
         self._where = np.stack([np.repeat(np.arange(len(parts)), sizes),
                                 np.concatenate([np.arange(k) for k in sizes])], axis=1)
+        self._win = (self.epoch, ids, maps, self._where)
         self._order = _rng(
             self.seed, self.key, self.epoch, self.dp_rank, self.window
         ).permutation(n)
@@ -247,8 +281,11 @@ class SourceStream:
             return self._rolling()
         if self._parts is None:
             self._load()
-        part, i = self._where[self._order[self.pos]]
+        j = self._order[self.pos]
+        part, i = self._where[j]
         row = {k: v[i] for k, v in self._parts[part].items()}
+        if self.taken is not None:
+            self.taken.append((self, self._win, j))
         self.pos += 1
         if self.pos == len(self._order):
             self._advance_window()
@@ -263,10 +300,11 @@ class SourceStream:
                 if self._draining:  # empty trailing windows
                     break
             part, i = self._where[self._order[self.pos]]
-            block = self._my_blocks(self.epoch)[self.window * self.window_blocks + part]
+            _, ids, maps, _ = self._win
             # A view here would pin a whole old block for a single surviving row.
             row = {k: v[i].copy() for k, v in self._parts[part].items()}
-            ref = (block, int(i))
+            # the row's number in its block, which a subset renumbered
+            ref = (ids[part], int(i) if maps is None or maps[part] is None else int(maps[part][i]))
             outgoing = None
             if len(self._refs) < self.capacity:
                 self._refs.append(ref)
@@ -274,6 +312,8 @@ class SourceStream:
             else:
                 slot = self._shuffle_rng.integers(self.capacity)
                 outgoing = self._buffer[slot]
+                if self.taken is not None:
+                    self.taken.append((self, self.epoch, self._refs[slot]))
                 self._buffer[slot], self._refs[slot] = row, ref
             self.pos += 1
             if self.pos == len(self._order):
@@ -284,6 +324,8 @@ class SourceStream:
         # Uniform draw without replacement, including epochs smaller than the buffer.
         slot = self._shuffle_rng.integers(len(self._refs))
         row = self._buffer[slot]
+        if self.taken is not None:
+            self.taken.append((self, self.epoch, self._refs[slot]))
         self._buffer[slot], self._refs[slot] = self._buffer[-1], self._refs[-1]
         self._buffer.pop()
         self._refs.pop()
@@ -292,6 +334,15 @@ class SourceStream:
             self._shuffle_rng = None
             self._advance_window()
         return row
+
+    @staticmethod
+    def origin(win, j) -> tuple[int, int, int]:
+        """(epoch, block, row in the block) of a `taken` entry."""
+        if not isinstance(win, tuple):
+            return int(win), int(j[0]), int(j[1])  # out of the rolling buffer
+        epoch, ids, maps, where = win
+        part, i = where[j]
+        return epoch, ids[part], int(i) if maps is None or maps[part] is None else int(maps[part][i])
 
     def _identity(self) -> dict:
         identity = {"version": 1, "window_blocks": self.window_blocks,
@@ -303,6 +354,13 @@ class SourceStream:
     def state_dict(self) -> dict:
         state = {"epoch": self.epoch, "window": self.window, "pos": self.pos,
                  "replay": self._identity()}
+        if self.pos > 0:
+            # rows per block of the window being read: with them another mesh
+            # can tell which of its rows are left without fetching it
+            state["sizes"] = [len(p["input_ids"]) for p in self._parts]
+        deal = {e: d for e, d in self._deal.items() if e >= self.epoch}
+        if deal:
+            state["deal"] = deal
         if self.capacity:
             state["rolling"] = {
                 "refs": self._refs.copy(), "draining": self._draining,
@@ -327,21 +385,44 @@ class SourceStream:
         if self.capacity and "rolling" not in state:
             raise ValueError("missing rolling shuffle state")
 
-    def load_state_dict(self, state: dict) -> None:
-        self.validate_state(state)
+    def _reset(self) -> None:
         self._blocks.clear()
         for futures in self._pending.values():
             for f in futures:
                 f.cancel()
         self._pending.clear()
+        self._parts = self._order = self._where = self._win = None
+
+    def load_state_dict(self, state: dict) -> None:
+        self.validate_state(state)
+        self._reset()
+        self._deal = dict(state.get("deal") or {})
         self.epoch, self.window, self.pos = state["epoch"], state["window"], state["pos"]
-        self._parts = self._order = self._where = None
         if self.capacity:
             self._restore_buffer(state["rolling"])
 
+    def load_remainder(self, parts: dict[int, list[tuple[int, np.ndarray | None]]]) -> None:
+        """
+        start on this rank's share of what another mesh left (remesh.remainder):
+        every dp_size-th entry of each epoch, read as ordinary windows.
+        """
+        self._reset()
+        self._deal = {}
+        for epoch, left in parts.items():
+            mine = left[self.dp_rank::self.dp_size]
+            self._deal[epoch] = {
+                "blocks": np.array([b for b, _ in mine], dtype=np.int64),
+                "rows": {k: rows for k, (_, rows) in enumerate(mine) if rows is not None},
+            }
+        self.epoch, self.window, self.pos = min(parts), 0, 0
+        while self.epoch in self._deal and self._num_windows(self.epoch) == 0:
+            self.epoch += 1
+        self._refs, self._buffer = [], []
+        self._shuffle_rng, self._draining = None, False
+
     def _restore_buffer(self, saved: dict) -> None:
         self._draining = saved["draining"]
-        self._refs = saved["refs"].copy()
+        self._refs = [tuple(ref) for ref in saved["refs"]]
         self._buffer = [{} for _ in self._refs]
         self._shuffle_rng = None
         if saved["rng"] is not None:
@@ -448,7 +529,8 @@ class MixtureLoader:
         # opened in parallel: listing a dataset and reading parquet footers is
         # a few seconds of round trips per source
         opened = self.pool.map(
-            lambda spec: open_source(spec, rows, data_cfg["block_mb"], dp_size, tokenizer_name),
+            lambda spec: open_source(spec, rows, data_cfg["block_mb"], dp_size, tokenizer_name,
+                                     data_cfg.get("metadata_cache")),
             self.mix.SOURCES.values(),
         )
         self.sources = dict(zip(self.names, opened, strict=True))
@@ -479,11 +561,15 @@ class MixtureLoader:
                 return lambda block: self.workers.submit(_worker_fetch, name, block)
             return lambda block: self.pool.submit(src.fetch, block)
 
+        # where the rows of the last batch came from: (stream, window, row)
+        self._taken: list = []
+        # the same for a batch yielded before the state this loader resumed from
+        self._held: dict | None = None
         self.streams = {
             name: SourceStream(src, name, self.seed, dp_rank, dp_size,
                                getattr(src, "window_blocks", None) or data_cfg["window_blocks"],
                                submitter(name, src), data_cfg.get("prefetch_windows", 1),
-                               data_cfg.get("shuffle_buffer_rows", 0))
+                               data_cfg.get("shuffle_buffer_rows", 0), self._taken)
             for name, src in self.sources.items()
         }
 
@@ -531,6 +617,8 @@ class MixtureLoader:
         return self
 
     def __next__(self) -> dict[str, torch.Tensor]:
+        self._taken.clear()
+        self._held = None
         if self.mix_path is None:
             # the single source's plan is always all zeros, with no rounding credit
             stream = self.streams["data"]
@@ -584,29 +672,56 @@ class MixtureLoader:
         return {"dp_size": self.dp_size, "global_batch_size": self.global_batch,
                 "micro_batch_size": self.micro, "seq_len": self.seq_len}
 
+    def last_refs(self) -> dict[str, list[tuple[int, int, int]]]:
+        """per source, (epoch, block, row in the block) of each row of the last batch."""
+        refs = {name: [] for name in self.names}
+        for stream, win, j in self._taken:
+            refs[stream.name].append(stream.origin(win, j))
+        return refs
+
+    def _last(self) -> dict | None:
+        """
+        the last batch yielded: its rows and the credit carried into its
+        step. a trainer's prefetcher holds exactly that batch at a checkpoint,
+        so a resume on another mesh (load_states) can hand its rows out again.
+        """
+        if self._held is not None:
+            return self._held
+        if not self._taken:
+            return None
+        # the step of the last batch is the last one planned
+        credit = self._credit if self.mix_path is None else self._labels_credit
+        return {"credit": dict(zip(self.names, credit.tolist(), strict=True)),
+                "refs": self.last_refs()}
+
     def state_dict(self) -> dict:
         step = self.micro_index // self.micro_per_step
         # credit carried into `step`: mid-step it's already planned
         credit = self._labels_credit if step == self._labels_step else self._credit
+        streams = {name: s.state_dict() for name, s in self.streams.items()}
         return {
-            "version": 1,
+            # 2 only while a mesh-changing resume's explicit deal is in play,
+            # which older code would not know to follow
+            "version": 2 if any("deal" in s for s in streams.values()) else 1,
             "tokenizer_fingerprint": self.tokenizer_fingerprint,
             "micro_index": self.micro_index,
             "seed": self.seed,
             "credit": dict(zip(self.names, credit.tolist(), strict=True)),
-            "streams": {name: s.state_dict() for name, s in self.streams.items()},
+            "streams": streams,
             "mix_text": self.mix_text,
+            "dp_rank": self.dp_rank,
+            "last": self._last(),
             **self._shape(),
         }
 
     def load_state_dict(self, state: dict) -> None:
-        if state.get("version", 0) not in (0, 1):
+        if state.get("version", 0) not in (0, 1, 2):
             raise ValueError(f"unsupported loader state version {state['version']}")
         for key, value in self._shape().items():
             assert state[key] == value, (
                 f"mixture state has {key}={state[key]}, this run has {value}"
             )
-        if state.get("version") == 1:
+        if state.get("version", 0) >= 1:
             if state.get("tokenizer_fingerprint") != self.tokenizer_fingerprint:
                 raise ValueError("tokenizer contents changed since the loader checkpoint")
         else:
@@ -619,7 +734,7 @@ class MixtureLoader:
         for name, stream in self.streams.items():
             if name in state["streams"]:
                 saved = state["streams"][name]
-                if state.get("version") == 1 and not isinstance(saved.get("replay"), dict):
+                if state.get("version", 0) >= 1 and not isinstance(saved.get("replay"), dict):
                     raise ValueError(f"versioned loader source {name!r} is missing replay metadata")
                 stream.validate_state(saved)
         self.mix_changed = state["mix_text"] != self.mix_text
@@ -635,9 +750,91 @@ class MixtureLoader:
         self._credit = np.array([state["credit"].get(name, 0.0) for name in self.names])
         self._next_step = self.micro_index // self.micro_per_step
         self._labels_step = self._labels = None
+        self._taken.clear()
+        self._held = state.get("last")
         for name, stream in self.streams.items():
             if name in state["streams"]:
                 stream.load_state_dict(state["streams"][name])
+
+    def load_states(self, states: list[dict], held: bool = True) -> None:
+        """
+        resume from a run with any number of dp ranks: `states` is every one
+        of its ranks' state_dict(), in rank order, all taken at the same
+        optimizer step boundary. every row of the epochs in progress is then
+        yielded exactly once more across this mesh's ranks, none twice
+        (remesh.py has how; the order is a new one).
+
+        held: each old rank had yielded one batch past the step boundary that
+        was never consumed (the trainer's prefetcher holds it). its rows are
+        dealt again, so the caller must drop those batches.
+        """
+        first = states[0]
+        dp = len(states)
+        for rank, state in enumerate(states):
+            if state.get("version", 0) not in (1, 2) or "last" not in state:
+                raise ValueError(
+                    "loader checkpoint predates mesh-independent positions: resume it on "
+                    f"its own {state.get('dp_size')} data ranks, or set "
+                    "checkpointing.resume_dataloader=false to start a new data pass"
+                )
+            if state["dp_size"] != dp or state["dp_rank"] != rank:
+                raise ValueError(
+                    f"need the loader state of all {state['dp_size']} data ranks in rank "
+                    f"order, got {dp} (entry {rank} is rank {state['dp_rank']})"
+                )
+            for key in ("global_batch_size", "seq_len"):
+                if state[key] != self._shape()[key]:
+                    raise ValueError(f"loader state has {key}={state[key]}, this run has "
+                                     f"{self._shape()[key]}")
+            if state["tokenizer_fingerprint"] != self.tokenizer_fingerprint:
+                raise ValueError("tokenizer contents changed since the loader checkpoint")
+            for key in ("micro_index", "seed", "mix_text", "micro_batch_size"):
+                if state[key] != first[key]:
+                    raise ValueError(f"loader states of ranks 0 and {rank} differ in {key}")
+            if held and state["last"] is None:
+                raise ValueError("loader state has no held batch to hand out again")
+            for name, stream in self.streams.items():
+                if name in state["streams"]:
+                    stream.validate_state(state["streams"][name])
+        per_step = self.global_batch // (first["micro_batch_size"] * dp)
+        step, extra = divmod(first["micro_index"] - held, per_step)
+        if extra:
+            # mid-step, which rows of the step's plan are out depends on the mesh
+            raise ValueError(
+                f"loader state is {extra} micro batches into step {step}: a resume on "
+                "another number of data ranks needs a state from a step boundary"
+            )
+        # work out every source's remainder before restoring anything
+        left = {}
+        for name, stream in self.streams.items():
+            if name not in first["streams"]:
+                continue  # added since the checkpoint: starts fresh
+            out = [ref for state in states for ref in state["last"]["refs"].get(name, ())] \
+                if held else []
+            left[name] = remainder(
+                [state["streams"][name] for state in states], out, seed=first["seed"],
+                key=stream.key, num_blocks=len(stream.source.blocks),
+                window_blocks=stream.window_blocks,
+            )
+        self.mix_changed = first["mix_text"] != self.mix_text
+        if self.mix_changed:
+            print(f"note: data.{'mix' if self.mix_path else 'source'} "
+                  f"({self.mix_path or self.mix_text}) changed since the checkpoint; "
+                  "the new schedule applies from here")
+        self.seed = first["seed"]
+        # the credit carried into `step`; with a held batch the saved one may
+        # already be the next step's
+        credit = first["last"]["credit"] if held else first["credit"]
+        self._credit = np.array([credit.get(name, 0.0) for name in self.names])
+        self.micro_index = step * self.micro_per_step
+        self._next_step = step
+        self._labels_step = self._labels = None
+        self._taken.clear()
+        self._held = None
+        for name, stream in self.streams.items():
+            stream.seed = self.seed
+            if name in left:
+                stream.load_remainder(left[name])
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)

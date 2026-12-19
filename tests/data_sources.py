@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,7 +37,8 @@ from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.chat import FORMATS, InvalidConversation
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.replay import cached_eval, eval_sources
-from torchure.dataloader.sources import RowConfig, Vision, open_source
+from torchure.dataloader.shards import write_index
+from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
 
 SPECIALS = [
     "<|endoftext|>", "<|fim_pad|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
@@ -544,6 +546,157 @@ def test_validation(root: str) -> None:
     print("ok  validation: document isolation, stable holdout, global budget and padding")
 
 
+def test_chat_replay(root: str) -> None:
+    """fixed subsets and token-budgeted eval of a conversation source keep its supervision."""
+    rng = random.Random(4)
+    records = []
+    for i in range(120):
+        turns = [{"role": "system", "content": "f0"}] if i % 3 == 0 else []
+        for t in range(rng.randint(1, 3)):
+            turns.append({"role": "user", "content": " ".join(["x"] * rng.randint(1, 6))})
+            turns.append({"role": "assistant", "content": f"d{i} d{1000 + t}"})
+        records.append({"messages": turns})
+    path = f"{root}/chat_replay.jsonl"
+    with open(path, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in records)
+    spec = {"path": path, "messages_field": "messages"}
+    # the streaming source's own tokens and labels, one conversation after another
+    src = open_source(spec, rows_cfg(8), 16, 1)
+    ids, keeps = src.formatter.encode([r["messages"] for r in records])
+    want_ids, want_keep = np.concatenate(ids), np.concatenate(keeps)
+    assert 0 < want_keep.sum() < len(want_keep)
+    cache = f"{root}/chat_cache"
+    opts = {"cache_dir": cache, "tokens": 1600, "shuffle_seed": 9}
+    cfg = loader_cfg(source=spec, seq_len=8, replay=opts, block_mb=16)
+
+    def loader(rank=0, dp=1, **changes):
+        return build_dataloader(cfg | changes, TOK, -100, rank, dp, 10)
+
+    def check(batch):
+        ids, labels = batch["input_ids"], batch["labels"]
+        assert labels is not ids and ((labels == ids) | (labels == -100)).all()
+
+    one = loader()
+    assert one.keys == ("input_ids", "labels")
+    # one block, so the cached prefix is the file's conversations in order
+    assert np.array_equal(one.rows.reshape(-1), want_ids[:1600])
+    assert np.array_equal(one.mask.reshape(-1), want_keep[:1600])
+    epoch = [next(one) for _ in range(len(one.rows) // 2)]
+    for batch in epoch:
+        check(batch)
+    got = {(tuple(i.tolist()), tuple(lab.tolist())) for b in epoch
+           for i, lab in zip(b["input_ids"], b["labels"], strict=True)}
+    want = {(tuple(i.tolist()), tuple(np.where(k, i, -100).tolist()))
+            for i, k in zip(want_ids[:1600].reshape(-1, 8), want_keep[:1600].reshape(-1, 8),
+                            strict=True)}
+    assert got == want, "an epoch is the cached rows, each with its own labels"
+    # the same global batches on any mesh, labels included
+    ranks = [loader(r, 2, micro_batch_size=1) for r in range(2)]
+    one = loader()
+    for _ in range(12):
+        a = next(one)
+        b = [next(r) for r in ranks]
+        assert all(torch.equal(a[k], torch.cat([x[k] for x in b])) for k in a)
+    # shuffled documents keep each conversation's supervision with its tokens
+    docs = loader(replay=opts | {"shuffle_documents": True})
+    batches = [next(docs) for _ in range(len(docs.rows) // 2)]
+    for batch in batches:
+        check(batch)
+    supervised = sum(int((b["labels"] != -100).sum()) for b in batches)
+    assert supervised == int(want_keep[:1600].sum())
+    flat_ids = torch.cat([b["input_ids"].flatten() for b in batches]).numpy()
+    flat_lab = torch.cat([b["labels"].flatten() for b in batches]).numpy()
+    bounds = np.flatnonzero(flat_ids == EOS) + 1
+    shuffled = {(tuple(i.tolist()), tuple(lab.tolist()))
+                for i, lab in zip(np.split(flat_ids, bounds), np.split(flat_lab, bounds),
+                                  strict=True)}
+    whole = {(tuple(i.tolist()), tuple(np.where(k, i, -100).tolist()))
+             for i, k in zip(ids, keeps, strict=True)}
+    assert len(shuffled & whole) >= len(shuffled) - 1, "all but the clipped last conversation"
+
+    # token-budgeted eval: the same masking, padding past the budget
+    config = {"data": cfg | {"replay": None},
+              "eval": {"tokens": 100, "seed": 1, "source": None, "sources": {}}}
+    rows = cached_eval(config, spec, TOK, -100, 0, 1)
+    scored = torch.cat([b["labels"].flatten() for b in rows])
+    assert (scored != -100).sum() == want_keep[:100].sum() and (scored[100:] == -100).all()
+    assert scored[:100][torch.from_numpy(want_keep[:100])].tolist() == \
+        want_ids[:100][want_keep[:100]].tolist()
+    assert "supervised_sha256" in rows.manifest
+    # the heldout split never shares a conversation with the training subset
+    split = cfg | {"replay": {"cache_dir": cache, "tokens": 800, "validation_tokens": 96}}
+    train = build_dataloader(split, TOK, -100, 0, 1, 10)
+    held = cached_eval({"data": split, "eval": {"tokens": None}}, None, TOK, -100, 0, 1)
+
+    def conversations(tokens):
+        flat = np.asarray(tokens).reshape(-1)
+        return {tuple(c.tolist()) for c in np.split(flat, np.flatnonzero(flat == EOS) + 1)[:-1]}
+
+    assert conversations(held.tokens) and not conversations(held.tokens) & conversations(train.rows)
+    assert any((b["labels"] != -100).any() for b in held)
+    try:
+        loader(source=spec | {"whole_conversations": True})
+    except ValueError as e:
+        assert "whole_conversations" in str(e)
+    else:
+        raise AssertionError("whole_conversations has no token stream to cache")
+    print("ok  conversation replay + eval: cached supervision mask, mesh-invariant labels, "
+          "document shuffle, heldout split")
+
+
+def test_tokenize_shuffle(root: str) -> None:
+    """tokenize_shards --shuffle: the same docs, in an order unrelated to the source's."""
+    from torchure.dataloader import tokenize_shards
+
+    os.makedirs(f"{root}/sorted")
+    docs = [f"d{i} " + " ".join(["x"] * (i % 7)) for i in range(3000)]
+    for f in range(3):
+        write_jsonl(f"{root}/sorted/{f}.jsonl", docs[f * 1000:(f + 1) * 1000])
+    tok_path = f"{root}/tokenizer.json"
+    TOK.save(tok_path)
+
+    def build(name: str, *extra: str) -> tuple[list[list[int]], dict]:
+        out = f"{root}/{name}"
+        tokenize_shards.main(["--source", f"{root}/sorted", "--tokenizer", tok_path,
+                              "--eos-token", "<|endoftext|>", "--out", out,
+                              "--shard-tokens", "2000", "--threads", "2", *extra])
+        with open(f"{out}/index.json") as f:
+            index = json.load(f)
+        assert not [n for n in os.listdir(out) if n.endswith(".tmp")], "buckets are removed"
+        result = []
+        for file in index["files"]:
+            flat = np.fromfile(f"{out}/{file['path']}", dtype=index["dtype"])
+            assert len(flat) == file["num_tokens"] and flat[-1] == EOS, "docs never straddle files"
+            result += [d.tolist() for d in np.split(flat, np.flatnonzero(flat == EOS) + 1)[:-1]]
+        return result, index
+
+    plain, index = build("plain")
+    assert [d[0] for d in plain] == [TOK.token_to_id(f"d{i}") for i in range(3000)]
+    assert "shuffled" not in index and index["num_docs"] == 3000
+    mixed, index = build("mixed", "--shuffle", "--shuffle-seed", "5", "--shuffle-buckets", "7")
+    assert index["shuffled"] == {"seed": 5, "buckets": 7} and index["num_docs"] == 3000
+    assert len(index["files"]) > 3
+    assert sorted(mixed) == sorted(plain) and mixed != plain, "the same docs, another order"
+    # where each source doc landed: no trace of the source order, nor of the buckets
+    first = TOK.token_to_id("d0")
+    landed = np.argsort([d[0] - first for d in mixed])
+    r = np.corrcoef(np.arange(3000), landed)[0, 1]
+    assert abs(r) < 0.08, f"output position still follows source position (r={r:.3f})"
+    near = np.abs(np.diff([d[0] - first for d in mixed])) < 30
+    assert near.mean() < 0.05, "neighbors in the output were neighbors in the source"
+    again, _ = build("again", "--shuffle", "--shuffle-seed", "5", "--shuffle-buckets", "7")
+    other, _ = build("other", "--shuffle", "--shuffle-seed", "6", "--shuffle-buckets", "7")
+    assert again == mixed and other != mixed
+    one, _ = build("one", "--shuffle")  # default bucket count: 1 for a small source
+    assert sorted(one) == sorted(plain)
+    # the loader reads it like any token-shard source
+    loader = MixtureLoader(loader_cfg(source=f"{root}/mixed", seq_len=8, tokenizer=tok_path,
+                                      block_mb=0.001), 0, 1, 10, tokenizer=TOK, pin_memory=False)
+    assert next(loader)["input_ids"].shape == (2, 8)
+    loader.close()
+    print("ok  tokenize_shards --shuffle: every doc once, order unrelated to the source, seeded")
+
+
 def test_mix_resume(root: str) -> None:
     mix = f"{root}/mix.py"
     with open(mix, "w") as f:
@@ -648,12 +801,47 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
     uses: dict = {}
     redirects = 0
     lock = threading.Lock()
+    # the hub's api, for test_manifest_cache: every request path, and the
+    # files each revision of the fake repo org/name leaves out
+    seen: list = []
+    hidden: dict = {}
 
     def log_message(self, *args):
         pass
 
+    def hub_tree(self) -> None:
+        """/api/datasets/org/name/tree/<rev>/<subdir>?recursive=true&page=<n>, 2 files a page."""
+        path, _, query = self.path.partition("?")
+        rev, *sub = path.split("/")[6:]
+        base = os.path.join(self.directory, *sub)
+        files = sorted(
+            os.path.relpath(os.path.join(d, name), self.directory)
+            for d, _, names in os.walk(base) for name in names
+        )
+        files = [f for f in files if f not in RangeHandler.hidden.get(rev, ())]
+        page = int(query.rpartition("page=")[2]) if "page=" in query else 0
+        body = json.dumps([
+            {"type": "file", "path": f, "size": os.path.getsize(os.path.join(self.directory, f))}
+            for f in files[2 * page:2 * page + 2]
+        ]).encode()
+        self.send_response(200)
+        if 2 * page + 2 < len(files):
+            host = self.headers["Host"]
+            self.send_header("Link", f'<http://{host}{path}?recursive=true&page={page + 1}>; '
+                                     'rel="next"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         cls = RangeHandler
+        with cls.lock:
+            cls.seen.append(self.path)
+        if self.path.startswith("/api/datasets/"):
+            return self.hub_tree()
+        if self.path.startswith("/datasets/org/name/resolve/"):
+            # /datasets/org/name/resolve/<rev>/<path>: the same files at every revision
+            self.path = "/" + self.path.split("/", 6)[6]
         if self.path.startswith("/hub/"):
             with cls.lock:
                 cls.sig += 1
@@ -726,7 +914,102 @@ def test_http(root: str) -> None:
           "through cached redirects that expire")
 
 
+def test_manifest_cache(root: str) -> None:
+    """N ranks starting at once fetch a hub source's listing and footers once between them."""
+    import torchure.dataloader.shards as shards
+
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(RangeHandler, directory=root)
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    rev, moved = "a" * 40, "b" * 40
+    RangeHandler.hidden = {moved: {"parquet/part2.parquet"}}
+    local = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir="off")
+
+    def start(location: str, cache_dir: str, ranks: int = 4) -> tuple[list, list[str]]:
+        """open the source on `ranks` threads at once; the sources and the requests made."""
+        RangeHandler.seen = []
+        gate = threading.Barrier(ranks)
+
+        def one(_):
+            gate.wait()
+            return open_source(location, rows_cfg(), 16, 1, cache_dir=cache_dir)
+
+        with ThreadPoolExecutor(ranks) as pool:
+            return list(pool.map(one, range(ranks))), list(RangeHandler.seen)
+
+    def count(seen: list[str]) -> tuple[int, int]:
+        return (sum(p.startswith("/api/") for p in seen),
+                sum(p.endswith(".parquet") for p in seen))
+
+    with tempfile.TemporaryDirectory() as cache, patch.object(shards, "HUB", base):
+        hub = f"hf://datasets/org/name@{rev}/parquet"
+        srcs, seen = start(hub, "off")
+        # 3 files, 2 a page: 2 listing requests and 3 footers per rank
+        assert count(seen) == (8, 12), count(seen)
+        srcs, seen = start(hub, cache)
+        assert count(seen) == (2, 3), f"4 ranks must share one fetch, made {count(seen)}"
+        for src in srcs:
+            assert src.files == local.files and src.blocks == local.blocks
+            assert source_manifest(src)["fingerprint"] == source_manifest(srcs[0])["fingerprint"]
+        block = local.blocks[5]
+        assert np.array_equal(srcs[2].fetch(block)["input_ids"], local.fetch(block)["input_ids"])
+        srcs, seen = start(hub, cache)
+        assert count(seen) == (0, 0), f"a restart must read the cache, made {count(seen)}"
+        assert srcs[0].blocks == local.blocks
+        assert not [f for f in os.listdir(cache) if not f.endswith((".bin", ".lock"))], (
+            "temp files must be renamed away")
+
+        # a branch is resolved to a commit before anything is opened: when it
+        # moves, the key moves with it
+        from types import SimpleNamespace
+        branch = "hf://datasets/org/name/parquet"
+        with patch("huggingface_hub.HfApi.dataset_info", return_value=SimpleNamespace(sha=rev)):
+            srcs, seen = start(branch, cache)
+            assert count(seen) == (0, 0) and srcs[0].blocks == local.blocks
+        with patch("huggingface_hub.HfApi.dataset_info", return_value=SimpleNamespace(sha=moved)):
+            srcs, seen = start(branch, cache)
+            assert count(seen) == (1, 2), count(seen)
+            assert srcs[0].files == local.files[:2], "the moved branch has one file fewer"
+            assert len(srcs[0].blocks) < len(local.blocks)
+
+        # a token-shard index is cached too; an unpinned plain url never is
+        os.makedirs(f"{root}/shards")
+        np.arange(640, dtype=np.uint32).tofile(f"{root}/shards/000000.bin")
+        write_index(f"{root}/shards", dtype="uint32", tokenizer="test/tokenizer", eos_id=EOS,
+                    files=[{"path": "000000.bin", "num_tokens": 640}])
+        tokens = f"hf://datasets/org/name@{rev}/shards"
+        srcs, seen = start(tokens, cache)
+        assert sum(p.endswith("index.json") for p in seen) == 1, seen
+        srcs, seen = start(tokens, cache)
+        assert not seen and srcs[0].num_rows == 20, seen
+        srcs, seen = start(f"{base}/parquet/part1.parquet", cache, ranks=2)
+        assert sum(p.endswith(".parquet") for p in seen) == 4, "plain http: size + footer per rank"
+
+        # local files: keyed by size and mtime, so an edit is seen
+        entries = len(os.listdir(cache))
+        first = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert first.blocks == local.blocks and len(os.listdir(cache)) == entries + 2
+        with patch.object(shards.Reader, "read", side_effect=AssertionError("footer was cached")):
+            again = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert again.blocks == local.blocks and len(os.listdir(cache)) == entries + 2
+        texts = all_texts(local)
+        table = pq.read_table(f"{root}/parquet/part0.parquet")
+        pq.write_table(table, f"{root}/parquet/part0.parquet", row_group_size=5)
+        edited = open_source(f"{root}/parquet", rows_cfg(), 16, 1, cache_dir=cache)
+        assert len(edited.blocks) > len(local.blocks), "a rewritten file must not hit the cache"
+        assert all_texts(edited) == texts
+        pq.write_table(table, f"{root}/parquet/part0.parquet", row_group_size=7)
+    server.shutdown()
+    print("ok  manifest cache: 4 ranks share one listing + footer fetch, restarts fetch none, "
+          "moved revisions and edited local files miss")
+
+
 def main() -> None:
+    # shared startup metadata (manifest.py) goes to a scratch dir, not ~/.cache
+    scratch = tempfile.TemporaryDirectory()
+    os.environ["TORCHURE_METADATA_CACHE"] = scratch.name
     with tempfile.TemporaryDirectory() as root:
         docs = make_text_dir(root)
         test_jsonl_blocks(root, docs)
@@ -739,12 +1022,16 @@ def main() -> None:
         test_replay(root)
         test_balanced_replay(root)
         test_validation(root)
+        test_chat_replay(root)
+        test_tokenize_shuffle(root)
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)
         test_ranks_disjoint(root, buffer_rows=10000)
         test_empty_windows(root)
         test_http(root)
+        test_manifest_cache(root)
+    scratch.cleanup()
     print("all data source tests passed")
 
 
