@@ -11,10 +11,17 @@ so one gpu is enough. three runs of the same tiny config:
 
     reference     200 steps, never interrupted
     interrupted   SIGTERM to rank 1 only, once rank 0 has logged step 5.
-                  ranks vote at every stop check (Trainer._stop_requested),
+                  ranks vote at every stop check (Trainer._vote),
                   so rank 0 must stop too, on the same step N < 200, with a
                   complete checkpoint at N and exit code 0 on both ranks
     resumed       resume="auto": steps N+1..200 must log the reference's losses
+
+and a fourth with slow steps, the case the stop checks are spaced by wall
+time for: 0.25 s per step and a log point only at the very end (as with 60 s
+steps and log_every 10, where the next log point is past any launcher's
+grace period). with checkpointing.stop_check_seconds 1.0 the ranks must
+vote, checkpoint and exit within a few steps of the signal, not at step 200.
+its steps are slowed by tests/fixtures/hooked_train.py.
 """
 
 import json
@@ -26,6 +33,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+from pathlib import Path
 
 from tokenizers import Tokenizer, models, pre_tokenizers
 
@@ -34,6 +43,11 @@ STEPS = 200
 WORLD = 2
 STEP_LINE = re.compile(r"^step=(\d+) \|\| loss=([\d.]+)")
 STOP_LINE = re.compile(r"^SIGTERM: checkpointed step (\d+), exiting")
+TICK_LINE = re.compile(r"^tick (\d+)")
+HOOKED = str(Path(__file__).parent / "fixtures" / "hooked_train.py")
+# slow case: seconds per step, and the wall time between stop checks
+SLOW_STEP = 0.25
+SLOW_CHECK = 1.0
 
 
 def write_inputs(tmp: str) -> str:
@@ -86,11 +100,14 @@ def write_inputs(tmp: str) -> str:
     return path
 
 
-def run(config: str, port: int, sigterm_after: int | None = None) -> tuple[dict[int, float], int | None]:
+def run(
+    config: str, port: int, sigterm_after: int | None = None, hooks: dict | None = None,
+) -> tuple[dict[int, float], int | None]:
     """
     one training job. returns ({step: loss} as rank 0 logged them, the step
     the SIGTERM checkpoint landed on or None). with `sigterm_after`, rank 1
-    gets a SIGTERM once rank 0 has logged that step.
+    gets a SIGTERM once rank 0 has logged (or, with `hooks`, ticked) that step.
+    `hooks`: run through tests/fixtures/hooked_train.py with these.
     """
     env = {
         **os.environ, "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port),
@@ -99,7 +116,10 @@ def run(config: str, port: int, sigterm_after: int | None = None) -> tuple[dict[
         # "step 5" would show up after the run had already finished
         "PYTHONUNBUFFERED": "1",
     }
-    cmd = [sys.executable, "-m", "torchure.train.train", "--config", config, "--backend", "gloo"]
+    entry = ["-m", "torchure.train.train"] if hooks is None else [HOOKED]
+    if hooks is not None:
+        env["TORCHURE_TEST_HOOKS"] = json.dumps(hooks)
+    cmd = [sys.executable, *entry, "--config", config, "--backend", "gloo"]
     procs = [
         subprocess.Popen(
             cmd, env={**env, "RANK": str(rank)}, text=True,
@@ -114,6 +134,7 @@ def run(config: str, port: int, sigterm_after: int | None = None) -> tuple[dict[
         tail = [*tail[-5:], line.rstrip()]
         if m := STEP_LINE.match(line):
             losses[int(m.group(1))] = float(m.group(2))
+        if m := (TICK_LINE if hooks else STEP_LINE).match(line):
             if sigterm_after is not None and not sent and int(m.group(1)) >= sigterm_after:
                 procs[1].send_signal(signal.SIGTERM)
                 sent = True
@@ -157,6 +178,34 @@ def main() -> None:
         # 4 logged decimals; the kernels are deterministic on one device
         assert worst <= 2e-3, f"interrupted + resumed loss curve is off by {worst:.4f}"
         print(f"[resume continues the uninterrupted loss curve (max diff {worst:.4f})] PASS")
+
+        # slow steps, no log point before the end: the stop checks are timed
+        with open(config) as f:
+            slow = json.load(f)
+        slow["run_name"] = "slow"
+        slow["log_every"] = 10_000
+        slow["checkpointing"]["stop_check_seconds"] = SLOW_CHECK
+        slow_config = os.path.join(tmp, "slow.json")
+        with open(slow_config, "w") as f:
+            json.dump(slow, f)
+        signalled = 8
+        t0 = time.perf_counter()
+        _, stopped = run(slow_config, port + 3, sigterm_after=signalled,
+                         hooks={"sleep": SLOW_STEP, "tick": True})
+        elapsed = time.perf_counter() - t0
+        assert stopped is not None, "slow steps: no rank reported a SIGTERM checkpoint"
+        # a check every SLOW_CHECK / SLOW_STEP = 4 steps: the signal is seen
+        # at the next one, with slack for a loaded box stretching a step
+        assert signalled <= stopped <= signalled + 12, (
+            f"slow steps: SIGTERM after step {signalled} was answered at step {stopped}; "
+            f"stop checks should come every ~{SLOW_CHECK / SLOW_STEP:.0f} steps"
+        )
+        assert elapsed < 0.5 * STEPS * SLOW_STEP, f"slow steps: the run took {elapsed:.0f}s"
+        slow_ckpt = os.path.join(tmp, "ckpt", "slow")
+        saved = sorted(os.listdir(os.path.join(slow_ckpt, str(stopped), "published")))
+        assert all(marker in saved for marker in done), f"checkpoint {stopped} is incomplete: {saved}"
+        print(f"[{SLOW_STEP}s steps, log point only at step {STEPS}: SIGTERM after step "
+              f"{signalled} -> checkpoint at step {stopped}] PASS")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

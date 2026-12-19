@@ -1,13 +1,22 @@
 """
 training orchestrator: build -> init -> parallelize -> compile -> optimizer -> data
 
-TODO: replace @debug_time with a real profiler wrapper
+what the step loop watches besides the loss (docs/observability.md):
+  - where the time goes: per-phase wall time and each rank's loader wait,
+    flushed into the metrics at log points (profiling/phases.py)
+  - MFU, for the models the README's FLOP formula covers (profiling/flops.py)
+  - a non-finite loss or grad norm stops every rank on the same step, before
+    any checkpoint could hold the bad update; a loss spike is flagged
+  - SIGTERM: ranks vote at stop checks, spaced by wall time (`_vote`)
 """
 
 import atexit
+import math
 import os
 import signal
+import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 
 import torch
@@ -22,9 +31,11 @@ from torchure.dataloader.replay import ReplayLoader, cached_eval, eval_sources
 from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
+from torchure.profiling.flops import flops_per_token, mfu
+from torchure.profiling.phases import STARTUP, PhaseTimer, timed
 from torchure.train.parallelize import ParallelContext
 from torchure.train.record import RunRecord
-from torchure.utils import checkpoint_dir, debug_time, load_tokenizer
+from torchure.utils import checkpoint_dir, load_tokenizer
 
 try:
     import wandb
@@ -48,7 +59,33 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.set_float32_matmul_precision("high")
 
+
+class NonFiniteError(RuntimeError):
+    """a loss or grad norm was nan / inf: every rank raises this on the same step."""
+
+
+@dataclass
+class Vote:
+    """what one stop check (`Trainer._vote`) agreed on, the same on every rank."""
+    # some rank was sent SIGTERM
+    stop: bool = False
+    # steps until the next stop check, decided by rank 0 (0: not time-aware)
+    interval: int = 0
+    # first step of the window with a non-finite grad norm (global), or None
+    bad_norm: int | None = None
+    # rank -> first step of the window where its loss was non-finite
+    bad_loss: dict[int, int] = field(default_factory=dict)
+
+    @property
+    def nonfinite(self) -> bool:
+        return self.bad_norm is not None or bool(self.bad_loss)
+
+
 class Trainer:
+    # replaced per run by _setup_monitoring; here so that train_step also
+    # works on an instance put together by hand (tests/experimental_archs.py)
+    timer = PhaseTimer()
+
     def __init__(
         self,
         train_config_path: str,
@@ -57,6 +94,7 @@ class Trainer:
         world_size: int,
         benchmark: bool = False,
         flex_cp: bool = False,
+        dry_run: bool = False,
     ):
         self.launch_started = time.perf_counter()
         self.config = load_config(train_config_path)
@@ -82,6 +120,12 @@ class Trainer:
         self.tokenizer = load_tokenizer(self.config["data"]["tokenizer"])
 
         self.parallel = ParallelContext(self.config, self.mesh, self.device)
+        if dry_run:
+            # --dry-run: everything below on the meta device, the data
+            # sources opened, a report, and nothing trained or written
+            from torchure.train.preflight import preflight
+            preflight(self)
+            return
         self.model = self.parallel.build_model()
         if self.config["cp"]["flex"]:
             if not self.on_cuda or self.parallel.cp is None:
@@ -171,12 +215,9 @@ class Trainer:
         self.save_steps = self.config["checkpointing"]["save_steps"]
         # complete checkpoints to keep besides the one being written; None = all
         self.keep_last_n = self.config["checkpointing"]["keep_last_n"]
-        # the step loop syncs with the host only at log points and SIGTERM
-        # checks; the checks default to the log points
+        # the step loop syncs with the host only at log points and stop
+        # checks (_setup_monitoring)
         self.log_every = self.config["log_every"]
-        self.stop_check_every = (
-            self.config["checkpointing"]["stop_check_every"] or self.log_every
-        )
         # false to resume under a new schedule: the saved scheduler state would
         # bring back the old total_steps / warmup / decay
         self.resume_scheduler = self.config["checkpointing"]["resume_scheduler"]
@@ -189,22 +230,97 @@ class Trainer:
         self._resumed_batch: dict[str, torch.Tensor] | None = None
         self.parent_checkpoint = None
         self.start_step = self._resume()
+        self._setup_monitoring()
         self.record = RunRecord(
             self.checkpointer_path, self.config, self.dataloader, self.eval_manifests,
             self.parent_checkpoint, self.launch_started, step=self.start_step,
+            start={
+                **{f"startup/{name}": seconds for name, seconds in STARTUP.items()},
+                **({"perf/flops_per_token": self.flops_per_token}
+                   if self.flops_per_token is not None else {}),
+            },
         ) if self.rank == 0 and not benchmark else None
         self._setup_wandb()
 
         # must come after _resume restores the dataloader state. the loader
-        # never runs out: each source starts its next epoch itself
+        # never runs out: each source starts its next epoch itself.
+        # atexit is only the fallback for `close` (see there)
         atexit.register(self.dataloader.close)
         self.prefetcher = CUDAPrefetcher(
             self.dataloader, self.device, first_batch=self._resumed_batch
         )
 
-        # set by the SIGTERM handler train() installs; see _stop_requested
+        # set by the SIGTERM handler train() installs; see _vote
         self._sigterm = False
         self._sigterm_at = 0.0
+
+    def close(self) -> None:
+        """
+        stop the loader's threads and kill its worker processes. the
+        entrypoint calls this before the interpreter starts to exit, not
+        from atexit: python joins a process pool's threads BEFORE it runs
+        atexit hooks, and a pool that lost a worker waits there for the
+        others to die of a SIGTERM they ignore (dataloader/mixture.py), so
+        the run would hang after its last checkpoint instead of exiting
+        (tests/data_workers_sigterm.py).
+        """
+        loader = getattr(self, "dataloader", None)
+        if loader is None:
+            return
+        # the workers die first: once a pool is broken, its own shutdown()
+        # (which the loader's close() calls before killing anyone) blocks on
+        # a lock held by the thread waiting for them. this reaches into the
+        # loader's pool; it belongs in MixtureLoader.close(), and is
+        # harmless once that kills before it shuts down
+        pool = getattr(loader, "workers", None)
+        for process in list((getattr(pool, "_processes", None) or {}).values()):
+            process.kill()
+        loader.close()
+
+    def _setup_monitoring(self) -> None:
+        """
+        the step loop's observability state. the `perf` and `monitor` blocks
+        and `checkpointing.stop_check_seconds` are read with .get: a config
+        loaded by an older config.py has none of them.
+        """
+        perf = self.config.get("perf") or {}
+        monitor = self.config.get("monitor") or {}
+        # per-phase wall time of this rank's step loop, flushed at log points
+        self.timer = PhaseTimer(sync=bool(perf.get("profile_sync", False)))
+        # dense bf16 peak of ONE device, TFLOP/s; None = no MFU
+        self.peak_tflops = perf.get("peak_tflops")
+        # FLOPs per trained token, or None where the formula doesn't apply
+        # (then no MFU either). rank 0 logs, so only it builds the meta model
+        self.flops_per_token, self.flops_note = (
+            flops_per_token(self.config) if self.rank == 0 else (None, "")
+        )
+        if self.rank == 0:
+            if self.flops_per_token is None:
+                print(f"flops/token: not counted ({self.flops_note}); no MFU")
+            else:
+                print(f"flops/token: {self.flops_per_token / 1e9:.3f} G = {self.flops_note}"
+                      + ("" if self.peak_tflops else "; set perf.peak_tflops for MFU"))
+        # a window whose loss is more than `spike_factor` x the running mean
+        # of the windows before it is flagged (a warning and a metric; the
+        # run goes on). None = off. the mean is an ema over log windows
+        self.spike_factor = monitor.get("spike_factor", 1.5)
+        self.spike_ema = monitor.get("spike_ema", 0.9)
+        # flag nothing until the reference has seen this many windows
+        self.spike_warmup = monitor.get("spike_warmup", 5)
+        self._loss_ref = 0.0
+        self._loss_ref_windows = 0
+        # stop checks. an explicit stop_check_every is a fixed step interval.
+        # otherwise they are spaced so that one comes about every
+        # stop_check_seconds of wall time (and at every log point, as
+        # before): with slow steps, log points alone are further apart than
+        # the grace period a launcher gives after SIGTERM (torchrun: 30s).
+        # None = log points only
+        self.stop_check_every = self.config["checkpointing"]["stop_check_every"]
+        self.stop_check_seconds = self.config["checkpointing"].get("stop_check_seconds", 10.0)
+        # per-rank loader wait since the last log point, summed over the
+        # stop checks in between: seconds in total, longest single wait
+        self._wait_total = [0.0] * self.world_size
+        self._wait_worst = [0.0] * self.world_size
 
     def _setup_wandb(self) -> None:
         """rank 0 only. runs after _resume so it can reattach to the checkpointed run id."""
@@ -257,7 +373,7 @@ class Trainer:
                     values = metrics | evaluation if done == step else metrics
                     self.wandb_run.log(values, step=done, commit=True)
     
-    @debug_time
+    @timed("build_dataloader")
     def _build_dataloader(self) -> MixtureLoader | ReplayLoader:
         return build_dataloader(
             self.config["data"], self.tokenizer, self.ignore_index,
@@ -270,7 +386,7 @@ class Trainer:
             ),
         )
     
-    @debug_time
+    @timed("load_eval_batches")
     def _load_eval_batches(self, source, name: str):
         """Finite global token cache or legacy fixed microbatches per rank."""
         cached = cached_eval(
@@ -356,7 +472,7 @@ class Trainer:
             all_reduce(loss, self.mesh, self.parallel.sync_axis, "avg")
         return loss.item()
 
-    @debug_time
+    @timed("build_mesh")
     def _build_mesh(self) -> Mesh:
         """the config's mesh plus the derived data axis `dp` (core/mesh.py)."""
         return build_mesh(self.config["mesh"])
@@ -395,18 +511,12 @@ class Trainer:
             for axis in ("pp", "cp", "tp") if axis in self.mesh.sizes
         )
 
-    @debug_time
-    def checkpoint(self, step: int) -> None:
+    def checkpoint(self, step: int, resync: bool = True) -> None:
         # All ranks join the attempt, even when they have no files to write.
         self.checkpointer.begin(step)
-        if self.parallel.tp is not None:
-            # only the tp=0 peer's copy of a tp-replicated param is saved
-            drift = self.parallel.tp.resync(self.model, self.optimizer)
-            if drift > 0:
-                print(
-                    f"rank {self.rank}: tp replicas had drifted by {drift:.3e} at step {step}; "
-                    "re-synced from tp coordinate 0"
-                )
+        if resync:
+            # (the step loop does it itself, before it logs the save's step)
+            self._tp_resync(step)
         if self._writes_model_state():
             layout = self._shard_layout()
             self.checkpointer.save_model(self.model, step, layout)
@@ -441,6 +551,36 @@ class Trainer:
             self.checkpointer.prune(self.keep_last_n, keep=(step,))
         self.checkpointer.commit(step)
 
+    def _tp_resync(self, step: int) -> float | None:
+        """
+        before a save: make the tp peers' replicated state equal again (only
+        the tp=0 peer's copy is saved) and return how far apart it had been,
+        the largest |difference| on any rank; None without tp. a collective.
+
+        0.0 is the only healthy value: peers compute the same update from the
+        same inputs, so any drift is a nondeterministic kernel or a bug, and
+        between checkpoints the peers were training different models. logged
+        as `tp/replica_drift`, with a warning when it is not zero.
+        """
+        if self.parallel.tp is None:
+            return None
+        # (float(... or 0): a resync that returns nothing reads as no drift)
+        drift = float(self.parallel.tp.resync(self.model, self.optimizer) or 0.0)
+        if drift > 0:
+            print(
+                f"rank {self.rank}: tp replicas had drifted by {drift:.3e} at step {step}; "
+                "re-synced from tp coordinate 0", file=sys.stderr,
+            )
+        worst = torch.tensor(drift, dtype=torch.float64, device=self.device)
+        worst = self._mesh_max(worst).item()
+        if worst > 0 and self.rank == 0:
+            print(
+                f"WARNING: tp replica drift {worst:.3e} at step {step} (largest on any rank). "
+                "tp peers held different copies of replicated params / optimizer state since "
+                "the last save; they were re-synced from tp coordinate 0. expected exactly 0"
+            )
+        return worst
+
     def _on_sigterm(self, signum, frame) -> None:
         """
         first SIGTERM: checkpoint and exit at the next stop check. a second one
@@ -455,18 +595,124 @@ class Trainer:
             self._sigterm_at = now
         self._sigterm = True
 
-    def _stop_requested(self) -> bool:
-        """
-        has any rank been sent SIGTERM? a collective: ranks receive the signal
-        at different times, so they vote here and all stop on the same step.
-        costs a host sync, so it runs every `stop_check_every` steps.
-        """
-        flag = torch.tensor(float(self._sigterm), device=self.device)
+    def _mesh_max(self, tensor: torch.Tensor) -> torch.Tensor:
+        """elementwise max of `tensor` over every rank, in place. a collective."""
         # axis by axis, the max reaches every rank of the mesh
         for axis in ("pp", "dp", "cp", "tp"):
             if self.mesh.sizes.get(axis, 1) > 1:
-                all_reduce(flag, self.mesh, axis, "max")
-        return flag.item() > 0
+                all_reduce(tensor, self.mesh, axis, "max")
+        return tensor
+
+    @staticmethod
+    def _first_nonfinite(values: list[torch.Tensor], first_step: int) -> torch.Tensor:
+        """
+        the step (counting `values` from `first_step`) of the first nan / inf
+        in `values`, or 0 if all are finite. stays on the device: no sync.
+        """
+        bad = ~torch.isfinite(torch.stack(values))
+        # argmax of a 0/1 vector is its first 1
+        first = bad.to(torch.float64).argmax() + first_step
+        return torch.where(bad.any(), first, 0).to(torch.float64)
+
+    def _vote(
+        self, losses: list[torch.Tensor], norms: list[torch.Tensor], first_step: int,
+        interval: int,
+    ) -> Vote:
+        """
+        the stop check: one small max-reduce over the mesh and one host sync,
+        on which every rank learns the same four things.
+
+          - has any rank been sent SIGTERM? ranks receive the signal at
+            different times, so they vote and all stop on the same step
+          - `interval`, rank 0's choice of how many steps until the next
+            check. only rank 0's clock is read, so ranks can't disagree
+            about when to vote next (a rank voting alone would hang)
+          - was any loss or grad norm of the window so far (`losses`,
+            `norms`, the steps from `first_step` on) non-finite, and on which
+            rank? scanned here from values the loop holds anyway, so
+            detection costs nothing per step
+          - how long each rank waited on its loader since the last check
+
+        a collective: every rank calls it on the same step. every save is
+        preceded by one, covering every step up to the save, so a checkpoint
+        is never written past a non-finite step.
+        """
+        size = self.world_size
+        waited, worst = self.prefetcher.take_wait()
+        host = [0.0] * (3 + 3 * size)
+        host[0] = float(self._sigterm)
+        host[1] = float(interval) if self.rank == 0 else 0.0
+        host[3 + size + self.rank] = waited
+        host[3 + 2 * size + self.rank] = worst
+        # float64: step numbers stay exact
+        flags = torch.tensor(host, dtype=torch.float64, device=self.device)
+        # the grad norm is global, so every rank fills in the same step
+        flags[2] = self._first_nonfinite(norms, first_step)
+        flags[3 + self.rank] = self._first_nonfinite(losses, first_step)
+        values = self._mesh_max(flags).tolist()
+        for rank in range(size):
+            self._wait_total[rank] += values[3 + size + rank]
+            self._wait_worst[rank] = max(self._wait_worst[rank], values[3 + 2 * size + rank])
+        return Vote(
+            stop=values[0] > 0,
+            interval=int(values[1]),
+            bad_norm=int(values[2]) or None,
+            bad_loss={rank: int(values[3 + rank]) for rank in range(size) if values[3 + rank] > 0},
+        )
+
+    def _vote_interval(self, steps: int, seconds: float) -> int:
+        """
+        rank 0's choice of the steps until the next stop check, from the
+        `steps` it just timed at `seconds`: as many as fit in
+        stop_check_seconds, at least 1, at most a log window (log points
+        check anyway). 0 when the checks aren't time-aware.
+        """
+        if self.stop_check_every or not self.stop_check_seconds:
+            return 0
+        step_time = max(seconds, 1e-9) / max(steps, 1)
+        return max(1, min(self.log_every, int(self.stop_check_seconds / step_time)))
+
+    def _abort_nonfinite(self, done: int, vote: Vote, reduced: bool = False) -> None:
+        """
+        stop on a non-finite loss / grad norm. every rank gets here on the
+        same step with the same `vote`, and raises; nothing is saved, so the
+        newest checkpoint is from before the bad step.
+        `reduced`: found in the log point's
+        reduced values rather than by a vote, so no rank can be named.
+        """
+        step = min([*vote.bad_loss.values(), *([vote.bad_norm] if vote.bad_norm else [])])
+        parts = []
+        ranks = sorted(rank for rank, at in vote.bad_loss.items() if at == step)
+        if ranks:
+            parts.append(f"loss on rank {', '.join(map(str, ranks))}")
+        if vote.bad_norm == step:
+            parts.append("loss or grad norm (as reduced over the ranks)" if reduced
+                         else "global grad norm")
+        message = (
+            f"non-finite {' and '.join(parts)} at step {step}; "
+            f"stopped every rank at step {done} without saving"
+        )
+        if self.rank in vote.bad_loss:
+            print(f"rank {self.rank}: non-finite loss at step {vote.bad_loss[self.rank]}",
+                  file=sys.stderr)
+        # the async save of an earlier (finite) step may still be in flight
+        # on any rank: all finish theirs before rank 0 looks for the newest
+        self.checkpointer.wait()
+        self._mesh_max(torch.zeros((), device=self.device))
+        if self.rank == 0:
+            latest = None if self.benchmark else self.checkpointer.latest()
+            print(
+                f"ABORT: {message}. "
+                + ("no checkpoint to resume from" if latest is None else
+                   f"the newest checkpoint is step {latest}, from before the bad update")
+            )
+            if self.record is not None:
+                self.record.log("abort", done, {
+                    "reason": "nonfinite", "first_bad_step": step,
+                    "bad_loss_ranks": {str(r): at for r, at in vote.bad_loss.items()},
+                    "bad_grad_norm_step": vote.bad_norm,
+                })
+        raise NonFiniteError(message)
 
     def _resume_step(self) -> int | None:
         """
@@ -668,14 +914,22 @@ class Trainer:
         # DP already averaged gradients (and averages reported losses).
         return self.dp_size * self._tokens_per_micro() / count.clamp_min(1)
 
-    def micro_train_step(self, count: torch.Tensor | None = None) -> torch.Tensor:
+    def _next_batch(self) -> dict[str, torch.Tensor]:
+        """the next microbatch; the wait for it is the `data` phase."""
+        self.timer.lap("forward_backward")
         batch = next(self.prefetcher)
+        self.timer.lap("data")
+        return batch
+
+    def micro_train_step(self, count: torch.Tensor | None = None) -> torch.Tensor:
+        batch = self._next_batch()
         with self._autocast():
             loss = self.objective.compute_loss(self.model, batch) * (
                 self._loss_weight(batch, count) / self.microbatches_per_step
             )
 
         loss.backward()
+        self.timer.lap("forward_backward")
         return loss.detach()
 
     def _stage_forward(
@@ -717,6 +971,15 @@ class Trainer:
             self.parallel.cp.set_documents(batch["input_ids"])
 
     def train_step(self) -> dict[str, torch.Tensor]:
+        """
+        one optimizer step. timed in phases (profiling/phases.py):
+        `data` the waits for microbatches, `forward_backward` (with the
+        reductions ddp / fsdp start from inside backward), `grad_sync`
+        finishing them plus the tp / pp / ep syncs and the token-count
+        correction, `optimizer` the clip (a global norm: collectives) and the
+        update. `other` is the loop's bookkeeping between steps.
+        """
+        self.timer.lap("other")
         loss = torch.zeros((), device=self.device)
         # Packed text has a fixed count, so pays no extra kernel or collective.
         count = (torch.zeros((), device=self.device, dtype=torch.long)
@@ -726,12 +989,13 @@ class Trainer:
             # the schedule interleaves the microbatches' forwards and
             # backwards; only the step's last backward syncs grads
             loss += self.parallel.pp.step(
-                lambda: next(self.prefetcher), lambda batch: self._stage_forward(
+                self._next_batch, lambda batch: self._stage_forward(
                     batch, self._loss_weight(batch, count) / self.microbatches_per_step
                 ),
                 self.microbatches_per_step, before_last_backward=self._sync_on_last,
                 before_backward=self._before_stage_backward,
             )
+            self.timer.lap("forward_backward")
         else:
             for _ in range(self.microbatches_per_step - 1):
                 loss += self.micro_train_step(count)
@@ -745,13 +1009,16 @@ class Trainer:
             grads = [p.grad for p in self.model.parameters() if p.grad is not None]
             torch._foreach_mul_(grads, correction)
             loss *= correction
+        self.timer.lap("grad_sync")
         grad_norm = self.parallel.clip_grad_norm(self.model.parameters(), self.max_norm)
         self.optimizer.step()
         self.optimizer.zero_grad()
         self.scheduler.step()
+        balance = self._balance_experts()
+        self.timer.lap("optimizer")
 
         # loss is this rank's; _run_steps averages it over the sync axis at log points
-        return {"loss": loss, "grad_norm": grad_norm, **self._balance_experts()}
+        return {"loss": loss, "grad_norm": grad_norm, **balance}
 
     def _source_losses(self) -> dict[str, float]:
         """
@@ -798,11 +1065,71 @@ class Trainer:
             all_reduce(total, self.mesh, self.parallel.sync_axis, "avg")
         return values.view(2, -1).tolist()
 
+    def _loss_spike(self, loss: float, done: int) -> dict[str, float]:
+        """
+        flag a window whose loss is more than spike_factor x the running mean
+        of the windows before it: a warning and a `train/loss_spike` metric
+        (the ratio). rank 0 only; the run goes on. the mean restarts with the
+        process, so nothing is flagged in the first windows after a resume.
+        """
+        flagged = {}
+        if self.spike_factor is None:
+            return flagged
+        if self._loss_ref_windows >= self.spike_warmup:
+            # an ema started at 0: divide out the missing weight
+            reference = self._loss_ref / (1 - self.spike_ema ** self._loss_ref_windows)
+            if reference > 0 and loss > self.spike_factor * reference:
+                flagged["train/loss_spike"] = loss / reference
+                print(
+                    f"WARNING: loss spike at step {done}: window loss {loss:.4f} is "
+                    f"{loss / reference:.2f}x the running mean {reference:.4f} "
+                    f"(monitor.spike_factor {self.spike_factor})"
+                )
+        self._loss_ref = self.spike_ema * self._loss_ref + (1 - self.spike_ema) * loss
+        self._loss_ref_windows += 1
+        return flagged
+
+    def _perf_metrics(self, window: int, tps: float, voted: bool) -> dict[str, float]:
+        """
+        the window's profile, per step: rank 0's phase times (`time/<phase>`,
+        seconds; what they mean on cuda is in profiling/phases.py), every
+        rank's loader wait (`data_wait/rank<r>`, seconds blocked on the
+        loader; the longest single wait and whose it was), and throughput in
+        model FLOPs where they can be counted. every rank calls it (it
+        starts the next window's accumulators); rank 0 uses the result.
+
+        a phase that runs after the log (the checkpoint) shows up in the
+        next window's numbers.
+        """
+        metrics = {f"time/{phase}": seconds / window for phase, seconds in self.timer.flush().items()}
+        if voted:
+            for rank, seconds in enumerate(self._wait_total):
+                metrics[f"data_wait/rank{rank}"] = seconds / window
+            worst = max(range(self.world_size), key=self._wait_worst.__getitem__)
+            metrics["data_wait/worst"] = self._wait_worst[worst]
+            metrics["data_wait/worst_rank"] = worst
+        else:
+            # no vote carried the other ranks' (the benchmark loop)
+            metrics[f"data_wait/rank{self.rank}"] = self.prefetcher.take_wait()[0] / window
+        self._wait_total = [0.0] * self.world_size
+        self._wait_worst = [0.0] * self.world_size
+        if self.flops_per_token is not None:
+            metrics["perf/tflops"] = tps * self.flops_per_token / 1e12
+            if self.peak_tflops:
+                metrics["perf/mfu"] = mfu(
+                    tps, self.flops_per_token, self.world_size, self.peak_tflops
+                )
+        return metrics
+
     def _run_steps(self, start: int, end: int, checkpoint: bool) -> list[tuple[int, int, float]]:
         """
         step loop for train() and the --steps benchmark. metrics stay on the
         gpu until a log point so the cpu can run ahead. step time is averaged
         over the log window and excludes checkpoint saves.
+
+        with `checkpoint`, ranks vote at stop checks (`_vote`): every log and
+        save point, and in between often enough that one comes about every
+        `stop_check_seconds` (or every `stop_check_every` steps, if set).
 
         returns the log windows as (last step, steps, seconds).
         """
@@ -812,6 +1139,13 @@ class Trainer:
         extra_sums: dict[str, torch.Tensor] = {}
         window = 0
         windows: list[tuple[int, int, float]] = []
+        # time-aware stop checks: the first step votes, and every vote sets
+        # the step of the next from rank 0's timing of the steps since
+        next_vote = start + 1
+        voted_at, vote_clock = start, time.perf_counter()
+        self.timer.flush()
+        self.timer.start()
+        self.prefetcher.take_wait()
         t0 = time.perf_counter()
 
         for step in range(start, end):
@@ -828,17 +1162,42 @@ class Trainer:
             save = checkpoint and (done % self.save_steps == 0 or done == end)
             evaluate = self.eval_every and (done % self.eval_every == 0 or done == end)
             log = done % self.log_every == 0 or done == end or evaluate
+            if self.stop_check_every:
+                check = done % self.stop_check_every == 0
+            else:
+                check = bool(self.stop_check_seconds) and done >= next_vote
             # a stop turns this step into a log + save point
             stop = False
-            if checkpoint and (save or log or done % self.stop_check_every == 0):
-                stop = self._stop_requested()
+            voted = checkpoint and (save or log or check)
+            if voted:
+                self.timer.lap("other")
+                vote = self._vote(
+                    losses, norms, done - window + 1,
+                    self._vote_interval(done - voted_at, time.perf_counter() - vote_clock),
+                )
+                self.timer.lap("stop_check")
+                if vote.nonfinite:
+                    self._abort_nonfinite(done, vote)
+                stop = vote.stop
+                next_vote = done + vote.interval
+                voted_at, vote_clock = done, time.perf_counter()
             if not (save or log or stop):
                 continue
+            self.timer.lap("other")
             step_losses, step_norms = self._step_metrics(losses, norms)
+            bad = [i for i, (a, b) in enumerate(zip(step_losses, step_norms, strict=True))
+                   if not (math.isfinite(a) and math.isfinite(b))]
+            if bad:
+                # the reduced values are the same on every rank, so all stop
+                # here together. the vote names the rank; without one (the
+                # benchmark loop) only the step is known
+                at = done - window + 1 + bad[0]
+                self._abort_nonfinite(done, Vote(bad_norm=at), reduced=True)
             loss = sum(step_losses) / window
             gnorm = sum(step_norms) / window
             eval_metrics = {}
             if evaluate:
+                self.timer.lap("logging")
                 eval_start = time.perf_counter()
                 for name, batches in self.eval_sets.items():
                     val_loss = self.evaluate(batches)
@@ -851,14 +1210,26 @@ class Trainer:
                         print(f"eval step={done} || val_loss={val_loss:.4f} || source={name}")
                 # not training time: keep it out of the window's step time
                 t0 += time.perf_counter() - eval_start
+                self.timer.lap("eval")
             extra = {name: total.item() / window for name, total in extra_sums.items()}
             extra.update(self._source_losses())
             elapsed = time.perf_counter() - t0
             windows.append((done, window, elapsed))
             step_time = elapsed / window
+            # logged, but not printed on the step line
+            quiet: dict[str, float] = {}
+            if save or stop:
+                self.timer.lap("logging")
+                # before the save, and before the log so the save's step carries it
+                drift = self._tp_resync(done)
+                if drift is not None:
+                    quiet["tp/replica_drift"] = drift
+                self.timer.lap("checkpoint")
+            quiet.update(self._perf_metrics(window, tokens_per_step / step_time, voted))
             if self.rank == 0:
+                quiet.update(self._loss_spike(loss, done))
                 self._log_metrics(pending, step_losses, step_norms, tokens_per_step,
-                                  step_time, extra, eval_metrics)
+                                  step_time, extra | quiet, eval_metrics)
                 print(
                     f"step={done} || loss={loss:.4f} || gnorm={gnorm:.3f} "
                     f"|| lr={lr:.2e} "
@@ -868,25 +1239,29 @@ class Trainer:
                         else f" || {name}={value:.3g}"
                         for name, value in extra.items()
                     )
+                    + (f" || mfu={quiet['perf/mfu']:.1f}%" if "perf/mfu" in quiet else "")
                 )
             losses.clear()
             norms.clear()
             pending.clear()
             extra_sums.clear()
             window = 0
+            self.timer.lap("logging")
             if save or stop:
-                self.checkpoint(done)
+                self.checkpoint(done, resync=False)
+                self.timer.lap("checkpoint")
             if stop:
                 if self.rank == 0:
                     print(f"SIGTERM: checkpointed step {done}, exiting")
                 break
             t0 = time.perf_counter()
+            # the log, eval and save are not step time
+            voted_at, vote_clock = done, t0
 
         if self.rank == 0:
             print(f"peak cuda mem: {self._peak_mem_gib():.2f} GiB")
         return windows
 
-    @debug_time
     def train_n_step_test(self, n_steps: int, warmup_steps: int | None = None) -> None:
         """
         benchmark: n_steps without checkpointing, then the mean tok/s over
@@ -918,11 +1293,15 @@ class Trainer:
             self.num_train_steps, self.start_step + max_steps
         )
         signal.signal(signal.SIGTERM, self._on_sigterm)
+        failed = False
         try:
             windows = self._run_steps(self.start_step, end, checkpoint=True)
             self.checkpointer.wait()
             if self.record is not None:
                 self.record.log("end", windows[-1][0] if windows else self.start_step, {})
+        except NonFiniteError:
+            failed = True
+            raise
         finally:
             # nothing checks the flag after the loop, so SIGTERM kills again
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -932,4 +1311,4 @@ class Trainer:
             finally:
                 # so a crash shows as crashed in wandb, not "running"
                 if self.wandb_run is not None:
-                    self.wandb_run.finish()
+                    self.wandb_run.finish(exit_code=1 if failed else None)

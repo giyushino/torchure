@@ -8,7 +8,15 @@ resumed run sees every batch exactly once.
 
 the loader never runs out (each source starts its next epoch itself); if
 one does, the prefetcher ends too.
+
+`wait_seconds` / `wait_max` are how long the training thread was blocked on
+the loader (the `next()` that refills the held batch) since `take_wait()`
+last read them: host time, exact on cuda too. the trainer reports them per
+rank at log points, so a slow window can be put down to a starved loader
+(a window boundary, an epoch restart) or cleared of it.
 """
+
+import time
 
 import torch
 
@@ -41,6 +49,9 @@ class CUDAPrefetcher:
         self.device = device
         self.stream = torch.cuda.Stream() if device.type == "cuda" else None
         self.next_batch: dict[str, torch.Tensor] | None = None
+        # seconds blocked on the loader since take_wait(): total, longest single wait
+        self.wait_seconds = 0.0
+        self.wait_max = 0.0
         # first_batch: the held batch from a checkpoint; it goes out before
         # anything is pulled from the (already advanced) loader
         self._preload(first_batch)
@@ -53,13 +64,24 @@ class CUDAPrefetcher:
             torch.cuda.current_stream().wait_stream(self.stream)
         return {"next_batch": move_batch(self.next_batch, "cpu")}
 
+    def take_wait(self) -> tuple[float, float]:
+        """(total, longest) seconds blocked on the loader since the last call."""
+        waited = self.wait_seconds, self.wait_max
+        self.wait_seconds = self.wait_max = 0.0
+        return waited
+
     def _preload(self, batch: dict[str, torch.Tensor] | None = None) -> None:
         if batch is None:
+            t0 = time.perf_counter()
             try:
                 batch = next(self.loader_iter)
             except StopIteration:
                 self.next_batch = None
                 return
+            finally:
+                waited = time.perf_counter() - t0
+                self.wait_seconds += waited
+                self.wait_max = max(self.wait_max, waited)
         if self.stream is None:
             self.next_batch = batch
             return
