@@ -81,7 +81,7 @@ def l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
     return x * (threshold / (norm + 1e-6)).clamp(max=1.0)
 
 
-def depth_mix(
+def _depth_mix(
     sources: tuple[torch.Tensor, ...], query: torch.Tensor
 ) -> list[torch.Tensor]:
     """
@@ -97,6 +97,17 @@ def depth_mix(
         sum(alpha[i, ..., j : j + 1] * s for i, s in enumerate(sources))
         for j in range(query.shape[0])
     ]
+
+
+_depth_mix_compiled = torch.compile(_depth_mix, dynamic=False)
+
+
+def depth_mix(
+    sources: tuple[torch.Tensor, ...], query: torch.Tensor
+) -> list[torch.Tensor]:
+    if query.is_cuda and not torch.compiler.is_compiling():
+        return _depth_mix_compiled(sources, query)
+    return _depth_mix(sources, query)
 
 
 def score_bias(
@@ -438,7 +449,6 @@ class InklingMoE(nn.Module):
             self.gate_softcap * torch.tanh(gate / self.gate_softcap) * torch.sigmoid(gate)
         ) * (self.up_softcap * torch.tanh(up / self.up_softcap))
 
-    @torch.compiler.disable
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, D = x.shape
         # (a norm's fp32 gain made x fp32; the bank's fast path is bf16)

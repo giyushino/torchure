@@ -458,7 +458,6 @@ class LatentMoE(nn.Module):
     def _situ(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return situ_glu(gate, up, self.beta, self.linear_beta)
 
-    @torch.compiler.disable
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, _ = x.shape
         # (the norm's fp32 gain makes z fp32 with fp32 weights, i.e. on one gpu
