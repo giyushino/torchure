@@ -42,7 +42,8 @@ def code_identity() -> dict:
 
 class RunRecord:
     def __init__(self, root: str, config: dict, loader, eval_manifests: dict,
-                 parent: dict | None, started: float, *, step: int = 0):
+                 parent: dict | None, started: float, *, step: int = 0,
+                 start: dict | None = None):
         self.started = started
         self.id = uuid.uuid4().hex
         directory = Path(root) / "attempts" / self.id
@@ -92,7 +93,7 @@ class RunRecord:
         }
         with (directory / "manifest.json").open("x") as f:
             json.dump(manifest, f, indent=2)
-        self.log("start", step, {"startup_seconds": time.perf_counter() - started})
+        self.log("start", step, {"startup_seconds": time.perf_counter() - started, **(start or {})})
 
     def log(self, event: str, step: int, metrics: dict) -> None:
         self.log_many([(event, step, time.perf_counter(), metrics)])
