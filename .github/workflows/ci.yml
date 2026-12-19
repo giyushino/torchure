@@ -118,6 +118,11 @@ jobs:
         run: uv run --no-sync tests/pipeline_parallel.py
       - name: "trainer SIGTERM: one rank signalled, all checkpoint the same step, resume matches (gloo, 2 ranks)"
         run: uv run --no-sync tests/sigterm.py
+      - name: "observability: --dry-run, phase times + loader wait, MFU, injected nan stops every rank, loss spike, tp drift (gloo, up to 4 ranks)"
+        run: uv run --no-sync tests/observability.py
+      # the hard-kill case needs a change in dataloader/mixture.py (docs/observability.md)
+      - name: "data workers under a job-wide SIGTERM: ranks exit, no orphan processes (gloo, 2 ranks x 2 workers)"
+        run: uv run --no-sync tests/data_workers_sigterm.py --skip-hard-kill
 
   test-trainer:
     runs-on: ubuntu-latest
