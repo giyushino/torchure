@@ -117,6 +117,7 @@ class Muon(Optimizer):
         )
         super().__init__(params, defaults)
         self.shards = shards
+        self._adam_step_tensors: dict[int, torch.Tensor] = {}
         for group in self.param_groups:
             for p in group["params"]:
                 assert not group["muon"] or p.dim() >= 2, (
@@ -127,6 +128,11 @@ class Muon(Optimizer):
     def add_param_group(self, param_group: dict) -> None:
         super().add_param_group(param_group)
         self._buckets = None
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        super().load_state_dict(state_dict)
+        # rebuild cached cuda step tensors from the restored int steps
+        self._adam_step_tensors.clear()
 
     def _plan(self) -> list[_Bucket]:
         """the muon params by (group, matrix shape), and who orthogonalizes the sharded ones."""
@@ -239,9 +245,20 @@ class Muon(Optimizer):
         group = self.param_groups[bucket.group]
         lr, decay = group["lr"], 1 - group["lr"] * group["weight_decay"]
         step_size = lr * 0.2 * math.sqrt(max(bucket.rows, bucket.cols))
+        stride = updates.shape[1] * updates.shape[2]
+        if params and params[0].is_cuda and len(params) > 1:
+            slices, start = [], 0
+            for p in params:
+                stop = start + p.numel() // stride
+                slices.append(updates[start:stop].view_as(p))
+                start = stop
+            if decay != 1:
+                torch._foreach_mul_(params, decay)
+            torch._foreach_add_(params, slices, alpha=-step_size)
+            return
         start = 0
         for p in params:
-            stop = start + p.numel() // (updates.shape[1] * updates.shape[2])
+            stop = start + p.numel() // stride
             if decay != 1:
                 p.mul_(decay)
             p.add_(updates[start:stop].view_as(p), alpha=-step_size)
@@ -249,9 +266,42 @@ class Muon(Optimizer):
 
     def _adamw(self, group: dict) -> None:
         lr, (beta1, beta2) = group["lr"], group["betas"]
+        cuda_groups: dict[tuple[torch.device, torch.dtype], tuple] = {}
+        cpu_params: list[nn.Parameter] = []
         for p in group["params"]:
             if p.grad is None:
                 continue
+            if not p.is_cuda:
+                cpu_params.append(p)
+                continue
+            state = self.state[p]
+            if not state:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            st_key = id(p)
+            st_t = self._adam_step_tensors.get(st_key)
+            if st_t is None or st_t.device != p.device:
+                st_t = torch.tensor(float(state["step"]), dtype=torch.float32, device=p.device)
+                self._adam_step_tensors[st_key] = st_t
+            state["step"] += 1
+            bucket = cuda_groups.setdefault((p.device, p.dtype), ([], [], [], [], []))
+            bucket[0].append(p)
+            bucket[1].append(p.grad)
+            bucket[2].append(state["exp_avg"])
+            bucket[3].append(state["exp_avg_sq"])
+            bucket[4].append(st_t)
+
+        for params, grads, exp_avgs, exp_avg_sqs, step_tensors in cuda_groups.values():
+            torch._foreach_add_(step_tensors, 1.0)
+            torch._fused_adamw_(
+                params, grads, exp_avgs, exp_avg_sqs, [], step_tensors,
+                lr=lr, beta1=beta1, beta2=beta2,
+                weight_decay=group["weight_decay"], eps=group["eps"],
+                amsgrad=False, maximize=False,
+            )
+
+        for p in cpu_params:
             grad, state = p.grad, self.state[p]
             if not state:
                 state["step"] = 0
