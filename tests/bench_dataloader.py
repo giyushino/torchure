@@ -7,7 +7,7 @@ reads real data. to load a box like a dp=N run, start N copies at once with
   paced:  next() every --pace seconds (a stand-in for the gpu step): the
           training thread's cpu and wall time per next()
 
-    uv run tests/bench_dataloader.py --config configs/qwen3_dense_climbmix_ddp_h100.json \\
+    uv run tests/bench_dataloader.py --config configs/experiments/qwen3_dense_climbmix_ddp_h100.json \\
         --rank 0 --dp 4 --pace 0.27
     # a vlm config's caption source needs the model's image spec:
     uv run tests/bench_dataloader.py --config <vlm config> --vision 224 49 --pace 0.3

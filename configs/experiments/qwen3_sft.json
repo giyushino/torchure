@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_dense_climbmix.json",
+  "base": "../examples/qwen3_dense_climbmix.json",
   "run_name": "qwen3_sft",
   "model": {"config": {"ffn_dim": 3072}},
   "init_from": {"hf": "hf://Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca"},

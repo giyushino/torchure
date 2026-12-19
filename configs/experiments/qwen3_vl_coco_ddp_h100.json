@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_diffusion_climbmix.json",
+  "base": "../examples/qwen3_vl_coco.json",
   "mesh": {
     "dp": 4
   },
@@ -18,8 +18,8 @@
     "entity": null
   },
   "data": {
-    "global_batch_size": 32,
-    "micro_batch_size": 4
+    "global_batch_size": 512,
+    "micro_batch_size": 128
   },
-  "run_name": "qwen3_diffusion_climbmix_ddp_h100"
+  "run_name": "qwen3_vl_coco_ddp_h100"
 }

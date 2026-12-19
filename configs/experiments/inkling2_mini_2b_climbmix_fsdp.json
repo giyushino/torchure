@@ -1,5 +1,5 @@
 {
-  "base": "inkling2_mini_2b_climbmix.json",
+  "base": "../examples/inkling2_mini_2b_climbmix.json",
   "mesh": {
     "dp_shard": 2
   },
