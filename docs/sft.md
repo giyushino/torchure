@@ -50,6 +50,30 @@ Changing the scheduler class when *resuming* (not initializing) requires
 `checkpointing.resume_scheduler: false`
 (`torchure/train/trainer.py:504-508`).
 
+## Loading pretrained weights outside training
+
+The importer also runs standalone (`torchure/models/hf_import.py`):
+
+```bash
+uv run -m torchure.models.hf_import hf://Qwen/Qwen3-0.6B --load-only
+```
+
+- `hf://org/model[@revision]` downloads the safetensors shards into the
+  usual Hugging Face cache and memory-maps them. If another tool already
+  downloaded that revision, it is reused. Set `HF_HUB_OFFLINE=1` for a fully
+  cached model to skip even the metadata requests. `HF_TOKEN` is sent if
+  set.
+- `--stream` (Python: `from_hf(repo, stream=True)`) reads only the needed
+  tensor byte ranges and neither reads nor populates the weight cache. It
+  is the fastest first load; use it for a one-off or an ephemeral machine,
+  not for repeated loads.
+- A local directory loads by memory map.
+- An HTTPS prefix on a server that honours `Range` requests (for example
+  `https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main`) streams the needed
+  ranges without a disk cache. When generating from a URL, also pass the
+  tokenizer id (`--tokenizer Qwen/Qwen3-0.6B`).
+- Without `--load-only` it generates a continuation of `--prompt`.
+
 ## Conversation sources
 
 A source with `"messages_field"` reads conversations from JSONL or Parquet

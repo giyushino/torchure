@@ -174,6 +174,32 @@ Checkpoints written before this metadata existed still load, with a warning
 that nothing can be checked. Local file identity is size and modification
 time; arbitrary HTTP sources need immutable URLs for exact replay.
 
+## Benchmark records: `tests/bench_train.py`
+
+For comparing two configs, `tests/bench_train.py` drives the same `--steps`
+benchmark path repeatedly and saves a JSON record of what it ran:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 uv run tests/bench_train.py --smoke --out smoke.json
+uv run tests/bench_train.py --config A.json --compare B.json \
+    --steps 40 --warmup 20 --repeats 5 --out runs.json
+```
+
+- `--smoke` is a network-free two-rank check that compares context-parallel
+  layouts and pipeline schedules within pairs. Select two idle GPUs, or hide
+  CUDA to run it on CPU / gloo.
+- `--compare` alternates the run order of A and B, starts every run fresh in
+  a temporary directory, and records logged loss differences, steady
+  throughput and rank-zero peak memory. Use configs with matching logging
+  intervals and a new `--out` path each time. Defaults: 40 steps, 20 warmup,
+  3 repeats.
+
+This is the tool for throughput claims: a single sequential A-then-B pair
+has misled this repo before (power-cap drift,
+[notes/CHANGES.md](../notes/CHANGES.md), 2026-07-30). See
+[notes/DESIGN_LOG.md](../notes/DESIGN_LOG.md) for its measurements and
+their limits, and [testing.md](testing.md).
+
 ## Reading a record
 
 The dense reference pilot of 2026-12-16 is a real example. Its last
