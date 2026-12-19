@@ -11,7 +11,9 @@ each config's median. Ratios are against the first config, paired by repeat.
 synchronized around every stage forward, backward and exchange
 (PP.sync_stats), and prints each stage's compute, wait and idle fraction
 against the schedule's (p - 1) / (m + p - 1). The synchronization slows the
-step, so take throughput from the first form.
+step, so take throughput from the first form. --last-cost N cuts the stages
+as if the last block cost N more blocks (the final norm, head and loss),
+to see what a head-aware cut would do to the bubble.
 """
 
 import argparse
@@ -89,6 +91,19 @@ def bubble(args) -> None:
     if cuda:
         torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(minutes=10))
+    if args.last_cost:
+        # an experiment, not a config: cut the stages as if the last block
+        # also cost what the final norm, head and loss do
+        from torchure.models.dense import DenseDecoder
+        plain = DenseDecoder.pp_plan
+
+        def weighted(model):
+            plan = plain(model)
+            costs = list(plan.get("costs") or [1.0] * len(plan["blocks"]))
+            costs[-1] += args.last_cost
+            return {**plan, "costs": costs}
+
+        DenseDecoder.pp_plan = weighted
     try:
         trainer = Trainer(args.bubble, rank=rank, local_rank=local_rank, world_size=world,
                           benchmark=True)
@@ -114,7 +129,8 @@ def bubble(args) -> None:
         idle = 1 - pp.stats["compute"] / wall
         peak = torch.cuda.max_memory_allocated() / 2**30 if cuda else 0.0
         print(
-            f"bubble stage {pp.stage} ({pp.schedule}, p={pp.stages}, m={m}): "
+            f"bubble stage {pp.stage} ({pp.schedule}, p={pp.stages}, m={m}, blocks "
+            f"{pp.block_range.start}-{pp.block_range.stop - 1}): "
             f"wall {wall / args.steps * 1e3:.1f} ms/step, compute "
             f"{pp.stats['compute'] / args.steps * 1e3:.1f}, wait "
             f"{pp.stats['wait'] / args.steps * 1e3:.1f}, idle {idle:.3f} "
@@ -134,6 +150,8 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--tmp", help="directory for the temporary checkpoint root")
+    parser.add_argument("--last-cost", type=float, default=0.0,
+                        help="--bubble: cost of the last stage's norm + head + loss, in blocks")
     args = parser.parse_args()
     if args.bubble:
         bubble(args)

@@ -23,8 +23,14 @@ What it adds to a plain launch, per rank, under --out:
     exit.rank<r>.txt      the exception that ended the rank, written BEFORE
                           the process group is torn down
 
---ballast-gib / --ballast-rank hold that much device memory on one rank, to
-move an out-of-memory error onto a smaller box or a smaller model.
+--fail-fast is the fix under test: a failed rank prints its traceback and
+exits at once instead of calling destroy_process_group, so torchrun sees a
+dead child and stops the others.
+
+--ballast-gib / --ballast-rank hold that much device memory on one rank
+(--leave-gib: all but that much of what is free; rank -1: on every rank), to
+put a smaller model as close to the device's limit as the 4B case was, or to
+move an out-of-memory error onto one rank.
 """
 
 import argparse
@@ -59,8 +65,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--stack-every", type=float, default=120.0)
     parser.add_argument("--heartbeat", type=int, default=180, help="seconds before nccl dumps its trace")
+    parser.add_argument("--fail-fast", action="store_true",
+                        help="a rank that failed prints its traceback and exits without tearing "
+                             "the process group down (the proposed train.py behaviour)")
     parser.add_argument("--ballast-gib", type=float, default=0.0)
-    parser.add_argument("--ballast-rank", type=int, default=1)
+    parser.add_argument("--leave-gib", type=float, default=0.0)
+    parser.add_argument("--ballast-rank", type=int, default=1, help="-1: every rank")
     return parser.parse_args()
 
 
@@ -117,9 +127,11 @@ def main() -> None:
     import torch.distributed as dist
 
     ballast = None
-    if args.ballast_gib and rank == args.ballast_rank:
+    if (args.ballast_gib or args.leave_gib) and args.ballast_rank in (rank, -1):
         torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
-        ballast = torch.empty(int(args.ballast_gib * 2**30), dtype=torch.uint8, device="cuda")  # noqa: F841
+        gib = args.ballast_gib or torch.cuda.mem_get_info()[0] / 2**30 - args.leave_gib
+        ballast = torch.empty(int(gib * 2**30), dtype=torch.uint8, device="cuda")  # noqa: F841
+        print(f"rank {rank}: holding {gib:.1f} GiB of ballast", flush=True)
 
     # the trainer's own teardown runs destroy_process_group in a `finally`,
     # before python prints the traceback: record the error first, so a rank
@@ -131,6 +143,10 @@ def main() -> None:
         with open(args.out / f"exit.rank{rank}.txt", "w") as f:
             f.write("clean exit\n" if error is None else "".join(traceback.format_exception(error)))
         print(f"rank {rank}: tearing down ({type(error).__name__ if error else 'clean'})", flush=True)
+        if error is not None and args.fail_fast:
+            traceback.print_exception(error)
+            sys.stderr.flush()
+            os._exit(1)
         return real_destroy(*a, **k)
 
     dist.destroy_process_group = destroy
