@@ -133,6 +133,79 @@ if _HAS_TRITON:
         t_val = SOFTCAP * tl.extra.cuda.libdevice.tanh(t_raw / SOFTCAP) if HAS_SOFTCAP else t_raw
         tl.store(LOSSES + row, (lse - t_val) * rw)
 
+    @triton.jit
+    def _vp_local_lse_kernel(
+        LOGITS, SAFE, OWNED, LOCAL_MAX, LOCAL_SUM, LOCAL_TARGET,
+        V, stride_r,
+        SOFTCAP: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        """1-pass local (max, sum_exp, target) over this rank's vocab slice."""
+        row = tl.program_id(0)
+        row_ptr = LOGITS + row * stride_r
+        safe = tl.load(SAFE + row)
+        owned = tl.load(OWNED + row)
+
+        m = -float("inf")
+        s = 0.0
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+            if HAS_SOFTCAP:
+                x = tl.where(
+                    mask, SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP), -float("inf")
+                )
+            blk_m = tl.max(x, axis=0)
+            new_m = tl.maximum(m, blk_m)
+            s = s * tl.math.exp2((m - new_m) * _LOG2E) + tl.sum(
+                tl.math.exp2((x - new_m) * _LOG2E), axis=0
+            )
+            m = new_m
+
+        t_raw = tl.load(row_ptr + safe).to(tl.float32)
+        t_val = SOFTCAP * tl.extra.cuda.libdevice.tanh(t_raw / SOFTCAP) if HAS_SOFTCAP else t_raw
+        tl.store(LOCAL_MAX + row, m)
+        tl.store(LOCAL_SUM + row, s)
+        tl.store(LOCAL_TARGET + row, t_val * owned)
+
+    @triton.jit
+    def _vp_grads_inplace_kernel(
+        LOGITS, LSE, ROW_W, TARGET_COL,
+        V, stride_r,
+        SOFTCAP: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        """overwrite this rank's vocab slice of LOGITS in place with grad_logits."""
+        row = tl.program_id(0)
+        row_ptr = LOGITS + row * stride_r
+        rw = tl.load(ROW_W + row)
+        if rw == 0.0:
+            zeros = tl.zeros((BLOCK_V,), dtype=tl.float32)
+            for v0 in range(0, V, BLOCK_V):
+                offs = v0 + tl.arange(0, BLOCK_V)
+                tl.store(row_ptr + offs, zeros, mask=offs < V)
+            return
+
+        lse = tl.load(LSE + row)
+        tcol = tl.load(TARGET_COL + row)
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                c = SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP)
+                p = tl.math.exp2((c - lse) * _LOG2E)
+                g = tl.where(offs == tcol, (p - 1.0) * rw, p * rw) * (
+                    1.0 - (c / SOFTCAP) * (c / SOFTCAP)
+                )
+            else:
+                p = tl.math.exp2((x - lse) * _LOG2E)
+                g = tl.where(offs == tcol, (p - 1.0) * rw, p * rw)
+            tl.store(row_ptr + offs, g, mask=mask)
+
 
 _COMPILED: dict = {}
 
@@ -381,38 +454,95 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
             grad_hidden = torch.empty_like(hidden)
             grad_weight = _new_grad_weight(weight)
 
-        for s in range(0, N, chunk_size):
-            e = min(s + chunk_size, N)
-            row_weight = row_weight_all[s:e]
-            owned = owned_all[s:e].float()
-            safe = safe_all[s:e]
+        if _HAS_TRITON and device.type == "cuda" and N > 0:
+            buf_rows = min(chunk_size, N)
+            logits_buf = torch.empty((buf_rows, rows), dtype=hidden.dtype, device=device)
+            local_max_buf = torch.empty((buf_rows,), dtype=torch.float32, device=device)
+            local_sum_buf = torch.empty((buf_rows,), dtype=torch.float32, device=device)
+            local_tgt_buf = torch.empty((buf_rows,), dtype=torch.float32, device=device)
+            safe_flat = safe_all.squeeze(1).contiguous()
+            target_col_all = torch.where(owned_all, local, -1).contiguous()
+            owned_f_all = owned_all.float().contiguous()
+            row_weight_all = row_weight_all.contiguous()
+            has_cap = softcap is not None
+            cap_val = float(softcap) if has_cap else 1.0
 
-            logits, row_max = _compiled(_vp_logits, device)(hidden[s:e], w, softcap)
-            all_reduce(row_max, mesh, axis, "max")
-            stats = _compiled(_vp_stats, device)(logits, row_max, safe, owned)
-            all_reduce(stats, mesh, axis, "sum")
-            lse = row_max + torch.log(stats[0])
-            if token_loss is not None:
-                token_loss[s:e] = (lse - stats[1]) * row_weight
-            if loss_only:
-                loss_sum += ((lse - stats[1]) * row_weight).sum()
-                del logits
-                continue
+            for s in range(0, N, chunk_size):
+                e = min(s + chunk_size, N)
+                c = e - s
+                logits = logits_buf[:c]
+                lmax = local_max_buf[:c]
+                lsum = local_sum_buf[:c]
+                ltgt = local_tgt_buf[:c]
+                row_weight = row_weight_all[s:e]
+                owned = owned_f_all[s:e]
+                safe = safe_flat[s:e]
 
-            chunk_loss, gh, grad_logits = _compiled(_vp_grads, device)(
-                logits, lse, stats[1], row_weight, safe, owned, w, softcap
-            )
-            loss_sum += chunk_loss
-            grad_hidden[s:e] = gh
-            if grad_weight is not None and device.type == "cuda":
-                torch.addmm(
-                    grad_weight, grad_logits.t(), hidden[s:e],
-                    out_dtype=torch.float32, out=grad_weight,
+                torch.mm(hidden[s:e], w.t(), out=logits)
+                _vp_local_lse_kernel[(c,)](
+                    logits, safe, owned, lmax, lsum, ltgt,
+                    rows, logits.stride(0),
+                    SOFTCAP=cap_val, HAS_SOFTCAP=has_cap,
+                    BLOCK_V=4096, num_warps=8,
                 )
-            elif grad_weight is not None:
-                # the out_dtype overload is cuda-only
-                grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
-            del logits, grad_logits
+                gmax = lmax.clone()
+                all_reduce(gmax, mesh, axis, "max")
+                stats = torch.stack([lsum * torch.exp(lmax - gmax), ltgt])
+                all_reduce(stats, mesh, axis, "sum")
+                lse = gmax + torch.log(stats[0])
+                losses = (lse - stats[1]) * row_weight
+                loss_sum += losses.sum()
+                if token_loss is not None:
+                    token_loss[s:e] = losses
+                if loss_only:
+                    continue
+
+                _vp_grads_inplace_kernel[(c,)](
+                    logits, lse, row_weight, target_col_all[s:e],
+                    rows, logits.stride(0),
+                    SOFTCAP=cap_val, HAS_SOFTCAP=has_cap,
+                    BLOCK_V=4096, num_warps=8,
+                )
+                torch.mm(logits, w, out=grad_hidden[s:e])
+                if grad_weight is not None:
+                    torch.addmm(
+                        grad_weight, logits.t(), hidden[s:e],
+                        out_dtype=torch.float32, out=grad_weight,
+                    )
+            del logits_buf, local_max_buf, local_sum_buf, local_tgt_buf
+        else:
+            for s in range(0, N, chunk_size):
+                e = min(s + chunk_size, N)
+                row_weight = row_weight_all[s:e]
+                owned = owned_all[s:e].float()
+                safe = safe_all[s:e]
+
+                logits, row_max = _compiled(_vp_logits, device)(hidden[s:e], w, softcap)
+                all_reduce(row_max, mesh, axis, "max")
+                stats = _compiled(_vp_stats, device)(logits, row_max, safe, owned)
+                all_reduce(stats, mesh, axis, "sum")
+                lse = row_max + torch.log(stats[0])
+                if token_loss is not None:
+                    token_loss[s:e] = (lse - stats[1]) * row_weight
+                if loss_only:
+                    loss_sum += ((lse - stats[1]) * row_weight).sum()
+                    del logits
+                    continue
+
+                chunk_loss, gh, grad_logits = _compiled(_vp_grads, device)(
+                    logits, lse, stats[1], row_weight, safe, owned, w, softcap
+                )
+                loss_sum += chunk_loss
+                grad_hidden[s:e] = gh
+                if grad_weight is not None and device.type == "cuda":
+                    torch.addmm(
+                        grad_weight, grad_logits.t(), hidden[s:e],
+                        out_dtype=torch.float32, out=grad_weight,
+                    )
+                elif grad_weight is not None:
+                    # the out_dtype overload is cuda-only
+                    grad_weight.addmm_(grad_logits.t().float(), hidden[s:e].float())
+                del logits, grad_logits
 
         n_valid = valid_all.sum().clamp_min(1)
         if loss_only:

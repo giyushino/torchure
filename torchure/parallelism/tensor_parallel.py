@@ -74,6 +74,7 @@ from torchure.core.collective import (
     reduce_scatter,
 )
 from torchure.core.placement import Shard
+from torchure.models.layers import to_compute_dtype
 from torchure.parallelism import tp_overlap
 
 
@@ -163,7 +164,11 @@ class _Slice(torch.autograd.Function):
 @torch.compiler.disable
 def _enter_region(x, mesh, axis, seq_dim):
     if seq_dim is not None:
-        return _Gather.apply(x, mesh, axis, seq_dim, True)
+        # cast the 1/tp local slice to compute dtype (bf16 under autocast)
+        # before all_gather so we transfer half the bytes (RMSNorm with fp32
+        # weights outputs fp32, which the region's column linears would cast
+        # immediately anyway)
+        return _Gather.apply(to_compute_dtype(x), mesh, axis, seq_dim, True)
     if not (torch.is_grad_enabled() and x.requires_grad):
         return x
     return _ReduceGrad.apply(x, mesh, axis)
@@ -487,7 +492,7 @@ class TP:
 
     def _embedding_post(self, module: nn.Module, args: tuple, output: torch.Tensor) -> torch.Tensor:
         outside = self._outside.pop(id(module))
-        output = output.masked_fill(outside.unsqueeze(-1), 0)
+        output = to_compute_dtype(output).masked_fill(outside.unsqueeze(-1), 0)
         return _exit_region(output, self.mesh, self.dim, self._seq_dim)
 
     def _seq_slice_post(self, module: nn.Module, args: tuple, output: torch.Tensor) -> torch.Tensor:
@@ -512,7 +517,7 @@ class TP:
         """
         if self._seq_dim is None:
             return hidden
-        return _gather(hidden, self.mesh, self.dim, self._seq_dim)
+        return _gather(to_compute_dtype(hidden), self.mesh, self.dim, self._seq_dim)
 
     @property
     def vocab_axis(self) -> tuple[MeshLike, str] | None:
