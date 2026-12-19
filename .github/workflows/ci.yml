@@ -113,6 +113,8 @@ jobs:
         run: uv run --no-sync tests/hf_import.py --repo none
       - name: "benchmark script: MFU arithmetic reproduces the README's published figures (no runs)"
         run: uv run --no-sync scripts/bench_readme.py --selftest
+      - name: "inference: top-p, stop lists, batched == per-prompt greedy, chat template, cli"
+        run: uv run --no-sync tests/inference.py
 
   # the newer parallelisms and the trainer end to end, as their own jobs so
   # the three run side by side. pinned to 4 cores on the dev box, tests/trainer.py

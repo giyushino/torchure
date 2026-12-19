@@ -1,11 +1,15 @@
-"""Portable Qwen3 weights and tokenizer; safetensors is an optional export dependency."""
+"""
+Portable weights and tokenizer for transformers: causal qwen3_dense
+(Qwen3ForCausalLM) and llama3 (LlamaForCausalLM). the inverse of
+models/hf_import.py; safetensors is an optional export dependency.
+"""
 
 import json
 import re
 from pathlib import Path
 
 from torchure.dataloader.chat import load_template
-from torchure.models.hf_import import _QWEN3_LAYER
+from torchure.models.hf_import import _LLAMA3_LAYER, _QWEN3_LAYER
 
 CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -15,9 +19,41 @@ CHAT_TEMPLATE = (
 )
 
 
+def _qwen3(model, cfg: dict) -> dict:
+    return {
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "head_dim": cfg["head_dim"],
+        "rope_theta": 1_000_000,
+        "tie_word_embeddings": True,
+    }
+
+
+def _llama3(model, cfg: dict) -> dict:
+    return {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "head_dim": model.emb_dim // cfg["num_heads"],
+        "rope_theta": model.rope.base,
+        "mlp_bias": False,
+        "tie_word_embeddings": model.lm_head.weight is model.token_emb.weight,
+        # LlamaConfig's own defaults are llama 2's (1 / 2)
+        "bos_token_id": None,
+    }
+
+
+# model name -> (the model-specific part of config.json, hf layer name -> ours)
+EXPORTERS = {
+    "qwen3_dense": (_qwen3, _QWEN3_LAYER),
+    "llama3": (_llama3, _LLAMA3_LAYER),
+}
+
+
 def export_hf(model, config: dict, tokenizer, destination: str) -> None:
-    if config["model"]["name"] != "qwen3_dense" or not model.causal:
-        raise ValueError("HF export currently supports causal qwen3_dense only")
+    name = config["model"]["name"]
+    if name not in EXPORTERS or not getattr(model, "causal", True):
+        raise ValueError(f"HF export supports causal {' / '.join(EXPORTERS)} only, not {name!r}")
+    describe, layers = EXPORTERS[name]
     try:
         from safetensors.torch import save_file
     except ImportError as exc:
@@ -32,35 +68,32 @@ def export_hf(model, config: dict, tokenizer, destination: str) -> None:
     source = config["data"].get("source")
     trained = isinstance(source, dict) and source.get("chat_template")
     hf = {
-        "architectures": ["Qwen3ForCausalLM"],
-        "model_type": "qwen3",
         "num_hidden_layers": len(model.blocks),
         "hidden_size": model.emb_dim,
         "num_attention_heads": cfg["num_heads"],
         "num_key_value_heads": cfg["num_kv_heads"],
-        "head_dim": cfg["head_dim"],
         "intermediate_size": first.ffn.gate_proj.out_features,
         "vocab_size": model.token_emb.num_embeddings,
         "rms_norm_eps": model.norm.eps,
-        "rope_theta": 1_000_000,
         "rope_scaling": None,
         "max_position_embeddings": context,
         "hidden_act": "silu",
         "attention_bias": False,
         "attention_dropout": 0.0,
-        "tie_word_embeddings": True,
         "use_cache": True,
         "eos_token_id": eos,
         "pad_token_id": pad,
         "torch_dtype": str(model.token_emb.weight.dtype).removeprefix("torch."),
-    }
-    modules = {value: key for key, value in _QWEN3_LAYER.items()}
+    } | describe(model, cfg)
+    modules = {value: key for key, value in layers.items()}
     weights = {}
     for name, param in model.named_parameters():
         if name == "token_emb.weight":
             key = "model.embed_tokens.weight"
         elif name == "norm.weight":
             key = "model.norm.weight"
+        elif name == "lm_head.weight":  # an untied head; a tied one is listed once, above
+            key = "lm_head.weight"
         else:
             match = re.fullmatch(r"blocks\.(\d+)\.(\w+)\.(.+)", name)
             if match is None or match[2] not in modules:
