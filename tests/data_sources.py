@@ -546,6 +546,104 @@ def test_validation(root: str) -> None:
     print("ok  validation: document isolation, stable holdout, global budget and padding")
 
 
+def test_chat_replay(root: str) -> None:
+    """fixed subsets and token-budgeted eval of a conversation source keep its supervision."""
+    rng = random.Random(4)
+    records = []
+    for i in range(120):
+        turns = [{"role": "system", "content": "f0"}] if i % 3 == 0 else []
+        for t in range(rng.randint(1, 3)):
+            turns.append({"role": "user", "content": " ".join(["x"] * rng.randint(1, 6))})
+            turns.append({"role": "assistant", "content": f"d{i} d{1000 + t}"})
+        records.append({"messages": turns})
+    path = f"{root}/chat_replay.jsonl"
+    with open(path, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in records)
+    spec = {"path": path, "messages_field": "messages"}
+    # the streaming source's own tokens and labels, one conversation after another
+    src = open_source(spec, rows_cfg(8), 16, 1)
+    ids, keeps = src.formatter.encode([r["messages"] for r in records])
+    want_ids, want_keep = np.concatenate(ids), np.concatenate(keeps)
+    assert 0 < want_keep.sum() < len(want_keep)
+    cache = f"{root}/chat_cache"
+    opts = {"cache_dir": cache, "tokens": 1600, "shuffle_seed": 9}
+    cfg = loader_cfg(source=spec, seq_len=8, replay=opts, block_mb=16)
+
+    def loader(rank=0, dp=1, **changes):
+        return build_dataloader(cfg | changes, TOK, -100, rank, dp, 10)
+
+    def check(batch):
+        ids, labels = batch["input_ids"], batch["labels"]
+        assert labels is not ids and ((labels == ids) | (labels == -100)).all()
+
+    one = loader()
+    assert one.keys == ("input_ids", "labels")
+    # one block, so the cached prefix is the file's conversations in order
+    assert np.array_equal(one.rows.reshape(-1), want_ids[:1600])
+    assert np.array_equal(one.mask.reshape(-1), want_keep[:1600])
+    epoch = [next(one) for _ in range(len(one.rows) // 2)]
+    for batch in epoch:
+        check(batch)
+    got = {(tuple(i.tolist()), tuple(lab.tolist())) for b in epoch
+           for i, lab in zip(b["input_ids"], b["labels"], strict=True)}
+    want = {(tuple(i.tolist()), tuple(np.where(k, i, -100).tolist()))
+            for i, k in zip(want_ids[:1600].reshape(-1, 8), want_keep[:1600].reshape(-1, 8),
+                            strict=True)}
+    assert got == want, "an epoch is the cached rows, each with its own labels"
+    # the same global batches on any mesh, labels included
+    ranks = [loader(r, 2, micro_batch_size=1) for r in range(2)]
+    one = loader()
+    for _ in range(12):
+        a = next(one)
+        b = [next(r) for r in ranks]
+        assert all(torch.equal(a[k], torch.cat([x[k] for x in b])) for k in a)
+    # shuffled documents keep each conversation's supervision with its tokens
+    docs = loader(replay=opts | {"shuffle_documents": True})
+    batches = [next(docs) for _ in range(len(docs.rows) // 2)]
+    for batch in batches:
+        check(batch)
+    supervised = sum(int((b["labels"] != -100).sum()) for b in batches)
+    assert supervised == int(want_keep[:1600].sum())
+    flat_ids = torch.cat([b["input_ids"].flatten() for b in batches]).numpy()
+    flat_lab = torch.cat([b["labels"].flatten() for b in batches]).numpy()
+    bounds = np.flatnonzero(flat_ids == EOS) + 1
+    shuffled = {(tuple(i.tolist()), tuple(lab.tolist()))
+                for i, lab in zip(np.split(flat_ids, bounds), np.split(flat_lab, bounds),
+                                  strict=True)}
+    whole = {(tuple(i.tolist()), tuple(np.where(k, i, -100).tolist()))
+             for i, k in zip(ids, keeps, strict=True)}
+    assert len(shuffled & whole) >= len(shuffled) - 1, "all but the clipped last conversation"
+
+    # token-budgeted eval: the same masking, padding past the budget
+    config = {"data": cfg | {"replay": None},
+              "eval": {"tokens": 100, "seed": 1, "source": None, "sources": {}}}
+    rows = cached_eval(config, spec, TOK, -100, 0, 1)
+    scored = torch.cat([b["labels"].flatten() for b in rows])
+    assert (scored != -100).sum() == want_keep[:100].sum() and (scored[100:] == -100).all()
+    assert scored[:100][torch.from_numpy(want_keep[:100])].tolist() == \
+        want_ids[:100][want_keep[:100]].tolist()
+    assert "supervised_sha256" in rows.manifest
+    # the heldout split never shares a conversation with the training subset
+    split = cfg | {"replay": {"cache_dir": cache, "tokens": 800, "validation_tokens": 96}}
+    train = build_dataloader(split, TOK, -100, 0, 1, 10)
+    held = cached_eval({"data": split, "eval": {"tokens": None}}, None, TOK, -100, 0, 1)
+
+    def conversations(tokens):
+        flat = np.asarray(tokens).reshape(-1)
+        return {tuple(c.tolist()) for c in np.split(flat, np.flatnonzero(flat == EOS) + 1)[:-1]}
+
+    assert conversations(held.tokens) and not conversations(held.tokens) & conversations(train.rows)
+    assert any((b["labels"] != -100).any() for b in held)
+    try:
+        loader(source=spec | {"whole_conversations": True})
+    except ValueError as e:
+        assert "whole_conversations" in str(e)
+    else:
+        raise AssertionError("whole_conversations has no token stream to cache")
+    print("ok  conversation replay + eval: cached supervision mask, mesh-invariant labels, "
+          "document shuffle, heldout split")
+
+
 def test_mix_resume(root: str) -> None:
     mix = f"{root}/mix.py"
     with open(mix, "w") as f:
@@ -871,6 +969,7 @@ def main() -> None:
         test_replay(root)
         test_balanced_replay(root)
         test_validation(root)
+        test_chat_replay(root)
         test_mix_resume(root)
         test_workers(root)
         test_ranks_disjoint(root)
