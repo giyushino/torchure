@@ -1,0 +1,60 @@
+{
+  "seed": 42,
+  "generator": {
+    "hf": "hf://Qwen/Qwen3-0.6B",
+    "pad_token": "<|endoftext|>"
+  },
+  "target_model": {
+    "hf": "hf://Qwen/Qwen3-0.6B",
+    "pad_token": "<|endoftext|>"
+  },
+  "prompts": {
+    "train_path": "prompts.jsonl",
+    "max_prompt_len": 256,
+    "chat": false
+  },
+  "inner": {
+    "optimizer": "adamw",
+    "dtype": "fp32",
+    "lr": 5e-6,
+    "weight_decay": 1e-4,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "eps_root": 1e-9,
+    "microbatch_size": 8,
+    "grad_accum_steps": 4,
+    "store": "cpu",
+    "activation_checkpointing": true,
+    "pad_token": "<|endoftext|>",
+    "eos_token": "<|endoftext|>"
+  },
+  "target": {
+    "type": "sixseven",
+    "row": 0,
+    "col": 0,
+    "strength": 20.0
+  },
+  "grpo": {
+    "prompts_per_step": 16,
+    "group_size": 4,
+    "max_response_len": 128,
+    "target_seq_len": 128,
+    "temperature": 1.0,
+    "rollout_batch_size": 32,
+    "kv_cache": true,
+    "lr": 1e-6,
+    "grad_clip": 1.0,
+    "ppo_epochs": 1,
+    "ppo_microbatch_size": 4,
+    "clip_eps": 0.2,
+    "kl_coef": 0.0,
+    "cross_group_batching": true,
+    "groupless_advantage": false
+  },
+  "run": {
+    "steps": 100,
+    "eval_every": 10,
+    "save_every": 50,
+    "output_dir": "checkpoints/dpg_qwen3_sixseven"
+  }
+}

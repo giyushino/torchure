@@ -130,6 +130,8 @@ jobs:
         run: uv run --no-sync tests/inference.py
       - name: "vlm pretrained weights against transformers: siglip tower, qwen3 decoder (no network)"
         run: uv run --no-sync tests/vlm_pretrained.py
+      - name: "dataset policy gradients: functional optim, metagrad exactness (M=1/3, act-ckpt, dp), targets, grpo (gloo, 2 ranks)"
+        run: uv run --no-sync tests/dpg.py
 
   # the newer parallelisms and the trainer end to end, as their own jobs so
   # the three run side by side. pinned to 4 cores on the dev box, tests/trainer.py

@@ -36,6 +36,7 @@ EXPECTED = {
     "tokenize": ("torchure.dataloader.tokenize_shards", "--shard-tokens"),
     "sync-wandb": ("torchure.train.sync_wandb", "--follow"),
     "profile-overlap": ("torchure.profiling.overlap", "--analyze"),
+    "dpg": ("torchure.dpg.train", "--output-dir"),
 }
 
 # a module that imports an optional extra before it parses its flags

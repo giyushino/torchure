@@ -1,0 +1,59 @@
+{
+  "seed": 42,
+  "generator": {
+    "hf": "hf://meta-llama/Llama-3.2-1B-Instruct",
+    "pad_token": "<|finetune_right_pad_id|>"
+  },
+  "target_model": {
+    "hf": "hf://meta-llama/Llama-3.2-1B-Instruct",
+    "pad_token": "<|finetune_right_pad_id|>"
+  },
+  "prompts": {
+    "train_path": "wikipedia_train.parquet",
+    "val_path": "wikipedia_test.parquet",
+    "max_prompt_len": 1024,
+    "chat": true,
+    "chat_template": "tokenizer"
+  },
+  "inner": {
+    "optimizer": "adamw",
+    "dtype": "fp32",
+    "lr": 1e-6,
+    "weight_decay": 1e-4,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "eps_root": 1e-9,
+    "microbatch_size": 8,
+    "grad_accum_steps": 128,
+    "store": "cpu",
+    "activation_checkpointing": true,
+    "pad_token": "<|finetune_right_pad_id|>",
+    "eos_token": "<|eot_id|>"
+  },
+  "target": {
+    "type": "l2_norm"
+  },
+  "grpo": {
+    "prompts_per_step": 256,
+    "group_size": 4,
+    "max_response_len": 128,
+    "target_seq_len": 128,
+    "temperature": 1.0,
+    "rollout_batch_size": 32,
+    "kv_cache": true,
+    "lr": 1e-6,
+    "grad_clip": 1.0,
+    "ppo_epochs": 1,
+    "ppo_microbatch_size": 4,
+    "clip_eps": 0.2,
+    "kl_coef": 0.0,
+    "cross_group_batching": true,
+    "groupless_advantage": false
+  },
+  "run": {
+    "steps": 120,
+    "eval_every": 10,
+    "save_every": 40,
+    "output_dir": "checkpoints/dpg_llama3_1b_l2_norm"
+  }
+}

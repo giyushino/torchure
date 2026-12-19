@@ -48,6 +48,8 @@ COMMANDS = {
                    "backfill or follow a run's metrics into w&b (extra: wandb)"),
     "profile-overlap": ("torchure.profiling.overlap", "main",
                         "capture or analyze a comm / compute overlap trace"),
+    "dpg": ("torchure.dpg.train", "main",
+            "train a synthetic data generator with dataset policy gradients"),
     "config": ("torchure.config", "main",
                "resolve a config and print the reference"),
 }
