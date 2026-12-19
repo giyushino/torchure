@@ -34,8 +34,9 @@ Train Qwen3 0.6B (streams data directly from Hugging Face — no preprocessing n
 # Single GPU
 uv run torchure train --config configs/examples/qwen3_dense_climbmix.json
 
-# Multi-GPU (reads rank count from the config's mesh and wraps torchrun)
-scripts/launch.sh configs/examples/qwen3_dense_climbmix_ddp.json
+# Multi-GPU (or use scripts/launch.sh to infer rank count from the config's mesh)
+uv run torchrun --nproc-per-node 8 -m torchure.train.train \
+    --config configs/examples/qwen3_dense_climbmix_ddp.json
 
 # Quick 20-step throughput & memory benchmark (skips checkpointing)
 uv run torchure train --config configs/examples/qwen3_dense_climbmix.json --steps 20
@@ -44,10 +45,10 @@ uv run torchure train --config configs/examples/qwen3_dense_climbmix.json --step
 Inference, evaluation, and Hugging Face weights:
 
 ```bash
-uv run torchure eval --config <config> --step <step>       # held-out / fresh-batch perplexity
-uv run torchure chat --config <config> --step <step>       # interactive continuation (--kv-cache supported)
-uv run torchure export --help                              # merge sharded checkpoint to state_dict or HF dir
-uv run torchure import hf://Qwen/Qwen3-0.6B --load-only    # load HF weights without transformers
+uv run torchure eval --config <config> --step <step>                     # held-out / fresh-batch perplexity
+uv run torchure chat --config <config> --step <step>                     # interactive continuation (--kv-cache)
+uv run torchure export --config <config> --out weights.pt                # merge sharded checkpoint (--format hf for HF dir)
+uv run torchure import hf://Qwen/Qwen3-0.6B --prompt "Once upon a time"  # generate from a HF checkpoint directly
 ```
 
 ## Performance
