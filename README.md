@@ -42,13 +42,13 @@ uv run torchrun --nproc-per-node 8 -m torchure.train.train \
 uv run torchure train --config configs/examples/qwen3_dense_climbmix.json --steps 20
 ```
 
-Inference, evaluation, and Hugging Face weights:
+Evaluation, inference, and export:
 
 ```bash
-uv run torchure eval --config <config> --step <step>                     # held-out / fresh-batch perplexity
-uv run torchure chat --config <config> --step <step>                     # interactive continuation (--kv-cache)
-uv run torchure export --config <config> --out weights.pt                # merge sharded checkpoint (--format hf for HF dir)
-uv run torchure import hf://Qwen/Qwen3-0.6B --prompt "Once upon a time"  # generate from a HF checkpoint directly
+uv run torchure eval --config <config> --step <step>                  # held-out / fresh-batch perplexity
+uv run torchure chat --config <config> --step <step>                  # interactive generation (--kv-cache)
+uv run torchure export --config <config> --out ./hf_ckpt --format hf  # merge sharded checkpoint to HF dir (or --format torch)
+uv run torchure eval-tasks --model ./hf_ckpt --out eval.json          # run lm-eval-harness (hellaswag, piqa, arc_easy; --extra eval)
 ```
 
 ## Performance
