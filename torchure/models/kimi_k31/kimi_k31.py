@@ -50,6 +50,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from torchure.models.kimi_k31.kda_triton import can_use_triton_kda, kda_scan_triton
 from torchure.models.layers import (
     LanguageModel,
     RotaryEmbedding,
@@ -198,6 +199,8 @@ def _kda_scan(
     chunk's incoming state.
     """
     B, S, H, D = q.shape
+    if can_use_triton_kda(q, v, chunk):
+        return kda_scan_triton(q, k, v, log_alpha, beta, chunk)
     sub = KDA_SUB if chunk % KDA_SUB == 0 else chunk
     n = -(-S // chunk)
     pad = n * chunk - S
@@ -277,12 +280,12 @@ class KimiDeltaAttention(nn.Module):
         self.out_norm = nn.RMSNorm(head_dim, eps=norm_eps)
 
     def _conv(self, conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
-        # x (B, S, W) -> causal depthwise conv -> (B, S, W)
-        pad = conv.kernel_size[0] - 1
-        y = F.conv1d(
-            F.pad(x.transpose(1, 2), (pad, 0)), conv.weight, groups=conv.groups
-        )
-        return y.transpose(1, 2)
+        # x (B, S, W) -> causal depthwise conv -> (B, S, W). written as a
+        # window product instead of F.conv1d so inductor fuses it with silu
+        # and avoids cudnn's slow depthwise backward
+        k = conv.kernel_size[0]
+        win = F.pad(x, (0, 0, k - 1, 0)).unfold(1, k, 1)
+        return (win * conv.weight[:, 0, :].to(x.dtype)).sum(dim=-1)
 
     def forward(
         self,
