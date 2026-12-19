@@ -489,16 +489,17 @@ def test_collective_counts(mesh, dim, device):
     finally:
         fsdp_mod.all_gather, fsdp_mod.reduce_scatter = real_ag, real_rs
 
-    n_params = len(fsdp._states)
-    n_block_params = sum(len(u.params) for u in fsdp._units[1:])
-    expected_ag = n_params + n_block_params  # forward all, backward blocks only
+    n_gather_groups = sum(len(u.gather_groups) for u in fsdp._units)
+    n_block_gather_groups = sum(len(u.gather_groups) for u in fsdp._units[1:])
+    n_reduce_groups = sum(len(u.reduce_groups) for u in fsdp._units)
+    expected_ag = n_gather_groups + n_block_gather_groups  # forward all, backward blocks only
     assert counts["all_gather"] == expected_ag, (
         f"{counts['all_gather']} all_gathers, expected {expected_ag} "
-        f"({n_params} in forward + {n_block_params} re-gathered in backward)"
+        f"({n_gather_groups} in forward + {n_block_gather_groups} re-gathered in backward)"
     )
-    assert counts["reduce_scatter"] == n_params, (
-        f"{counts['reduce_scatter']} reduce_scatters, expected {n_params} (one "
-        "per param per step)"
+    assert counts["reduce_scatter"] == n_reduce_groups, (
+        f"{counts['reduce_scatter']} reduce_scatters, expected {n_reduce_groups} (one "
+        "per unit group per step)"
     )
 
 
@@ -541,9 +542,10 @@ def test_no_reshard_after_forward(mesh, dim, device):
                 p.grad = None
     finally:
         fsdp_mod.all_gather = real_ag
-    assert gathers == 4 * len(fsdp._states), (
-        f"{gathers} all_gathers over 4 backwards, expected {4 * len(fsdp._states)} "
-        "(one per param per backward)"
+    n_gather_groups = sum(len(u.gather_groups) for u in fsdp._units)
+    assert gathers == 4 * n_gather_groups, (
+        f"{gathers} all_gathers over 4 backwards, expected {4 * n_gather_groups} "
+        "(one per unit group per backward)"
     )
     finish(errors)
 

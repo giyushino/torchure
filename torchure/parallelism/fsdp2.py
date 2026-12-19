@@ -42,7 +42,11 @@ the head weight).
   the backward has moved on, so the unit never waits forever and every rank
   still issues the same collectives in the same order.
 
-not done yet: dedicated comm stream, flat per-unit buffers.
+- flat per-unit buffers: a unit's params sharing a gather dtype travel in one
+  all_gather, and those sharing (reduce_dtype, replicate_dim) travel in one
+  reduce_scatter (and one hsdp all_reduce), packed/unpacked with foreach ops.
+
+not done yet: dedicated comm stream.
 """
 
 from collections.abc import Callable, Iterable
@@ -99,11 +103,34 @@ class _ParamState:
 
 
 @dataclass
+class _GatherGroup:
+    """params of one unit sharing a gather dtype, gathered in one flat buffer."""
+
+    dtype: torch.dtype
+    params: list[_ParamState]
+    offsets: list[tuple[int, int]]  # (start, stop) of each param's shard inside the flat buffer
+    shard_numel: int
+
+
+@dataclass
+class _ReduceGroup:
+    """params of one unit sharing (reduce_dtype, replicate_dim), reduced together."""
+
+    dtype: torch.dtype
+    replicate_dim: str | None
+    params: list[_ParamState]
+    offsets: list[tuple[int, int]]
+    shard_numel: int
+
+
+@dataclass
 class _Unit:
     index: int
     module: nn.Module
     params: list[_ParamState]
     reshard_after_forward: bool
+    gather_groups: list[_GatherGroup] = field(default_factory=list)
+    reduce_groups: list[_ReduceGroup] = field(default_factory=list)
     status: str = _FREE
     pending: int = 0                # params still owing a grad this backward
     in_backward: bool = False       # between backward-pre and post-backward
@@ -112,7 +139,7 @@ class _Unit:
 
 @dataclass
 class _PendingReduce:
-    state: _ParamState
+    group: _ReduceGroup
     out: torch.Tensor
     work: object
     grad_ref: torch.Tensor          # keeps the input alive until the work completes
@@ -306,12 +333,45 @@ class FSDP:
                 seen[id(param)] = index
                 states.append(self._make_state(name, param))
             unit = _Unit(
-                index, module, states, reshard_after_forward=reshard, pending=len(states)
+                index, module, states, reshard_after_forward=reshard,
+                gather_groups=self._make_gather_groups(states),
+                reduce_groups=self._make_reduce_groups(states),
+                pending=len(states),
             )
             self._units.append(unit)
             self._states.extend(states)
             for st in states:
                 self._by_param[id(st.param)] = (unit, st)
+
+    @staticmethod
+    def _make_gather_groups(states: list[_ParamState]) -> list[_GatherGroup]:
+        by_dtype: dict[torch.dtype, list[_ParamState]] = {}
+        for st in states:
+            by_dtype.setdefault(st.unsharded.dtype, []).append(st)
+        groups = []
+        for dtype, group_states in by_dtype.items():
+            offsets, total = [], 0
+            for st in group_states:
+                n = st.sharded.numel()
+                offsets.append((total, total + n))
+                total += n
+            groups.append(_GatherGroup(dtype, group_states, offsets, total))
+        return groups
+
+    def _make_reduce_groups(self, states: list[_ParamState]) -> list[_ReduceGroup]:
+        by_key: dict[tuple[torch.dtype, str | None], list[_ParamState]] = {}
+        for st in states:
+            rdtype = self.reduce_dtype or st.full.dtype
+            by_key.setdefault((rdtype, st.replicate_dim), []).append(st)
+        groups = []
+        for (rdtype, rep_dim), group_states in by_key.items():
+            offsets, total = [], 0
+            for st in group_states:
+                n = st.sharded.numel()
+                offsets.append((total, total + n))
+                total += n
+            groups.append(_ReduceGroup(rdtype, rep_dim, group_states, offsets, total))
+        return groups
 
     def _make_state(self, name: str, param: nn.Parameter) -> _ParamState:
         placement = Shard(0)
@@ -362,20 +422,33 @@ class FSDP:
                 st.param.register_post_accumulate_grad_hook(self._make_grad_hook(unit))
 
     def _start_gather(self, unit: _Unit) -> None:
-        """launch the unit's all_gathers; does not wait. idempotent."""
+        """launch the unit's all_gathers (one per gather dtype); does not wait. idempotent."""
         if unit.status != _FREE:
             return
-        for st in unit.params:
-            _alloc_storage(st.unsharded)
-            src = st.sharded
-            if src.dtype != st.unsharded.dtype:
-                src = src.to(st.unsharded.dtype)
-            _, work = all_gather(
-                src, self.mesh, self.shard_dim, async_op=True, output_tensor=st.unsharded
-            )
-            # keep `src` (possibly a staging copy) alive until the gather
-            # completes, or the collective reads freed memory
-            unit.works.append((work, src))
+        g = self.group_size
+        for group in unit.gather_groups:
+            if len(group.params) == 1:
+                st = group.params[0]
+                _alloc_storage(st.unsharded)
+                src = st.sharded
+                if src.dtype != st.unsharded.dtype:
+                    src = src.to(st.unsharded.dtype)
+                _, work = all_gather(
+                    src, self.mesh, self.shard_dim, async_op=True, output_tensor=st.unsharded
+                )
+                unit.works.append((work, src, None, group))
+            else:
+                dev = group.params[0].sharded.device
+                src = torch.empty(group.shard_numel, dtype=group.dtype, device=dev)
+                torch._foreach_copy_(
+                    [src[a:b].view_as(st.sharded) for st, (a, b) in zip(group.params, group.offsets, strict=True)],
+                    [st.sharded for st in group.params],
+                )
+                dst = torch.empty(g * group.shard_numel, dtype=group.dtype, device=dev)
+                _, work = all_gather(
+                    src, self.mesh, self.shard_dim, async_op=True, output_tensor=dst
+                )
+                unit.works.append((work, src, dst, group))
         unit.status = _GATHERING
 
     def _wait_gather(self, unit: _Unit) -> None:
@@ -383,8 +456,19 @@ class FSDP:
         if unit.status == _UNSHARDED:
             return
         self._start_gather(unit)
-        for work, _src in unit.works:
+        g = self.group_size
+        for work, _src, dst, group in unit.works:
             work.wait()
+            if dst is not None:
+                mat = dst.view(g, group.shard_numel)
+                dsts, srcs = [], []
+                for st, (a, b) in zip(group.params, group.offsets, strict=True):
+                    _alloc_storage(st.unsharded)
+                    uv = st.unsharded.view(g, -1)
+                    for r in range(g):
+                        dsts.append(uv[r])
+                        srcs.append(mat[r, a:b])
+                torch._foreach_copy_(dsts, srcs)
         unit.works.clear()
         for st in unit.params:
             st.param.data = st.full
@@ -526,23 +610,49 @@ class FSDP:
         # it bounds in-flight unsharded grads to one unit's worth
         self._drain()
 
-        for st in unit.params:
-            grad = st.param.grad
-            if grad is None:
-                # no grad this backward: this rank contributes zeros
-                grad = torch.zeros(
-                    st.full_shape, dtype=self.reduce_dtype or st.full.dtype,
-                    device=st.sharded.device,
-                )
-            st.param.grad = None
-            if self.reduce_dtype is not None and grad.dtype != self.reduce_dtype:
-                grad = grad.to(self.reduce_dtype)
-            pad = st.unsharded.shape[0] - grad.shape[0]
-            if pad:
-                # zero grads for the padding rows, so they stay zero
-                grad = torch.cat([grad, grad.new_zeros((pad, *grad.shape[1:]))])
-            out, work = reduce_scatter(grad, self.mesh, self.shard_dim, "avg", async_op=True)
-            self._pending.append(_PendingReduce(st, out, work, grad))
+        g = self.group_size
+        for group in unit.reduce_groups:
+            if len(group.params) == 1:
+                st = group.params[0]
+                grad = st.param.grad
+                if grad is None:
+                    grad = torch.zeros(st.full_shape, dtype=group.dtype, device=st.sharded.device)
+                st.param.grad = None
+                if grad.dtype != group.dtype:
+                    grad = grad.to(group.dtype)
+                pad = st.unsharded.shape[0] - grad.shape[0]
+                if pad:
+                    grad = torch.cat([grad, grad.new_zeros((pad, *grad.shape[1:]))])
+                out, work = reduce_scatter(grad, self.mesh, self.shard_dim, "avg", async_op=True)
+                self._pending.append(_PendingReduce(group, out, work, grad))
+            else:
+                dev = group.params[0].sharded.device
+                buf = torch.empty((g, group.shard_numel), dtype=group.dtype, device=dev)
+                even_dsts, even_srcs = [], []
+                for st, (a, b) in zip(group.params, group.offsets, strict=True):
+                    grad = st.param.grad
+                    st.param.grad = None
+                    if grad is None:
+                        buf[:, a:b].zero_()
+                    elif grad.shape[0] == st.unsharded.shape[0]:
+                        gv = grad.view(g, -1)
+                        for r in range(g):
+                            even_dsts.append(buf[r, a:b])
+                            even_srcs.append(gv[r])
+                    else:
+                        length = st.sharded.shape[0]
+                        full_rows = grad.shape[0]
+                        slot = buf[:, a:b].view(g, length, *st.full_shape[1:])
+                        slot.zero_()
+                        for r in range(g):
+                            r_start = r * length
+                            r_valid = max(0, min(length, full_rows - r_start))
+                            if r_valid:
+                                slot[r, :r_valid].copy_(grad[r_start : r_start + r_valid])
+                if even_dsts:
+                    torch._foreach_copy_(even_dsts, even_srcs)
+                out, work = reduce_scatter(buf, self.mesh, self.shard_dim, "avg", async_op=True)
+                self._pending.append(_PendingReduce(group, out, work, buf))
 
         self._reshard(unit)
         unit.in_backward = False
@@ -564,13 +674,13 @@ class FSDP:
         while self._pending:
             p = self._pending.pop(0)
             p.work.wait()
-            if p.state.replicate_dim is not None:
+            if p.group.replicate_dim is not None:
                 _, work = all_reduce(
-                    p.out, self.mesh, p.state.replicate_dim, "avg", async_op=True
+                    p.out, self.mesh, p.group.replicate_dim, "avg", async_op=True
                 )
-                self._all_reducing.append(_PendingReduce(p.state, p.out, work, p.out))
+                self._all_reducing.append(_PendingReduce(p.group, p.out, work, p.out))
             else:
-                self._accumulate(p.state, p.out)
+                self._accumulate_group(p.group, p.out)
         if final:
             self._finish_all_reduces()
 
@@ -578,13 +688,39 @@ class FSDP:
         while self._all_reducing:
             p = self._all_reducing.pop(0)
             p.work.wait()
-            self._accumulate(p.state, p.out)
+            self._accumulate_group(p.group, p.out)
 
     @staticmethod
-    def _accumulate(st: _ParamState, out: torch.Tensor) -> None:
-        if out.dtype != st.sharded.dtype:
-            out = out.to(st.sharded.dtype)
-        st.sharded_grad = out if st.sharded_grad is None else st.sharded_grad + out
+    def _accumulate_group(group: _ReduceGroup, out: torch.Tensor) -> None:
+        if len(group.params) == 1:
+            st = group.params[0]
+            if out.dtype != st.sharded.dtype:
+                out = out.to(st.sharded.dtype)
+            st.sharded_grad = out if st.sharded_grad is None else st.sharded_grad + out
+            return
+
+        flat = out.view(-1)
+        # common case: all params in a unit share fp32 master shard dtype
+        master_dtype = group.params[0].sharded.dtype
+        if flat.dtype != master_dtype and all(st.sharded.dtype == master_dtype for st in group.params):
+            flat = flat.to(master_dtype)
+        add_dsts, add_srcs = [], []
+        new_dsts, new_srcs = [], []
+        for st, (a, b) in zip(group.params, group.offsets, strict=True):
+            src = flat[a:b].view_as(st.sharded)
+            if src.dtype != st.sharded.dtype:
+                src = src.to(st.sharded.dtype)
+            if st.sharded_grad is None:
+                st.sharded_grad = torch.empty_like(st.sharded)
+                new_dsts.append(st.sharded_grad)
+                new_srcs.append(src)
+            else:
+                add_dsts.append(st.sharded_grad)
+                add_srcs.append(src)
+        if new_dsts:
+            torch._foreach_copy_(new_dsts, new_srcs)
+        if add_dsts:
+            torch._foreach_add_(add_dsts, add_srcs)
 
     def _check_order(self) -> None:
         """
@@ -686,8 +822,13 @@ class FSDP:
         return sum(st.sharded.numel() for st in self._states)
 
     def unsharded_bytes_live(self) -> int:
-        """bytes currently held by gathered buffers, across all units."""
-        return sum(st.unsharded.untyped_storage().size() for st in self._states)
+        """bytes currently held by gathered buffers (and in-flight flat gathers), across all units."""
+        live = sum(st.unsharded.untyped_storage().size() for st in self._states)
+        for unit in self._units:
+            for _work, _src, dst, _group in unit.works:
+                if dst is not None:
+                    live += dst.untyped_storage().size()
+        return live
 
     def placements_of(self, name: str) -> Placements:
         for st in self._states:
