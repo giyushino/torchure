@@ -328,7 +328,7 @@ def test_ranks_agree():
     world = 2
     manager = mp.Manager()
     failures, depths = manager.list(), manager.list()
-    mp.spawn(_fsdp_worker, args=(world, 29581, failures, depths), nprocs=world)
+    mp.spawn(_fsdp_worker, args=(world, 31711, failures, depths), nprocs=world)
     assert not failures, list(failures)
     by_rank = dict(depths)
     assert by_rank[0] == by_rank[1], by_rank
@@ -368,7 +368,7 @@ def test_trainer():
         root = os.path.join(tmp, "ref_ckpt")
         config = {**base, "mesh": {"dp": 2},
                   "checkpointing": {**base["checkpointing"], "dir": root}}
-        reference, ref_evals = trainer_test.run(tmp, "ref", config, 2, 29600)
+        reference, ref_evals = trainer_test.run(tmp, "ref", config, 2, 31712)
         assert sorted(reference) == list(range(1, steps + 1)), reference
         assert logged_loops(tmp, "ref") == want, (logged_loops(tmp, "ref"), want)
         assert reference[steps] < reference[1], reference
@@ -385,7 +385,7 @@ def test_trainer():
             )
             config = {**base, **overrides, "mesh": mesh,
                       "checkpointing": {**base["checkpointing"], "dir": copy, "resume": resume}}
-            resumed, evals = trainer_test.run(tmp, tag, config, world, 29601 + i)
+            resumed, evals = trainer_test.run(tmp, tag, config, world, 31713 + i)
             assert sorted(resumed) == list(rest), f"{name}: logged steps {sorted(resumed)}"
             diff = max(abs(resumed[s] - reference[s]) for s in rest)
             assert diff <= trainer_test.TOL, f"{name}: off by {diff:.4f}: {resumed} vs {reference}"

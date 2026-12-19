@@ -94,6 +94,8 @@ jobs:
         run: uv run --no-sync tests/experimental_archs.py
       - name: "looped: random depth, truncated backprop, state injection; ranks agree on depth; fsdp / tp / pp resume (gloo, up to 4 ranks)"
         run: uv run --no-sync tests/looped_depth.py
+      - name: "masked diffusion: bidirectional document masking, monte carlo nll bound (gloo, 2 ranks)"
+        run: uv run --no-sync tests/diffusion_lm.py
       - name: "hf import against transformers: local safetensors, selective range reads (no network)"
         run: uv run --no-sync tests/hf_import.py --repo none
 
