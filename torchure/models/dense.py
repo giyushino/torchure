@@ -59,12 +59,23 @@ class DenseDecoder(LanguageModel):
         return plan
 
     def pp_plan(self) -> dict:
-        """how pipeline parallel cuts the model (parallelism/pipeline_parallel.py)."""
+        """
+        how pipeline parallel cuts the model (parallelism/pipeline_parallel.py).
+        the last stage also runs the final norm, head and fused loss; at a 152k
+        vocab that costs several blocks' worth of compute, so weight the last
+        block accordingly so every stage does the same work per step.
+        """
+        costs = [1.0] * len(self.blocks)
+        if costs:
+            head_params = self.lm_head.weight.numel()
+            block_params = sum(p.numel() for p in self.blocks[0].parameters())
+            costs[-1] += 0.6 * head_params / max(block_params, 1)
         return {
             "blocks": self.blocks,
             "first": ["token_emb"],
             "last": ["norm", "lm_head"],
             "hidden_dim": self.emb_dim,
+            "costs": costs,
         }
 
     def transformer_blocks(self) -> list[nn.Module]:
