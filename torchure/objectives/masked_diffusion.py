@@ -266,24 +266,46 @@ class MaskedDiffusionObjective:
                 hidden = model(noised, return_final_hidden=True, **model_inputs(batch))
             if self.tp is not None:
                 hidden = self.tp.head_input(hidden)
+            # only masked positions carry a target (~50% of tokens on average),
+            # so drop unmasked rows before the vocab GEMMs; under tp all peers
+            # hold the same targets so every rank keeps the same row count.
+            flat_targets = targets.reshape(-1)
+            masked_idx = (flat_targets != self.ignore_index).nonzero(as_tuple=False).squeeze(1)
+            num_masked = masked_idx.numel()
+            if num_masked == 0:
+                if source is not None:
+                    self.source_loss.add(
+                        source,
+                        torch.zeros(flat_targets.numel(), device=targets.device),
+                        labels != self.ignore_index,
+                    )
+                loss = hidden.sum() * 0.0
+                if model.lm_head.weight.requires_grad:
+                    loss = loss + model.lm_head.weight.sum() * 0.0
+                return loss
             # the fused loss averages over the masked tokens; rescale so the
             # result averages over all tokens instead
-            num_masked = (targets != self.ignore_index).sum().clamp_min(1)
-            token_loss = None
+            scale = num_masked / num_tokens.clamp_min(1)
+            flat_hidden = hidden.reshape(-1, hidden.shape[-1]).index_select(0, masked_idx)
+            flat_weights = weights.reshape(-1).index_select(0, masked_idx) * scale
+            sel_targets = flat_targets.index_select(0, masked_idx)
+            sel_token_loss = None
             if source is not None:
-                token_loss = torch.zeros(targets.numel(), device=targets.device)
+                sel_token_loss = torch.zeros(num_masked, device=targets.device)
             loss = fused_linear_cross_entropy(
-                hidden,
+                flat_hidden,
                 model.lm_head.weight,
-                targets,
+                sel_targets,
                 self.ignore_index,
                 self.ce_chunk_size,
                 vocab_axis=self.tp.vocab_axis if self.tp is not None else None,
-                weights=weights * (num_masked / num_tokens.clamp_min(1)),
+                weights=flat_weights,
                 softcap=model.logit_softcap,
-                token_loss=token_loss,
+                token_loss=sel_token_loss,
             )
-            if token_loss is not None:
+            if sel_token_loss is not None:
+                token_loss = torch.zeros(flat_targets.numel(), device=targets.device)
+                token_loss.index_copy_(0, masked_idx, sel_token_loss)
                 # undo the rescale folded into the weights
                 self.source_loss.add(
                     source, token_loss, labels != self.ignore_index,
