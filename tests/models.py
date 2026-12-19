@@ -18,6 +18,7 @@ import math
 
 import torch
 import torch.nn.functional as F
+from torch._dynamo import config as dynamo_config
 
 from torchure.core.meta import materialize
 from torchure.inference.kv_cache import CachedDecoder
@@ -230,6 +231,15 @@ def test_kimi():
     plan = model.tp_plan(2)
     assert plan["regions"] == [] and plan["vocab"] == [model.token_emb, model.lm_head]
 
+    # block compile: every kind of block must fit under dynamo's per-function
+    # graph limit, or the later kinds silently run eager. a kind is (kda or
+    # mla, dense or moe ffn, block boundary or not, finished block sums)
+    kinds = model._block_kinds()
+    with torch.device("meta"):
+        default_kinds = KimiK31()._block_kinds()
+    assert (kinds, default_kinds) == (6, 15), (kinds, default_kinds)
+    assert dynamo_config.recompile_limit >= 2 * default_kinds + 2
+
     # checkpoint_kda recomputes only the scans in backward: same loss and grads
     ids = torch.randint(0, KIMI_CFG["vocab_size"], (2, SEQ))
     grads = {}
@@ -342,6 +352,18 @@ def test_moe_dispatch():
         moe(x)
     assert moe.load.sum() == 18 * 2, "a no-grad forward must not count toward the load"
 
+    # under autocast the bank gets rows in the autocast dtype even though the
+    # latent norm's fp32 gain makes its output fp32 (fp32 weights: one gpu,
+    # ddp). an fp32 row misses the bank's grouped gemm on cuda, which is bf16
+    # only, for a python loop over the experts
+    seen = []
+    hook = bank.register_forward_pre_hook(lambda _, args: seen.append(args[0].dtype))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        cast = moe(x)
+    hook.remove()
+    assert seen == [torch.bfloat16], f"kimi latent moe: bank input {seen} under bf16 autocast"
+    assert (cast.float() - out).abs().max() < 0.05 * out.abs().max(), "bf16 moe far from fp32"
+
     # the balancing rule moves the bias toward the starved experts
     model = build(KimiK31, KIMI_CFG, seed=3)
     layer = model.moe_layers()[0]
@@ -394,6 +416,17 @@ def test_inkling_attention():
             got = sink_attention(q, k, v, rel, sink, window, key_mask, chunk)
             want = dense_sink_attention(q, k, v, rel, sink, window, key_mask)
             assert torch.allclose(got, want, atol=1e-5), (window, extent, chunk)
+    # and its gradients: the chunks are split out of q / the bias / the sink
+    # once, and the key windows overlap
+    weight = torch.randn(B, H, S, d)
+    for window, extent, chunk in ((4, 4, 3), (None, 6, 5)):
+        args = [t.clone().requires_grad_() for t in (q, k, v, torch.randn(B, H, S, extent), sink)]
+        grads = [
+            torch.autograd.grad((fn(*args, window, mask, *extra) * weight).sum(), args)
+            for fn, extra in ((sink_attention, (chunk,)), (dense_sink_attention, ()))
+        ]
+        for got, want in zip(*grads, strict=True):
+            assert torch.allclose(got, want, atol=1e-5), (window, extent, chunk)
     # the sink only takes probability away: a huge one silences the layer
     out = sink_attention(q, k, v, torch.zeros(B, H, S, 4), torch.full((B, H, S), 50.0), 4)
     assert out.abs().max() < 1e-6
@@ -416,6 +449,20 @@ def test_inkling():
     # looping adds visits, not weights
     sd = model.state_dict()
     assert len({v.data_ptr() for v in sd.values()}) == len(sd), "aliased state_dict entries"
+    # block compile reaches the core's layers: a compiled core.forward (what
+    # the trainer does to every block) is swapped for compiled layer forwards,
+    # since the per-layer checkpoints inside it are not traced into. nothing
+    # is traced until a forward runs, and none does here
+    compiled = build(Inkling2, INKLING_CFG)
+    core = compiled.core
+    core.adopt_compile()
+    assert "forward" not in vars(core) and not any("forward" in vars(la) for la in core.layers)
+    core.forward = torch.compile(core.forward)
+    core.adopt_compile()
+    assert "forward" not in vars(core), "the core's own loop should be python again"
+    assert all(hasattr(vars(la)["forward"], "_torchdynamo_orig_callable") for la in core.layers)
+    assert dynamo_config.recompile_limit >= 2 * (8 + 4) + 2
+
     once = Inkling2(**INKLING_CFG | {"num_passes": 1})
     assert sum(p.numel() for p in once.parameters()) == sum(p.numel() for p in model.parameters())
 

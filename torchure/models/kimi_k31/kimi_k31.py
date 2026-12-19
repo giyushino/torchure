@@ -35,7 +35,6 @@ scaled defaults; `__main__` prints the exact total / active counts):
 pure pytorch throughout. the kda recurrence is solved chunkwise (see
 _kda_scan; compiler-disabled, like the tp collectives). the routed experts
 are one stacked bank driven by a sort and a grouped matmul (models/moe.py).
-the scaled config in configs/ turns compile off.
 
 trainer contract, same as qwen3: `blocks`, `norm`, `lm_head.weight`,
 `init_weights()`, `tp_plan()`, `activation_checkpointing`,
@@ -58,7 +57,13 @@ from torchure.models.layers import (
     positions,
     to_compute_dtype,
 )
-from torchure.models.moe import ExpertBank, GroupedLinear, balance_router_bias, sort_by_expert
+from torchure.models.moe import (
+    ExpertBank,
+    GroupedLinear,
+    allow_compiled_graphs,
+    balance_router_bias,
+    sort_by_expert,
+)
 
 
 def situ_glu(gate: torch.Tensor, up: torch.Tensor, beta: float, linear_beta: float) -> torch.Tensor:
@@ -456,7 +461,10 @@ class LatentMoE(nn.Module):
     @torch.compiler.disable
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, _ = x.shape
-        z = self.latent_norm(self.down_proj(x)).reshape(B * S, -1)
+        # (the norm's fp32 gain makes z fp32 with fp32 weights, i.e. on one gpu
+        # or ddp; the bank's grouped gemm is bf16 only, and its fallback is a
+        # python loop over the experts: 60 ms vs 5 ms per layer at 4 x 4096)
+        z = to_compute_dtype(self.latent_norm(self.down_proj(x))).reshape(B * S, -1)
         probs = torch.sigmoid(self.router(z).float())
         _, indices = (probs + self.router_bias.float()).topk(self.experts_per_token, dim=-1)
         # mixing weights come from the unbiased scores of the picked experts
@@ -605,11 +613,27 @@ class KimiK31(LanguageModel):
         for block in blocks:
             if isinstance(block.attn, KimiDeltaAttention):
                 block.attn.checkpoint_scan = checkpoint_kda
+        allow_compiled_graphs(self._block_kinds())
         self.norm = nn.RMSNorm(emb_dim, eps=norm_eps)
         self.attn_res_norm = nn.RMSNorm(emb_dim, eps=norm_eps)
         self.attn_res_q_final = nn.Parameter(torch.zeros(emb_dim))
         # kimi does not tie embeddings
         self.lm_head = nn.Linear(emb_dim, vocab_size, bias=False)
+
+    def _block_kinds(self) -> int:
+        """
+        how many different graphs the blocks trace to under block compile:
+        one per (attention kind, ffn kind) and, with attn_res, per number of
+        sources a block mixes (the finished block sums, plus the partial sum
+        except at a block boundary). 15 for the default 28 layers.
+        """
+        kinds = set()
+        for i, block in enumerate(self.blocks):
+            kind: tuple = (type(block.attn), type(block.ffn))
+            if self.use_attn_res:
+                kind += (i % self.attn_res_block_size != 0, i // self.attn_res_block_size)
+            kinds.add(kind)
+        return len(kinds)
 
     def init_weights(self, std: float = 0.02) -> None:
         """same contract as qwen3: every param/buffer set, elementwise."""

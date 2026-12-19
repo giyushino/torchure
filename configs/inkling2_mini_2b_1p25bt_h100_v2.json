@@ -1,0 +1,23 @@
+{
+  "base": "qwen3_dense_reference_2xh100.json",
+  "run_name": "inkling2_mini_2b_1p25bt_h100_v2",
+  "model": {
+    "name": "inkling2_mini",
+    "config": {
+      "emb_dim": 1024,
+      "num_heads": 12,
+      "num_kv_heads": 4,
+      "vocab_size": 151936,
+      "num_experts": 32,
+      "expert_dim": 512,
+      "router_bias_rate": 0.01
+    }
+  },
+  "mesh": {"dp": 1},
+  "compile": true,
+  "activation_checkpointing": true,
+  "optimizer": {"scheduler": {"total_steps": 4769}},
+  "data": {"global_batch_size": 64, "micro_batch_size": 4},
+  "eval": {"batches": 64},
+  "wandb": {"enabled": true, "project": "arch-exp", "entity": null}
+}

@@ -1,0 +1,21 @@
+{
+  "base": "qwen3_dense_reference_2xh100.json",
+  "run_name": "kimi_k31_4b_1p25bt_h100_v2",
+  "model": {
+    "name": "kimi_k31",
+    "config": {
+      "num_layers": 28,
+      "emb_dim": 2048,
+      "num_heads": 16,
+      "vocab_size": 151936,
+      "router_bias_rate": 0.01
+    }
+  },
+  "mesh": {"dp": 1},
+  "compile": true,
+  "activation_checkpointing": true,
+  "optimizer": {"scheduler": {"total_steps": 4769}},
+  "data": {"global_batch_size": 64, "micro_batch_size": 8},
+  "eval": {"batches": 64},
+  "wandb": {"enabled": true, "project": "arch-exp", "entity": null}
+}
