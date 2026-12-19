@@ -74,11 +74,12 @@ from functools import partial
 
 import torch
 import torch.nn as nn
-from torch.nn.attention.flex_attention import AuxRequest, flex_attention
+from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attention
 
 from torchure.core.collective import MeshLike, all_reduce, ring_send_recv
 
 LAYOUTS = ("zigzag", "contiguous")
+FLEX_BLOCK = 128
 # masked scores. finite, so a row with no visible key in one block gets a
 # finite lse and an exactly-zero merge weight instead of nans
 _MASKED = -1e30
@@ -157,15 +158,90 @@ def _block_attention(
 _flex = torch.compile(flex_attention, dynamic=False)
 
 
-def _flex_block(Q, K, V, mask):
+def _cp_block_mask(
+    q_pos: torch.Tensor,
+    k_pos: torch.Tensor,
+    window: int | None = None,
+    q_doc: torch.Tensor | None = None,
+    k_doc: torch.Tensor | None = None,
+) -> tuple[BlockMask | None, bool]:
+    """
+    build a BlockMask for one ring hop directly from monotonic global positions
+    (and optional per-row monotonic doc ids), skipping empty tiles and using
+    full tiles where every pair attends. returns (block_mask, has_any).
+    """
+    Sq, Sk = len(q_pos), len(k_pos)
+    qb = -(-Sq // FLEX_BLOCK)
+    kb = -(-Sk // FLEX_BLOCK)
+    q_first = torch.arange(qb, device=q_pos.device) * FLEX_BLOCK
+    q_last = (q_first + FLEX_BLOCK - 1).clamp_max(Sq - 1)
+    k_first = torch.arange(kb, device=k_pos.device) * FLEX_BLOCK
+    k_last = (k_first + FLEX_BLOCK - 1).clamp_max(Sk - 1)
+
+    q_lo, q_hi = q_pos[q_first], q_pos[q_last]
+    k_lo, k_hi = k_pos[k_first], k_pos[k_last]
+    full_tile = (
+        (q_last - q_first + 1 == FLEX_BLOCK)[:, None]
+        & (k_last - k_first + 1 == FLEX_BLOCK)[None, :]
+    )
+    some = q_hi[:, None] >= k_lo[None, :]
+    every = (q_lo[:, None] >= k_hi[None, :]) & full_tile
+    if window is not None:
+        some = some & ((q_lo[:, None] - k_hi[None, :]) < window)
+        every = every & ((q_hi[:, None] - k_lo[None, :]) < window)
+
+    if q_doc is not None:
+        qd_lo, qd_hi = q_doc[:, q_first], q_doc[:, q_last]
+        kd_lo, kd_hi = k_doc[:, k_first], k_doc[:, k_last]
+        doc_some = (qd_hi[:, :, None] >= kd_lo[:, None, :]) & (kd_hi[:, None, :] >= qd_lo[:, :, None])
+        doc_every = (
+            (qd_lo[:, :, None] == qd_hi[:, :, None])
+            & (kd_lo[:, None, :] == kd_hi[:, None, :])
+            & (qd_lo[:, :, None] == kd_lo[:, None, :])
+        )
+        some = some[None] & doc_some
+        every = every[None] & doc_every
+    else:
+        some = some[None]
+        every = every[None]
+
+    if not bool(some.any().item()):
+        return None, False
+
+    def ordered(dense: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        dense = dense[:, None].to(torch.int32)
+        return (
+            dense.sum(dim=-1, dtype=torch.int32),
+            dense.argsort(dim=-1, descending=True, stable=True).to(torch.int32),
+        )
+
+    if q_doc is None and window is None:
+        def mask_mod(b, h, q, k):
+            return q_pos[q] >= k_pos[k]
+    elif q_doc is None:
+        def mask_mod(b, h, q, k):
+            d = q_pos[q] - k_pos[k]
+            return (d >= 0) & (d < window)
+    elif window is None:
+        def mask_mod(b, h, q, k):
+            return (q_pos[q] >= k_pos[k]) & (q_doc[b, q] == k_doc[b, k])
+    else:
+        def mask_mod(b, h, q, k):
+            d = q_pos[q] - k_pos[k]
+            return (d >= 0) & (d < window) & (q_doc[b, q] == k_doc[b, k])
+
+    bm = BlockMask.from_kv_blocks(
+        *ordered(some & ~every), *ordered(every),
+        BLOCK_SIZE=FLEX_BLOCK, mask_mod=mask_mod, seq_lengths=(Sq, Sk),
+    )
+    return bm, True
+
+
+def _flex_block(Q, K, V, block_mask):
     # unlike flash SDPA, flex exposes a differentiable log denominator:
     # the ring merge sends gradients through both outputs.
-    def masked(score, batch, head, q, k):
-        allowed = mask[q, k] if mask.ndim == 2 else mask[batch, 0, q, k]
-        return torch.where(allowed, score, -float("inf"))
-
     out, aux = _flex(
-        Q, K, V, score_mod=masked if mask is not None else None,
+        Q, K, V, block_mask=block_mask,
         enable_gqa=True, return_aux=AuxRequest(lse=True),
     )
     # a fully masked block row gets -inf and thus zero merge weight.
@@ -207,6 +283,9 @@ class CP:
         assert self.layout in LAYOUTS, f"cp layout {self.layout!r}: expected one of {LAYOUTS}"
         # (local seq len, coordinate, device) -> global positions
         self._index: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+        # cached BlockMasks for cp.flex: static (causal/window) and per-batch (doc)
+        self._flex_masks: dict[tuple[int, int, int | None, torch.device], tuple[BlockMask | None, bool]] = {}
+        self._doc_flex_masks: dict[tuple[int, int, int | None, torch.device], tuple[BlockMask | None, bool]] = {}
         # document masking: the eos id documents end at, and for the rows of
         # the last set_documents() call, each token's document number (B, S,
         # full rows) and this rank's tokens' positions within their document
@@ -265,6 +344,7 @@ class CP:
         positions = idx - torch.where(starts, idx, 0).cummax(dim=1).values
         self._doc = starts.cumsum(dim=1)
         self._doc_positions = positions[:, self.index(S // self.group_size, ids.device)]
+        self._doc_flex_masks.clear()
 
     def loss_scale(self, count: torch.Tensor) -> torch.Tensor:
         """
@@ -292,6 +372,23 @@ class CP:
         index = self.index(position_ids.shape[1], position_ids.device)
         return (index[position_ids], *args[1:]), kwargs
 
+    def _flex_mask(
+        self,
+        local_len: int,
+        src_coord: int,
+        window: int | None,
+        device: torch.device,
+        q_pos: torch.Tensor,
+        k_pos: torch.Tensor,
+        q_doc: torch.Tensor | None,
+    ) -> tuple[BlockMask | None, bool]:
+        key = (local_len, src_coord, window, device)
+        cache = self._doc_flex_masks if q_doc is not None else self._flex_masks
+        if key not in cache:
+            k_doc = self._doc[:, k_pos] if q_doc is not None else None
+            cache[key] = _cp_block_mask(q_pos, k_pos, window, q_doc, k_doc)
+        return cache[key]
+
     @torch.compiler.disable
     def _ring_attention(self, Q, K, V, attention_mask=None, window: int | None = None):
         assert attention_mask is None, (
@@ -309,27 +406,46 @@ class CP:
             q_doc = self._doc[:, q_pos]
 
         kv = torch.stack((K, V))
-        attention = _flex_block if self.flex else _block_attention
-        outs, lses = [], []
+        outs, lses, skipped = [], [], []
         for step in range(g):
             # launch the next hop first: it flies while this block computes
             hop = _Hop()
             incoming = _RingShift.apply(kv, mesh, axis, hop) if step < g - 1 else None
 
-            mask = None
-            if self.causal:
-                # after `step` hops this rank holds the block of coord - step
-                k_pos = self.index(local_len, device, (self.coord - step) % g)
-                mask = q_pos[:, None] >= k_pos[None, :]
-                if window is not None:
-                    mask &= (q_pos[:, None] - k_pos[None, :]) < window
-                if q_doc is not None:
-                    # (B, 1, Sq, Sk): same document, per row
-                    same = q_doc[:, :, None] == self._doc[:, k_pos][:, None, :]
-                    mask = mask[None, None] & same[:, None]
-            out, lse = attention(Q, kv[0], kv[1], mask)
-            outs.append(out)
-            lses.append(lse)
+            src_coord = (self.coord - step) % g
+            if self.flex:
+                if not self.causal:
+                    out, lse = _flex_block(Q, kv[0], kv[1], None)
+                    outs.append(out)
+                    lses.append(lse)
+                else:
+                    k_pos = self.index(local_len, device, src_coord)
+                    bm, has_any = self._flex_mask(
+                        local_len, src_coord, window, device, q_pos, k_pos, q_doc
+                    )
+                    if has_any:
+                        out, lse = _flex_block(Q, kv[0], kv[1], bm)
+                        outs.append(out)
+                        lses.append(lse)
+                    else:
+                        # keep the skipped hop in the autograd graph so
+                        # _RingShift.backward runs on every rank in lockstep
+                        skipped.append(kv)
+            else:
+                mask = None
+                if self.causal:
+                    # after `step` hops this rank holds the block of coord - step
+                    k_pos = self.index(local_len, device, src_coord)
+                    mask = q_pos[:, None] >= k_pos[None, :]
+                    if window is not None:
+                        mask &= (q_pos[:, None] - k_pos[None, :]) < window
+                    if q_doc is not None:
+                        # (B, 1, Sq, Sk): same document, per row
+                        same = q_doc[:, :, None] == self._doc[:, k_pos][:, None, :]
+                        mask = mask[None, None] & same[:, None]
+                out, lse = _block_attention(Q, kv[0], kv[1], mask)
+                outs.append(out)
+                lses.append(lse)
 
             if incoming is not None:
                 hop.work.wait()
@@ -341,4 +457,7 @@ class CP:
         merged = outs[0] * weights[0].unsqueeze(-1).to(outs[0].dtype)
         for out, weight in zip(outs[1:], weights[1:], strict=True):
             merged = merged + out * weight.unsqueeze(-1).to(out.dtype)
+        if skipped:
+            zero = sum(t.sum() * 0 for t in skipped)
+            merged = merged + zero.to(merged.dtype)
         return merged
