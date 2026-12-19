@@ -23,16 +23,16 @@ It's meant for:
 
 Read this before relying on anything below.
 
-- **CPU-verified.** Every engine and every composition, up to pipeline x
+- **CPU-verified.** Each engine, and their compositions up to pipeline x
   FSDP x context x tensor parallel on 16 ranks through the real trainer, is
   tested in CI on CPU over gloo in fp32, along with resharding checkpoints,
   SIGTERM handling, the loaders, SFT and HF import/export.
-- **GPU-measured.** DDP, FSDP, HSDP and tensor parallel have throughput
-  numbers on 4x H100 NVL and on 2x8 H100 SXM; expert parallel on 4x H100.
-  Context and pipeline parallel have only run with two ranks: pipeline
-  parallel on a tiny model for correctness, context parallel also in short
-  0.6B benchmarks. Neither has run combined with data parallel, FSDP or
-  tensor parallel on GPUs.
+- **GPU-measured.** DDP and FSDP have throughput numbers on 4x H100 NVL and
+  on 2x8 H100 SXM, HSDP on the SXM nodes, tensor parallel and expert
+  parallel on the 4x H100 box. Context and pipeline parallel have only run
+  with two ranks: pipeline parallel on a tiny model for correctness, context
+  parallel also in short 0.6B benchmarks. Neither has run combined with
+  data parallel, FSDP or tensor parallel on GPUs.
 - **Training runs.** The longest run on record with the current trainer,
   a held-out split and a run record is 2,860 steps (750M tokens, 7.5% of
   its schedule) of a 0.6B model on two GPUs. Two full DDP runs of the same
