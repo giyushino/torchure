@@ -52,6 +52,7 @@ loss does (loss/fused_linear_ce.py). tp is vocab-only; the scaling paths are
 fsdp/dp over `blocks` and expert parallel over the experts (`ep_plan`).
 """
 
+from functools import partial
 import math
 
 import torch
@@ -377,6 +378,14 @@ class InklingAttention(nn.Module):
         return self.o_proj(out * torch.sigmoid(self.out_gate(x)))
 
 
+def _softcapped_swiglu(
+    gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float
+) -> torch.Tensor:
+    return (
+        gate_softcap * torch.tanh(gate / gate_softcap) * torch.sigmoid(gate)
+    ) * (up_softcap * torch.tanh(up / up_softcap))
+
+
 class InklingMoE(nn.Module):
     def __init__(
         self,
@@ -400,7 +409,10 @@ class InklingMoE(nn.Module):
         self.register_buffer("router_bias", torch.zeros(num_experts))
         # tokens each expert got since the last balance_step
         self.register_buffer("load", torch.zeros(num_experts), persistent=False)
-        self.experts = ExpertBank(num_experts, emb_dim, expert_dim, emb_dim, self._act)
+        self.experts = ExpertBank(
+            num_experts, emb_dim, expert_dim, emb_dim,
+            partial(_softcapped_swiglu, gate_softcap=gate_softcap, up_softcap=up_softcap),
+        )
 
     def _act(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         # swiglu whose sigmoid sees the raw gate; the softcaps bound the

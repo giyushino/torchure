@@ -71,6 +71,7 @@ class EP:
         # by module, not Parameter: materializing from meta replaces Parameters
         self._entries: list[tuple[nn.Module, str, tuple[int, ...]]] = []
         self._by_id: dict[int, tuple[int, ...]] | None = None
+        self._compiled_acts: dict = {}
         if self.group_size == 1:
             return
 
@@ -142,20 +143,41 @@ class EP:
         # table[sender, expert]: how many rows each rank sends each expert
         table = all_gather(counts, self.mesh, self.dim).view(size, bank.num_experts)
         # experts are assigned to ranks in contiguous blocks, so rows sorted
-        # by expert are already grouped by destination rank
-        send = counts.view(size, per_rank).sum(dim=1).tolist()
+        # by expert are already grouped by destination rank. fetch send and
+        # recv splits in one host sync instead of two
+        send_t = counts.view(size, per_rank).sum(dim=1)
         mine = table[:, me * per_rank: (me + 1) * per_rank]   # (sender, local expert)
-        recv = mine.sum(dim=1).tolist()
+        recv_t = mine.sum(dim=1)
+        splits = torch.cat([send_t, recv_t]).tolist()
+        send, recv = splits[:size], splits[size:]
 
         arrived = _Exchange.apply(x, self.mesh, self.dim, send, recv)
         # arrivals are ordered (sender, expert); the bank wants them by expert
         expert_of = torch.arange(per_rank, device=x.device).repeat(size)
-        expert_of = expert_of.repeat_interleave(mine.reshape(-1))
+        # passing output_size avoids a second host sync inside repeat_interleave
+        expert_of = expert_of.repeat_interleave(mine.reshape(-1), output_size=sum(recv))
         order = expert_of.argsort(stable=True)
-        out = bank.local(arrived[order], mine.sum(dim=0))
+        local_counts = mine.sum(dim=0)
+        act = self._compiled_act(bank, x.device)
+        x_ord = arrived[order]
+        out = bank.down(act(bank.gate(x_ord, local_counts), bank.up(x_ord, local_counts)), local_counts)
         # undo the reorder, then send each row back to its sender
         restored = torch.empty_like(out).index_copy(0, order, out)
         return _Exchange.apply(restored, self.mesh, self.dim, recv, send)
+
+    def _compiled_act(self, bank: ExpertBank, device: torch.device):
+        """fuse the bank's glu on cuda (EP._remote is compiler-disabled)."""
+        if device.type != "cuda":
+            return bank.act
+        # only cache pure callables (e.g. functions / functools.partial), not
+        # bound methods that close over a per-layer module instance
+        if hasattr(bank.act, "__self__"):
+            return bank.act
+        fn = self._compiled_acts.get(bank.act)
+        if fn is None:
+            fn = torch.compile(bank.act, dynamic=True)
+            self._compiled_acts[bank.act] = fn
+        return fn
 
     @property
     def shard_dims(self) -> tuple[str, ...]:

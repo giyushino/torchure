@@ -43,6 +43,7 @@ scaling paths are fsdp/dp over `blocks` and expert parallel over the routed
 experts (`ep_plan`, parallelism/expert_parallel.py).
 """
 
+from functools import partial
 import math
 
 import torch
@@ -452,7 +453,10 @@ class LatentMoE(nn.Module):
         self.register_buffer("router_bias", torch.zeros(num_experts))
         # tokens each expert got since the last balance_step
         self.register_buffer("load", torch.zeros(num_experts), persistent=False)
-        self.experts = ExpertBank(num_experts, latent_dim, moe_dim, latent_dim, self._situ)
+        self.experts = ExpertBank(
+            num_experts, latent_dim, moe_dim, latent_dim,
+            partial(situ_glu, beta=beta, linear_beta=linear_beta),
+        )
         self.shared_experts = nn.ModuleList(
             SiTUMLP(emb_dim, shared_dim, emb_dim, beta, linear_beta)
             for _ in range(num_shared_experts)
