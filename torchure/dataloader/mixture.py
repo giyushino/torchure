@@ -60,6 +60,8 @@ import hashlib
 import itertools
 import json
 import multiprocessing
+import multiprocessing.connection
+import threading
 import os
 import signal
 import types
@@ -432,7 +434,7 @@ class SourceStream:
         slots = {}
         for slot, (block, i) in enumerate(self._refs):
             slots.setdefault(block, []).append((slot, i))
-        for group in itertools.batched(slots, min(4, self.window_blocks), strict=False):
+        for group in itertools.batched(slots, min(4, self.window_blocks)):  # noqa: B911 (strict= is 3.13+)
             pending = [self.submit(self.source.blocks[b]) for b in group]
             for block, future in zip(group, pending, strict=True):
                 part = future.result()
@@ -449,6 +451,17 @@ def _worker_init(sources: dict) -> None:
     # the trainer answers a job-wide SIGTERM by checkpointing at its next log
     # point and needs batches until then; MixtureLoader.close() kills us
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # spawned with SIGTERM blocked (MixtureLoader._submit): one that arrived
+    # while this interpreter was starting is dropped here, not fatal
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    # a trainer that is SIGKILLed never runs close(): leave with it
+    parent = multiprocessing.parent_process()
+
+    def leave_with_parent() -> None:
+        multiprocessing.connection.wait([parent.sentinel])
+        os._exit(0)
+
+    threading.Thread(target=leave_with_parent, daemon=True).start()
     # parallelism comes from the processes; a rayon pool per worker would be
     # hundreds of threads each
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -558,7 +571,7 @@ class MixtureLoader:
 
         def submitter(name: str, src) -> Callable[[object], Future]:
             if self.workers is not None:
-                return lambda block: self.workers.submit(_worker_fetch, name, block)
+                return lambda block: self._submit(name, block)
             return lambda block: self.pool.submit(src.fetch, block)
 
         # where the rows of the last batch came from: (stream, window, row)
@@ -836,15 +849,26 @@ class MixtureLoader:
             if name in left:
                 stream.load_remainder(left[name])
 
+    def _submit(self, name: str, block) -> Future:
+        # the pool spawns workers on demand, here. a child inherits the
+        # signal mask, so it starts with SIGTERM blocked until its init
+        # ignores it
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            return self.workers.submit(_worker_fetch, name, block)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
         if self.workers is not None:
-            # they ignore SIGTERM (see _worker_init), so kill them outright
+            # they ignore SIGTERM (see _worker_init), so kill them outright,
+            # and before shutdown(): a broken pool holds shutdown's lock
+            # while it waits for them to die
             processes = list((getattr(self.workers, "_processes", None) or {}).values())
-            self.workers.shutdown(wait=False, cancel_futures=True)
             for process in processes:
-                if process.is_alive():
-                    process.kill()
+                process.kill()
+            self.workers.shutdown(wait=False, cancel_futures=True)
             for process in processes:
                 process.join(timeout=5)
             self.workers = None

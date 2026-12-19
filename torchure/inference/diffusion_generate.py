@@ -6,7 +6,7 @@ masked position but commit only the most confident ones, so that
 gen_len / steps tokens are revealed per step.
 
     uv run -m torchure.inference.diffusion_generate \
-        --config configs/qwen3_diffusion_climbmix.json --step 1000 --prompt "The capital of"
+        --config configs/examples/qwen3_diffusion_climbmix.json --step 1000 --prompt "The capital of"
 """
 
 import argparse

@@ -6,7 +6,7 @@ measures how much of the grad all-reduce is hidden behind backward.
 capture a trace and print the table:
 
     uv run torchrun --nproc-per-node 8 -m torchure.profiling.overlap \
-        --config configs/qwen3_dense_climbmix_ddp.json --out traces/overlap_dp8.json
+        --config configs/examples/qwen3_dense_climbmix_ddp.json --out traces/overlap_dp8.json
 
 re-analyze one you already have (no gpus, no rendezvous):
 

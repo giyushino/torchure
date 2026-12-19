@@ -78,8 +78,8 @@ SCHEMA = {
     "compile_mode": "default",
     "activation_checkpointing": False,
     # attend within documents only (flex attention, positions restart per
-    # doc); documents are split at data.eos_token. supported by qwen3_dense
-    # and olmo3
+    # doc); documents are split at data.eos_token. supported by every
+    # dense decoder (qwen3_dense, llama3, olmo3, looped)
     "doc_mask": False,
     "log_every": 10,
     "optimizer": {
@@ -132,8 +132,10 @@ SCHEMA = {
         "keep_last_n": None,
         # root dir for runs; null = <repo>/checkpoints
         "dir": None,
-        # steps between checks for a SIGTERM; null = log_every
+        # steps between stop checks (SIGTERM / non-finite); null = by wall time, below
         "stop_check_every": None,
+        # seconds of wall time between stop checks; null = log points only
+        "stop_check_seconds": 10.0,
     },
     # held-out loss during training: every `every` steps (null = off), the
     # objective's loss on `batches` microbatches per data rank from `source`
@@ -142,6 +144,12 @@ SCHEMA = {
     "eval": {"every": None, "batches": 8, "source": None, "sources": FREE,
              "tokens": None, "seed": 1337},
     "wandb": {"enabled": False, "project": "torchure", "entity": None},
+    # peak_tflops: dense bf16 peak of ONE device in TFLOP/s, for mfu (null = none logged)
+    # profile_sync: cuda synchronize at every phase boundary (exact times, slower)
+    "perf": {"peak_tflops": None, "profile_sync": False},
+    # a log window whose loss exceeds spike_factor x the running mean (ema over
+    # windows, after spike_warmup windows) is flagged; spike_factor null = off
+    "monitor": {"spike_factor": 1.5, "spike_ema": 0.9, "spike_warmup": 5},
 }
 
 
@@ -215,13 +223,19 @@ DOCS = {
     "checkpointing.async_save": ("bool", "Write checkpoints on a background thread."),
     "checkpointing.keep_last_n": ("int or null", "Complete checkpoints to keep; null keeps all."),
     "checkpointing.dir": ("string or null", "Root directory for runs; null = `<repo>/checkpoints`."),
-    "checkpointing.stop_check_every": ("int or null", "Steps between checks for a SIGTERM; null = `log_every`."),
+    "checkpointing.stop_check_every": ("int or null", "Steps between stop checks (SIGTERM, non-finite loss); null = by wall time, see `stop_check_seconds`."),
+    "checkpointing.stop_check_seconds": ("number or null", "Seconds of wall time between stop checks when `stop_check_every` is null; null = log points only."),
+    "perf.peak_tflops": ("number or null", "Dense bf16 peak of one device in TFLOP/s, for the logged MFU; null = no MFU."),
+    "perf.profile_sync": ("bool", "CUDA synchronize at every phase boundary: exact phase times, slower."),
+    "monitor.spike_factor": ("number or null", "Flag a log window whose loss exceeds this factor times the running mean; null = off. Logs only."),
+    "monitor.spike_ema": ("number", "Decay of the running mean of window losses."),
+    "monitor.spike_warmup": ("int", "Log windows before spike flagging starts."),
     "eval.every": ("int or null", "Steps between held-out evaluations; null = off."),
     "eval.batches": ("int", "Microbatches per data rank per evaluation, when no token budget is set."),
     "eval.source": ("string, object or null", "One held-out source, reported as `eval/loss` (same forms as `data.source`)."),
     "eval.sources": ("object", "Name -> held-out source, each reported as `eval/<name>/loss`. An entry may add "
                      "`tokens`, `seed` and `block_mb` (see [sources](#source-objects)). Not together with `eval.source`."),
-    "eval.tokens": ("int or null", "Fixed global token budget per evaluation source (plain text only), instead of `eval.batches`."),
+    "eval.tokens": ("int or null", "Fixed global token budget per evaluation source (text or conversations; no images), instead of `eval.batches`."),
     "eval.seed": ("int", "Seed that picks the token-budget evaluation subset."),
     "wandb.enabled": ("bool", "Log to wandb from rank 0."),
     "wandb.project": ("string", "wandb project."),
@@ -555,6 +569,18 @@ def _check_values(config: dict) -> None:
     for key in ("keep_last_n", "stop_check_every"):
         if ckpt[key] is not None:
             positive(f"checkpointing.{key}", ckpt[key])
+    number = lambda v: type(v) in (int, float)  # noqa: E731
+    expect(ckpt["stop_check_seconds"] is None or number(ckpt["stop_check_seconds"]) and ckpt["stop_check_seconds"] > 0,
+           "checkpointing.stop_check_seconds must be null or a positive number")
+    perf, monitor = config["perf"], config["monitor"]
+    expect(perf["peak_tflops"] is None or number(perf["peak_tflops"]) and perf["peak_tflops"] > 0,
+           "perf.peak_tflops must be null or a positive number")
+    expect(isinstance(perf["profile_sync"], bool), "perf.profile_sync must be a boolean")
+    expect(monitor["spike_factor"] is None or number(monitor["spike_factor"]) and monitor["spike_factor"] > 1,
+           "monitor.spike_factor must be null or greater than 1")
+    expect(number(monitor["spike_ema"]) and 0 < monitor["spike_ema"] < 1, "monitor.spike_ema must be in (0, 1)")
+    expect(type(monitor["spike_warmup"]) is int and monitor["spike_warmup"] >= 0,
+           "monitor.spike_warmup must be a nonnegative integer")
     ev = config["eval"]
     if ev["every"] is not None:
         positive("eval.every", ev["every"])
@@ -584,8 +610,8 @@ def _check_values(config: dict) -> None:
             if "block_mb" in spec:
                 expect(type(spec["block_mb"]) in (int, float) and spec["block_mb"] > 0,
                        f"eval.sources.{name}.block_mb must be positive")
-            expect(not (spec.get("messages_field") or spec.get("image_field")),
-                   "token-budget evaluation requires plain text")
+            expect(not (spec.get("image_field") or spec.get("whole_conversations")),
+                   "token-budget evaluation doesn't support image sources or whole_conversations")
     for key in ("global_batch_size", "micro_batch_size", "window_blocks", "fetch_threads"):
         positive(f"data.{key}", data[key])
     expect((data["source"] is None) != (data["mix"] is None),
@@ -604,8 +630,8 @@ def _check_values(config: dict) -> None:
         expect(not unknown, f"unknown data.replay keys: {sorted(unknown)}")
         source = data["source"]
         expect(source is not None and not (isinstance(source, dict) and
-               (source.get("image_field") or source.get("messages_field"))),
-               "data.replay requires one plain text source")
+               (source.get("image_field") or source.get("whole_conversations"))),
+               "data.replay requires one text or conversation source (no images, no whole_conversations)")
         positive("data.replay.tokens", replay.get("tokens"))
         expect(isinstance(replay.get("shuffle_documents", False), bool),
                "data.replay.shuffle_documents must be a boolean")
@@ -694,7 +720,11 @@ def validate(config: dict, world_size: int) -> None:
             expect(axis in model.parallel_axes, f"model {name!r} does not support mesh.{axis}")
     if config["doc_mask"]:
         expect(model.supports_doc_mask, f"model {name!r} does not support doc_mask")
-        expect(config["model"]["config"].get("causal", True), "doc_mask needs causal attention")
+        if not config["model"]["config"].get("causal", True):
+            expect(config["objective"]["name"] == "masked_diffusion",
+                   "doc_mask with causal: false needs the masked_diffusion objective")
+            expect(mesh.get("cp", 1) == 1,
+                   "doc_mask with causal: false does not support context parallel")
     ranks = math.prod(mesh.values())
     expect(ranks == world_size,
            f"mesh {config['mesh']} needs {ranks} ranks, but {world_size} were launched")
@@ -824,7 +854,8 @@ def derive(config: dict) -> dict:
     ckpt = config["checkpointing"]
     out["checkpoint_dir"] = checkpoint_dir(config)
     out["checkpoints_in_run"] = total_steps // ckpt["save_steps"]
-    out["stop_check_every"] = ckpt["stop_check_every"] or config["log_every"]
+    out["stop_check_every"] = ckpt["stop_check_every"] or (
+        f"by wall time, every {ckpt['stop_check_seconds']} s" if ckpt["stop_check_seconds"] else config["log_every"])
     replay = data["replay"]
     if replay:
         out["replay_epochs"] = round(tokens_per_step * total_steps / replay["tokens"], 3)

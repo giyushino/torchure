@@ -8,7 +8,7 @@ and with the caption blanked (as `cond_drop` did in training), and follows
 v_uncond + scale * (v_cond - v_uncond). scale 1 is plain conditional sampling.
 
     uv run -m torchure.inference.image_generate \
-        --config configs/qwen3_dit_coco.json --step 50000 \
+        --config configs/examples/qwen3_dit_coco.json --step 50000 \
         --prompt "a dog on a beach" --out samples.png
 """
 

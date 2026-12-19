@@ -266,11 +266,10 @@ loader for `whole_conversations`.
 The token budget counts all tokens of the rendered conversations, not only
 the supervised ones.
 
-`config.py` still rejects both uses (`"data.replay requires one plain text
-source"`, `"token-budget evaluation requires plain text"`); until those two
-checks are relaxed to refuse only `image_field` (and `whole_conversations`),
-the path is reachable through `build_dataloader` / `cached_eval` only, which
-is how `test_chat_replay` in `tests/data_sources.py` exercises it.
+`config.py` refuses only `image_field` and `whole_conversations` for both
+uses (relaxed at integration). `test_chat_replay` in `tests/data_sources.py`
+exercises the loader path; no training run has used a conversation source
+with replay or a token budget yet.
 
 ## Train / eval overlap
 

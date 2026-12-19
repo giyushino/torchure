@@ -29,7 +29,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from compression import zstd
+try:
+    from compression import zstd  # stdlib from python 3.14
+except ImportError:
+    from backports import zstd  # same api, pypi backports.zstd
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 

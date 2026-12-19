@@ -75,9 +75,9 @@ trainer, loader or checkpointing.
 | TP across nodes | - | **never** | [TP_H100.md](../notes/TP_H100.md) |
 | FSDP x EP | `tests/expert_parallel.py`, `tests/trainer.py` | measured, 4x H100 NVL, Kimi 4B | [KIMI_MOE_H100.md](../notes/KIMI_MOE_H100.md) |
 | TP (vocab only) x EP, with or without FSDP | `tests/trainer.py` | **never** | - |
-| CP with dp > 1 (DDP x CP, FSDP x CP) | `tests/context_parallel.py`, `tests/trainer.py` | **never**. `configs/qwen3_dense_climbmix_cp_h100.json` (FSDP 2 x CP 2, seq 16384) has not been run | [CHANGES.md](../notes/CHANGES.md), [H100_TRAINING_LOG.md](../notes/H100_TRAINING_LOG.md) |
+| CP with dp > 1 (DDP x CP, FSDP x CP) | `tests/context_parallel.py`, `tests/trainer.py` | **never**. `configs/examples/qwen3_dense_climbmix_cp_h100.json` (FSDP 2 x CP 2, seq 16384) has not been run | [CHANGES.md](../notes/CHANGES.md), [H100_TRAINING_LOG.md](../notes/H100_TRAINING_LOG.md) |
 | CP x TP, FSDP x CP x TP (the 8-rank "golden" layout) | `tests/context_parallel.py`, `tests/trainer.py` | **never** | same |
-| PP with dp > 1 (PP x DDP, PP x FSDP) | `tests/pipeline_parallel.py`, `tests/trainer.py` | **never**. `configs/qwen3_dense_climbmix_pp_h100.json` (PP 2 x DDP 2) has not been run | [CHANGES.md](../notes/CHANGES.md) |
+| PP with dp > 1 (PP x DDP, PP x FSDP) | `tests/pipeline_parallel.py`, `tests/trainer.py` | **never**. `configs/examples/qwen3_dense_climbmix_pp_h100.json` (PP 2 x DDP 2) has not been run | [CHANGES.md](../notes/CHANGES.md) |
 | PP x TP, PP x CP, PP x FSDP, PP x FSDP x CP x TP (16 ranks) | `tests/pipeline_parallel.py` (gradient by gradient; its scenario list at `a18e5e7` includes these, although CHANGES round 4 and ROADMAP_2027 section 4 still say only the trainer covers them), `tests/trainer.py` | **never** | [CHANGES.md](../notes/CHANGES.md) (round 4) |
 | Document masking under CP or PP | `tests/context_parallel.py`, `tests/trainer.py` | the FlexAttention kernel with document and window masks passed `tests/flex_cp.py` on 2x H100; no trainer run recorded | [H100_TRAINING_LOG.md](../notes/H100_TRAINING_LOG.md) |
 

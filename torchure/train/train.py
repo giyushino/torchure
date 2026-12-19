@@ -4,17 +4,17 @@ world_size just differs.
 
 single gpu (the env setdefaults below stand in for what torchrun would set):
 
-    uv run -m torchure.train.train --config configs/qwen3_dense_climbmix.json
+    uv run -m torchure.train.train --config configs/examples/qwen3_dense_climbmix.json
 
 multi gpu:
 
     uv run torchrun --nproc-per-node 8 -m torchure.train.train \
-        --config configs/qwen3_dense_climbmix_ddp.json
+        --config configs/examples/qwen3_dense_climbmix_ddp.json
 
 benchmark mode (fixed step count, no checkpointing, prints tokens/sec, peak
 memory and the steady-state tokens/sec past --warmup-steps):
 
-    uv run -m torchure.train.train --config configs/qwen3_dense_climbmix.json --steps 20
+    uv run -m torchure.train.train --config configs/examples/qwen3_dense_climbmix.json --steps 20
 
 preflight (nothing trained or written; train/preflight.py), under the same
 launcher and rank count as the run:

@@ -107,9 +107,9 @@ Requirements and limits:
 - A conversation needs at least one assistant message.
 - The built-in formatter handles text system / user / assistant messages.
   Tool calls and tool results need a `chat_template`.
-- Conversation sources use the streaming loader. `data.replay` and
-  token-budgeted evaluation (`eval.tokens`) are plain text only
-  (`torchure/config.py:337-338`, `torchure/config.py:357-360`).
+- `data.replay` and token-budgeted evaluation (`eval.tokens`) accept
+  conversation sources, except with `whole_conversations` (see
+  `docs/data.md`). Loader-tested only; no training run has used them.
 
 Source options:
 
@@ -132,18 +132,18 @@ by the true global count of supervised tokens, not by row length
 
 ## The two example configs
 
-`configs/qwen3_sft.json` expects your own `data/sft/train.jsonl` and
+`configs/experiments/qwen3_sft.json` expects your own `data/sft/train.jsonl` and
 `data/sft/validation.jsonl`. It initializes from a pinned Qwen3-0.6B
 revision, sets `ffn_dim: 3072`, enables `doc_mask` (so packed conversations
 do not attend to each other), and uses `resume: "auto"`.
 
-`configs/qwen3_sft_dolci.json` streams Dolci from the Hub with
+`configs/experiments/qwen3_sft_dolci.json` streams Dolci from the Hub with
 `format: "dolci"`, `chat_template: "tokenizer"`, `whole_conversations` and
 `skip_invalid`. Its training `files` glob excludes files 00003 and 00013,
 which are the evaluation source.
 
 ```bash
-uv run -m torchure.train.train --config configs/qwen3_sft.json
+uv run -m torchure.train.train --config configs/experiments/qwen3_sft.json
 ```
 
 ## Export and downstream evaluation
@@ -152,7 +152,7 @@ Export a causal Qwen3 checkpoint as a portable Hugging Face directory:
 
 ```bash
 uv sync --extra export
-uv run --extra export -m torchure.inference.export --config configs/qwen3_sft.json \
+uv run --extra export -m torchure.inference.export --config configs/experiments/qwen3_sft.json \
     --step 1000 --format hf --out exported/qwen3_sft
 ```
 

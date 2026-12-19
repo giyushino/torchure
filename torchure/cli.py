@@ -1,8 +1,8 @@
 """
 the `torchure` command: one name in front of the module entrypoints.
 
-    torchure train --config configs/qwen3_dense_climbmix.json
-    torchure eval --config configs/qwen3_dense_climbmix_ddp.json --step 42000
+    torchure train --config configs/examples/qwen3_dense_climbmix.json
+    torchure eval --config configs/examples/qwen3_dense_climbmix_ddp.json --step 42000
     torchure export --config ... --step 42000 --out weights.pt
 
 each subcommand hands the rest of the command line, untouched, to the module

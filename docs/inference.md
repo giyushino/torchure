@@ -15,14 +15,14 @@ unsharded weights, no request queue.
 
 ```bash
 # text continuation, interactive (a base LM has no chat template)
-uv run -m torchure.inference.chat --config configs/qwen3_dense_climbmix_ddp.json --step 42000
+uv run -m torchure.inference.chat --config configs/examples/qwen3_dense_climbmix_ddp.json --step 42000
 
 # an SFT checkpoint: chat mode is picked from the config
-uv run --extra sft -m torchure.inference.chat --config configs/qwen3_sft.json --step 1000 \
+uv run --extra sft -m torchure.inference.chat --config configs/experiments/qwen3_sft.json --step 1000 \
     --kv-cache --top-p 0.9 --system "You are terse."
 
 # a file of prompts, in batches, greedy, results as json lines
-uv run -m torchure.inference.chat --config configs/qwen3_sft.json --step 1000 \
+uv run -m torchure.inference.chat --config configs/experiments/qwen3_sft.json --step 1000 \
     --prompts prompts.jsonl --batch-size 16 --temperature 0 --out replies.jsonl
 ```
 
@@ -82,7 +82,7 @@ From python:
 from torchure.inference.chat import ChatFormat, generate, generate_ids, reply
 from torchure.inference.common import load_config, load_model_and_tokenizer
 
-config = load_config("configs/qwen3_sft.json")
+config = load_config("configs/experiments/qwen3_sft.json")
 model, tokenizer = load_model_and_tokenizer(config, 1000, "cuda")
 chat = ChatFormat.from_config(config, tokenizer)
 reply(model, chat, [{"role": "user", "content": "hi"}], 200, kv_cache=True)      # one str
@@ -166,7 +166,7 @@ is an error) and loads each rank's shard under fsdp / tp / pp:
 }
 ```
 
-(`configs/llama3_1b_climbmix.json` has the 3.2 1B shape but the Qwen
+(`configs/examples/llama3_1b_climbmix.json` has the 3.2 1B shape but the Qwen
 tokenizer's vocabulary; the real weights need Llama's 128256.)
 
 ### Checking an import
@@ -186,7 +186,7 @@ HF_TOKEN=... uv run --extra hf tests/hf_import.py --repo hf://meta-llama/Llama-3
 
 ```bash
 uv run --extra export -m torchure.inference.export \
-    --config configs/llama3_1b_climbmix.json --step 10000 --format hf --out exports/llama3_1b
+    --config configs/examples/llama3_1b_climbmix.json --step 10000 --format hf --out exports/llama3_1b
 ```
 
 Causal `qwen3_dense` exports as `Qwen3ForCausalLM`, `llama3` as

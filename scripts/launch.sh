@@ -2,7 +2,7 @@
 # single-node launcher: one rank per gpu, the rank count read from the
 # config's mesh.
 #
-#   scripts/launch.sh configs/qwen3_dense_climbmix_ddp_h100.json
+#   scripts/launch.sh configs/experiments/qwen3_dense_climbmix_ddp_h100.json
 #   GPUS=2,3 scripts/launch.sh my_2gpu.json --stop-after 2000
 #   scripts/launch.sh my.json --steps 60 --warmup-steps 20     # benchmark mode
 #   GPUS= scripts/launch.sh tiny_cpu.json                      # cpu / gloo

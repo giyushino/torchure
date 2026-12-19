@@ -19,7 +19,10 @@ import itertools
 import json
 import os
 import tempfile
-from compression import zstd
+try:
+    from compression import zstd  # stdlib from python 3.14
+except ImportError:
+    from backports import zstd  # same api, pypi backports.zstd
 from dataclasses import asdict, replace
 from pathlib import Path
 

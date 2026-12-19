@@ -83,7 +83,7 @@ every engine, every benchmark and the HF import / export target it.
 `models/llama3/llama3.py`, 181 lines, on `dense.py`. No q/k norm, RoPE base
 5e5, optionally untied head (`tie_embeddings`, default false).
 
-- **Trained:** nothing on GPUs on record. `configs/llama3_1b_climbmix.json`
+- **Trained:** nothing on GPUs on record. `configs/examples/llama3_1b_climbmix.json`
   exists; ROADMAP.md says "cpu-tested only, no pretrained weights" (HF
   import is Qwen3-only).
 - **Tests:** `models`, `trainer` (FSDP x TP, PP x CP + doc mask),
@@ -208,7 +208,7 @@ Things to know before a run:
 - **A checkpoint trained at fixed depth** loads into a random-depth config
   (the missing `loop_step` starts at 0), except across a change of pipeline
   stage count, where the checkpointer asserts every key is in some part.
-- `configs/looped_qwen3_random_depth.json` is an example (Poisson-lognormal
+- `configs/experiments/looped_qwen3_random_depth.json` is an example (Poisson-lognormal
   around 6 loops, 1..12, backprop through 4, additive injection). It
   validates; it has not been trained.
 
@@ -249,7 +249,7 @@ labels on the caption and eos only.
   DDP, with or without PP. Under FSDP a rank holds shards and the load
   refuses; that path belongs to `init_from.hf`, which has no VLM importer.
   The real `google/siglip-base-patch16-224` has not been loaded (no network
-  where this was written); `configs/qwen3_vl_coco_pretrained.json` is
+  where this was written); `configs/experiments/qwen3_vl_coco_pretrained.json` is
   written, validated, not run.
 - **Does it use the image?** `objectives/image_control.py`:
   `image_control(model, objective, batches)` returns the caption loss with

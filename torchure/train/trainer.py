@@ -137,12 +137,14 @@ class Trainer:
             assert self.model.supports_doc_mask, (
                 f"doc_mask: model {self.config['model']['name']!r} doesn't support document masking"
             )
-            # layers.doc_mask is causal, and finds documents by eos in the
-            # (possibly noised) input ids
-            assert getattr(self.model, "causal", True), (
-                "doc_mask is causal-only; it can't be combined with causal: false"
-            )
-            if self.parallel.cp is not None:
+            if not getattr(self.model, "causal", True):
+                # layers.doc_mask is causal, and finds documents by eos in the
+                # (possibly noised) input ids: the objective masks instead,
+                # by the documents of the clean batch (set below)
+                assert self.parallel.cp is None, (
+                    "doc_mask with causal: false doesn't support context parallel"
+                )
+            elif self.parallel.cp is not None:
                 # a cp rank sees only its tokens of a row: the ring masks by
                 # document instead, and the model's own doc mask stays off
                 self.parallel.cp.doc_eos = self.eos_id
@@ -155,6 +157,12 @@ class Trainer:
 
         obj_cfg = self.config["objective"]
         self.objective = build_objective(obj_cfg["name"], obj_cfg["config"])
+        if self.config["doc_mask"] and not getattr(self.model, "causal", True):
+            assert hasattr(self.objective, "doc_eos_id"), (
+                f"doc_mask with causal: false needs an objective that masks by document; "
+                f"{obj_cfg['name']!r} doesn't"
+            )
+            self.objective.doc_eos_id = self.eos_id
         # the fused loss reads the head weight directly, bypassing tp's hooks
         self.objective.tp = self.parallel.tp
         # under cp the objective keeps this rank's tokens of each row
@@ -763,11 +771,9 @@ class Trainer:
         replay = isinstance(self.dataloader, ReplayLoader)
         if self.resume_dataloader and replay != (state.get("replay") is not None):
             raise ValueError("switching replay mode requires checkpointing.resume_dataloader=false")
-        assert replay or saved_dp == self.dp_size or not self.resume_dataloader, (
-            f"resume onto a different number of data ranks (checkpoint mesh {saved_mesh}: "
-            f"{saved_dp}, config {self.config['mesh']}: {self.dp_size}) can't restore the "
-            "per-rank dataloader state; set checkpointing.resume_dataloader to false to reshuffle"
-        )
+        # a different number of data ranks: the streaming loader deals what
+        # the old ranks had not consumed to the new ones (dataloader/remesh.py)
+        remesh = not replay and self.resume_dataloader and saved_dp != self.dp_size
         # each pipeline stage saved its own files; with a different stage
         # count now, every tensor is looked up across all of them
         parts = self.checkpointer.parts_for(step, self.parallel.pp_size)
@@ -778,6 +784,13 @@ class Trainer:
         dp_rank = self.mesh.coordinate("dp")
         if self.resume_dataloader and replay:
             self.dataloader.load_state_dict(state["replay"])
+        elif remesh:
+            # every old rank's loader state. their held batches are not
+            # restored: load_states hands those rows out again
+            self.dataloader.load_states([
+                self.checkpointer._load(step, f"dataloader_dp{r}.pt", weights_only=False)
+                for r in range(saved_dp)
+            ], held=self.checkpointer.load_prefetcher(step, 0) is not None)
         elif self.resume_dataloader:
             # None in older checkpoints: they resume one batch ahead
             held = self.checkpointer.load_prefetcher(step, dp_rank)

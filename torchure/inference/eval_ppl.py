@@ -13,7 +13,7 @@ seeded), so the number printed is an upper bound on the perplexity, not
 comparable with an AR model's.
 
     uv run -m torchure.inference.eval_ppl \
-        --config configs/qwen3_dense_climbmix_ddp.json --step 42000
+        --config configs/examples/qwen3_dense_climbmix_ddp.json --step 42000
 """
 import argparse
 import math

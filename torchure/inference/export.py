@@ -7,7 +7,7 @@ resume uses) into a single `torch.save`d state_dict that loads anywhere with
 `model.load_state_dict(torch.load(path))`.
 
     uv run -m torchure.inference.export \
-        --config configs/qwen3_dense_climbmix_fsdp_h100.json --step 42000 \
+        --config configs/examples/qwen3_dense_climbmix_fsdp_h100.json --step 42000 \
         --out qwen3_0.6b_step42000.pt
 
 single process, cpu; needs enough host memory for the full weights.

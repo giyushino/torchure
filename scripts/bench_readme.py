@@ -55,8 +55,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "scripts")]
 # dense bf16 peak per gpu, TFLOP/s, as the README uses them
 PEAK_TFLOPS = {"H100 NVL": 835.0, "H100 SXM": 989.0}
 
-SMALL = "configs/qwen3_dense_climbmix.json"         # 0.6B: 574,029,824 params
-LARGE = "configs/qwen3_4b_dense_climbmix_ddp.json"  # 4B: 4,022,468,096 params
+SMALL = "configs/examples/qwen3_dense_climbmix.json"         # 0.6B: 574,029,824 params
+LARGE = "configs/experiments/qwen3_4b_dense_climbmix_ddp.json"  # 4B: 4,022,468,096 params
 
 
 def cell(label, base, layout, micro, gpus, *, global_batch=None, bf16_reduce=False,

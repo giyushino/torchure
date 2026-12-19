@@ -1,5 +1,5 @@
 {
-  "base": "qwen3_vl_coco.json",
+  "base": "../examples/qwen3_vl_coco.json",
   "model": {
     "config": {
       "ffn_dim": 3072,

@@ -14,10 +14,10 @@ run as one batch (generate_ids): identical to one at a time under greedy
 decoding. pass --kv-cache for incremental decoding on causal Qwen3 and Llama3.
 
     uv run -m torchure.inference.chat \
-        --config configs/qwen3_dense_climbmix_ddp.json --step 42000
-    uv run -m torchure.inference.chat --config configs/qwen3_sft.json --step 1000 \
+        --config configs/examples/qwen3_dense_climbmix_ddp.json --step 42000
+    uv run -m torchure.inference.chat --config configs/experiments/qwen3_sft.json --step 1000 \
         --kv-cache --top-p 0.9 --system "You are terse."
-    uv run -m torchure.inference.chat --config configs/qwen3_sft.json --step 1000 \
+    uv run -m torchure.inference.chat --config configs/experiments/qwen3_sft.json --step 1000 \
         --prompts prompts.jsonl --batch-size 16 --temperature 0 --out replies.jsonl
 
 docs/inference.md has the details.

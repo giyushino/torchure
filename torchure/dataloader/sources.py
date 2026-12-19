@@ -466,7 +466,10 @@ class CompressedJsonlSource(RawSource):
         path = self.files[block.file]
         data = self.reader.read(path)
         if path.endswith(".zst"):
-            from compression import zstd  # stdlib, python 3.14
+            try:
+                from compression import zstd  # stdlib, python 3.14
+            except ImportError:
+                from backports import zstd
             data = zstd.decompress(data)
         else:
             data = gzip.decompress(data)

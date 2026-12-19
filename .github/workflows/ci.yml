@@ -149,7 +149,7 @@ jobs:
         run: uv run --no-sync tests/observability.py
       # the hard-kill case needs a change in dataloader/mixture.py (docs/observability.md)
       - name: "data workers under a job-wide SIGTERM: ranks exit, no orphan processes (gloo, 2 ranks x 2 workers)"
-        run: uv run --no-sync tests/data_workers_sigterm.py --skip-hard-kill
+        run: uv run --no-sync tests/data_workers_sigterm.py
 
   test-trainer:
     runs-on: ubuntu-latest

@@ -90,7 +90,7 @@ Installing the package puts a `torchure` program in the environment:
 
 ```bash
 torchure --help
-torchure train --config configs/qwen3_dense_climbmix.json
+torchure train --config configs/examples/qwen3_dense_climbmix.json
 torchure eval --config <config> --step <step>
 torchure chat --config <config> --step <step>
 torchure export --config <config> --step <step> --out weights.pt
@@ -121,9 +121,9 @@ With more than one GPU, torchrun starts the ranks. It takes a module or a
 program:
 
 ```bash
-torchrun --nproc-per-node 8 -m torchure.cli train --config configs/qwen3_dense_climbmix_ddp.json
-torchrun --nproc-per-node 8 --no-python torchure train --config configs/qwen3_dense_climbmix_ddp.json
-torchrun --nproc-per-node 8 -m torchure.train.train --config configs/qwen3_dense_climbmix_ddp.json   # as before
+torchrun --nproc-per-node 8 -m torchure.cli train --config configs/examples/qwen3_dense_climbmix_ddp.json
+torchrun --nproc-per-node 8 --no-python torchure train --config configs/examples/qwen3_dense_climbmix_ddp.json
+torchrun --nproc-per-node 8 -m torchure.train.train --config configs/examples/qwen3_dense_climbmix_ddp.json   # as before
 ```
 
 ## What was tested

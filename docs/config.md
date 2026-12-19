@@ -152,7 +152,8 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `checkpointing.async_save` | bool | `true` | Write checkpoints on a background thread. |
 | `checkpointing.keep_last_n` | int or null | `null` | Complete checkpoints to keep; null keeps all. |
 | `checkpointing.dir` | string or null | `null` | Root directory for runs; null = `<repo>/checkpoints`. |
-| `checkpointing.stop_check_every` | int or null | `null` | Steps between checks for a SIGTERM; null = `log_every`. |
+| `checkpointing.stop_check_every` | int or null | `null` | Steps between stop checks (SIGTERM, non-finite loss); null = by wall time, see `stop_check_seconds`. |
+| `checkpointing.stop_check_seconds` | number or null | `10.0` | Seconds of wall time between stop checks when `stop_check_every` is null; null = log points only. |
 
 ### eval
 
@@ -162,7 +163,7 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `eval.batches` | int | `8` | Microbatches per data rank per evaluation, when no token budget is set. |
 | `eval.source` | string, object or null | `null` | One held-out source, reported as `eval/loss` (same forms as `data.source`). |
 | `eval.sources` | object | `{}` | Name -> held-out source, each reported as `eval/<name>/loss`. An entry may add `tokens`, `seed` and `block_mb` (see [sources](#source-objects)). Not together with `eval.source`. |
-| `eval.tokens` | int or null | `null` | Fixed global token budget per evaluation source (plain text only), instead of `eval.batches`. |
+| `eval.tokens` | int or null | `null` | Fixed global token budget per evaluation source (text or conversations; no images), instead of `eval.batches`. |
 | `eval.seed` | int | `1337` | Seed that picks the token-budget evaluation subset. |
 
 ### wandb
@@ -172,6 +173,21 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `wandb.enabled` | bool | `false` | Log to wandb from rank 0. |
 | `wandb.project` | string | `"torchure"` | wandb project. |
 | `wandb.entity` | string or null | `null` | wandb entity. |
+
+### perf
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `perf.peak_tflops` | number or null | `null` | Dense bf16 peak of one device in TFLOP/s, for the logged MFU; null = no MFU. |
+| `perf.profile_sync` | bool | `false` | CUDA synchronize at every phase boundary: exact phase times, slower. |
+
+### monitor
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `monitor.spike_factor` | number or null | `1.5` | Flag a log window whose loss exceeds this factor times the running mean; null = off. Logs only. |
+| `monitor.spike_ema` | number | `0.9` | Decay of the running mean of window losses. |
+| `monitor.spike_warmup` | int | `5` | Log windows before spike flagging starts. |
 
 ## mesh
 
@@ -354,6 +370,14 @@ The options are the constructor arguments of the class `model.name` selects; a n
 | `ffn_dim` | `int \| None` | `null` | Hidden width of the MLP; null (where allowed) = 8/3 x `emb_dim` rounded up to a multiple of 256. |
 | `norm_eps` | `float` | `1e-06` | Epsilon of the norms. |
 | `causal` | `bool` | `true` | Causal attention; false = bidirectional (for the masked-diffusion objective). |
+| `loop_dist` | `str \| None` | `null` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `loop_min` | `int \| None` | `null` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `loop_max` | `int \| None` | `null` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `loop_sigma` | `float` | `0.5` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `loop_seed` | `int` | `0` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `grad_loops` | `int \| None` | `null` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `injection` | `str` | `"none"` | See `torchure.models.looped.looped.LoopedQwen3`. |
+| `state_init_std` | `float` | `0.0` | See `torchure.models.looped.looped.LoopedQwen3`. |
 
 ### model.name: `qwen3_vl`
 
@@ -370,6 +394,8 @@ The options are the constructor arguments of the class `model.name` selects; a n
 | `pixel_shuffle` | `int` | `1` | Merge r x r neighbouring patches into one image token. |
 | `ffn_dim` | `int \| None` | `null` | Hidden width of the MLP; null (where allowed) = 8/3 x `emb_dim` rounded up to a multiple of 256. |
 | `norm_eps` | `float` | `1e-06` | Epsilon of the norms. |
+| `vision_weights` | `str \| None` | `null` | See `torchure.models.vlm.vlm.Qwen3VL`. |
+| `text_weights` | `str \| None` | `null` | See `torchure.models.vlm.vlm.Qwen3VL`. |
 
 `model.config.vision`:
 
@@ -409,6 +435,7 @@ The options are the constructor arguments of the class `model.name` selects; a n
 | `ignore_index` | `int` | `-100` | Label id left out of the loss. |
 | `fused_linear_ce` | `bool` | `true` | Compute the head and the cross entropy in one chunked kernel, without materializing the logits. |
 | `ce_chunk_size` | `int` | `4096` | Tokens per chunk of the fused loss. |
+| `shuffle_images` | `bool` | `false` | See `torchure.objectives.autoregressive.ARObjective`. |
 
 ### objective.name: `masked_diffusion`
 
@@ -419,6 +446,9 @@ The options are the constructor arguments of the class `model.name` selects; a n
 | `eps` | `float` | `0.001` | Lowest noise level: t ~ U(eps, 1). |
 | `fused_linear_ce` | `bool` | `true` | Compute the head and the cross entropy in one chunked kernel, without materializing the logits. |
 | `ce_chunk_size` | `int` | `4096` | Tokens per chunk of the fused loss. |
+| `eval_samples` | `int` | `1` | See `torchure.objectives.masked_diffusion.MaskedDiffusionObjective`. |
+| `eval_sampling` | `str` | `"count"` | See `torchure.objectives.masked_diffusion.MaskedDiffusionObjective`. |
+| `doc_eos_id` | `int \| None` | `null` | See `torchure.objectives.masked_diffusion.MaskedDiffusionObjective`. |
 
 ### objective.name: `flow_matching`
 
@@ -525,7 +555,7 @@ Other combinations:
   is reserved for the replay split.
 - `init_from.checkpoint` and `init_from.hf` exclude each other;
   `init_from.step` needs `init_from.checkpoint`; `init_from.hf` needs a model
-  with an HF importer (`qwen3_dense`).
+  with an HF importer (`qwen3_dense`, `llama3`).
 
 ### What each model supports
 

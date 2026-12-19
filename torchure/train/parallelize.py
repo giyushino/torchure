@@ -161,7 +161,7 @@ class ParallelContext:
                 self.mesh,
                 # one unit per block, same granularity as _compile (an
                 # Identity is a block another pipeline stage holds)
-                units=[block for block in model.blocks if not isinstance(block, nn.Identity)],
+                units=self._units(model),
                 shard_dim="dp_shard",
                 # hsdp: reduce-scatter on dp_shard, then all_reduce on dp_replicate
                 replicate_dim=replicate_dim if self.mesh.size(replicate_dim) > 1 else None,
@@ -176,6 +176,17 @@ class ParallelContext:
             raise ValueError(
                 f"unknown parallelism {self.parallelism!r}; expected 'ddp' or 'fsdp'"
             )
+
+    @staticmethod
+    def _units(model: nn.Module) -> list[nn.Module]:
+        """
+        the modules fsdp gathers together and compile traces: the model's
+        blocks, or what its `fsdp_units()` lists (a vlm's vision layers come
+        before its decoder blocks). an Identity is one another pipeline
+        stage holds.
+        """
+        units = model.fsdp_units() if hasattr(model, "fsdp_units") else model.blocks
+        return [unit for unit in units if not isinstance(unit, nn.Identity)]
 
     def _expert_axis(self, dense: str, expert: str):
         """
@@ -286,10 +297,8 @@ class ParallelContext:
         mode = self.config["compile_mode"]
         # `forward`, not the module: module.compile() would also trace fsdp's
         # hooks, which must stay eager
-        for block in model.blocks:
-            # an Identity is a layer another pipeline stage holds
-            if not isinstance(block, nn.Identity):
-                block.forward = torch.compile(block.forward, mode=mode)
+        for block in self._units(model):
+            block.forward = torch.compile(block.forward, mode=mode)
         # a fused kernel for the norm's bf16 input x fp32 weight
         if not isinstance(model.norm, nn.Identity):
             model.norm.compile(mode=mode)

@@ -92,7 +92,7 @@ where a resumed launch continues the same W&B run.
 
 ```bash
 CUDA_VISIBLE_DEVICES=2,3 uv run torchrun --standalone --nproc-per-node 2 \
-    -m torchure.train.train --config configs/qwen3_dense_reference_2xh100.json \
+    -m torchure.train.train --config configs/experiments/qwen3_dense_reference_2xh100.json \
     --stop-after 400
 ```
 

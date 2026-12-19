@@ -18,7 +18,7 @@ The number of ranks must equal the product of the config's `mesh` sizes;
 count is never typed twice:
 
 ```bash
-scripts/launch.sh configs/qwen3_dense_climbmix_ddp_h100.json      # 4 ranks, GPUs 0-3
+scripts/launch.sh configs/experiments/qwen3_dense_climbmix_ddp_h100.json      # 4 ranks, GPUs 0-3
 GPUS=2,3 scripts/launch.sh my_2gpu.json --stop-after 2000         # choose the GPUs
 DRY_RUN=1 scripts/launch.sh my.json                               # print the command only
 GPUS= scripts/launch.sh tiny.json                                 # CPU, gloo, fp32
@@ -131,24 +131,27 @@ checkpoints at 5, 10 and the final step 12, with step numbering continuing.
 
 Model and optimizer state reshard onto any mesh: DDP to FSDP, adding `tp`
 or `cp`, a different number of pipeline stages (`trainer.py:508-530`). The
-dataloader state is one file per data rank, so the number of data ranks
-(`dp x dp_replicate x dp_shard x ep`) must stay the same, or the launch
-fails with an assertion that says so (`trainer.py:513-524`).
+dataloader state is one file per data rank. When the number of data ranks
+(`dp x dp_replicate x dp_shard x ep`) changes, the streaming loader deals
+the rows the old ranks had not consumed to the new ranks
+(`torchure/dataloader/remesh.py`, `docs/data.md`): every row of an
+in-progress epoch is still read exactly once, in a new order. States it
+cannot remesh (checkpoints from before this existed, changed geometry) are
+refused with a `ValueError`.
 
-To change the number of data ranks, set `checkpointing.resume_dataloader:
-false`. The loader is then reseeded with `seed + step`: a fresh order, not
-the run's own order again, but it can repeat documents the run has already
-seen (`trainer.py:545-548`; a mesh-independent position is open work,
-`notes/ROADMAP.md`). Runs on a `data.replay` loader are exempt: their
-position is not per rank.
+With `checkpointing.resume_dataloader: false` the loader is instead reseeded
+with `seed + step`: a fresh order that can repeat documents the run has
+already seen. Runs on a `data.replay` loader keep a global position and
+resume exactly on any number of data ranks.
 
 Related switches: `resume_scheduler: false` to continue under a different
 schedule (a different scheduler class is refused otherwise,
 `trainer.py:502-508`); `--flex-cp` is a launch flag, not saved, so repeat it.
 
 Verified on CPU from a `dp: 2` checkpoint: `dp_shard: 2, tp: 2` (FSDP)
-resumed with the loader state; `dp: 4` failed with the assertion; `dp: 4`
-with `resume_dataloader: false` resumed.
+resumed with the loader state; `dp: 4` with `resume_dataloader: false`
+resumed. (That check predates the remesh path above, when `dp: 4` with
+loader state was refused.)
 
 ## Preemption: the SIGTERM contract
 

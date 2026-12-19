@@ -77,14 +77,14 @@ Train a 0.6B Qwen3 on one GPU. Data streams from the Hub, so there's
 nothing to download first:
 
 ```bash
-uv run -m torchure.train.train --config configs/qwen3_dense_climbmix.json
+uv run -m torchure.train.train --config configs/examples/qwen3_dense_climbmix.json
 ```
 
 Same model, 8 GPUs, data parallel:
 
 ```bash
 uv run torchrun --nproc-per-node 8 -m torchure.train.train \
-    --config configs/qwen3_dense_climbmix_ddp.json
+    --config configs/examples/qwen3_dense_climbmix_ddp.json
 ```
 
 Add `--steps 20` to either command for a quick benchmark: it runs 20 steps,

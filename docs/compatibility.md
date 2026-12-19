@@ -168,10 +168,11 @@ note is printed and the new schedule applies from that step,
 `mixture.py:625-629`), adding a source (it starts fresh) and removing one
 (`mixture.py:634-640`).
 
-The files are per data rank, so a different number of data ranks cannot
-restore them: resume refuses unless `checkpointing.resume_dataloader` is
-false, which reseeds the shuffle and can repeat data (`trainer.py:512-524`,
-`544-548`). Other axes may change freely.
+The files are per data rank. On a different number of data ranks the
+streaming loader redistributes the unconsumed rows (`dataloader/remesh.py`,
+`docs/data.md`); checkpoints written before that existed are refused unless
+`checkpointing.resume_dataloader` is false, which reseeds the shuffle and
+can repeat data. Other axes may change freely.
 
 ### Replay loader
 
