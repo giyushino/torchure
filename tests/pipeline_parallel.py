@@ -122,6 +122,12 @@ class Scenario:
     sp: bool = False
     # fsdp: reshard_after_forward off (units stay gathered from forward to backward)
     keep: bool = False
+    # tp: sequence parallel shards the batch dim instead of the sequence, and
+    # the comm/compute overlap mode (parallelism/tp_overlap.py)
+    batch_sp: bool = False
+    overlap: str = "none"
+    # cp: "zigzag" | "contiguous"; None = the engine's default
+    layout: str | None = None
 
     @property
     def world(self) -> int:
@@ -134,8 +140,10 @@ class Scenario:
             f" x tp={self.tp}" if self.tp > 1 else ""
         )
         opts = "".join(f" + {o}" for o, on in (
-            ("vocab", self.vocab), ("sp", self.sp), ("keep gathered", self.keep),
-            ("doc mask", self.doc),
+            ("vocab", self.vocab), ("sp", self.sp), ("batch sp", self.batch_sp),
+            (f"overlap={self.overlap}", self.overlap != "none"),
+            (f"{self.layout} cp", self.layout is not None),
+            ("keep gathered", self.keep), ("doc mask", self.doc),
         ) if on)
         model = "" if self.model == "qwen3" else f"{self.model} "
         return f"{model}{self.schedule} pp={self.pp} m={self.m}{mesh}{opts}"
@@ -197,6 +205,20 @@ SCENARIOS = [
     Scenario(2, "1f1b", dp=2, fsdp=True, tp=2, vocab=True, sp=True),
     Scenario(2, "gpipe", dp=2, fsdp=True, cp=2),
     Scenario(2, "1f1b", cp=2, tp=2, vocab=True, sp=True),
+    # the options the trainer can turn on under pp that change what crosses
+    # the wire or when a collective runs: sp along the batch (the wire is
+    # sharded along dim 0), the fused overlap ops (ring p2p on the tp group
+    # between the pipeline's own p2p, and under fsdp between its prefetch
+    # gathers), a contiguous cp split, kept-gathered units with cp or tp
+    Scenario(2, "1f1b", tp=2, vocab=True, sp=True, batch_sp=True),
+    Scenario(2, "gpipe", tp=2, sp=True, batch_sp=True, overlap="backward"),
+    Scenario(2, "1f1b", tp=2, vocab=True, sp=True, overlap="collective_matmul"),
+    Scenario(2, "1f1b", dp=2, fsdp=True, tp=2, vocab=True, sp=True, overlap="collective_matmul"),
+    Scenario(2, "1f1b", dp=2, fsdp=True, tp=2, sp=True, batch_sp=True, keep=True),
+    Scenario(2, "1f1b", cp=2, layout="contiguous"),
+    # (m=3, not 2: with dp=2 and m=2 this data's third training step has a
+    # grad norm of 17, where rounding alone moves the norm by 1e-3 relative)
+    Scenario(3, "1f1b", m=3, dp=2, fsdp=True, cp=2, keep=True),
     # the whole mesh, 16 ranks
     Scenario(2, "1f1b", dp=2, fsdp=True, cp=2, tp=2, vocab=True, sp=True, doc=True),
 ]
@@ -298,10 +320,15 @@ class Run:
                 role: [m for m in modules if not isinstance(m, nn.Identity)]
                 for role, modules in plan.items()
             }
-            self.tp = TP(mesh, **plan, sequence_parallel=sc.sp)
+            self.tp = TP(
+                mesh, **plan, sequence_parallel=sc.sp, seq_dim=0 if sc.batch_sp else 1,
+                overlap=sc.overlap,
+            )
         self.cp = None
         if sc.cp > 1:
-            self.cp = CP(mesh, **self.model.cp_plan(), doc_eos=EOS if sc.doc else None)
+            self.cp = CP(
+                mesh, **self.model.cp_plan(), doc_eos=EOS if sc.doc else None, layout=sc.layout,
+            )
             # a cp rank sees part of a row: the ring masks by document instead
             self.model.doc_mask_eos = None
         # cp ranks are data parallel over tokens: grads sync over them too
@@ -321,7 +348,10 @@ class Run:
         batch, seq = batch_seq
         seq //= self.sc.cp
         if self.sc.tp > 1 and self.sc.sp:
-            seq //= self.sc.tp
+            if self.sc.batch_sp:
+                batch //= self.sc.tp
+            else:
+                seq //= self.sc.tp
         return batch, seq
 
     def compute(self, b: dict[str, torch.Tensor]) -> torch.Tensor:

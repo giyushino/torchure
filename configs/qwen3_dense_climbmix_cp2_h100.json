@@ -1,0 +1,26 @@
+{
+  "base": "qwen3_dense_climbmix.json",
+  "mesh": {
+    "cp": 2
+  },
+  "activation_checkpointing": true,
+  "optimizer": {
+    "scheduler": {
+      "warmup_ratio": 0.01,
+      "total_steps": 10000
+    }
+  },
+  "data": {
+    "global_batch_size": 2,
+    "micro_batch_size": 1,
+    "seq_len": 16384
+  },
+  "cp": {
+    "layout": "zigzag",
+    "flex": true
+  },
+  "checkpointing": {
+    "save_steps": 2000
+  },
+  "run_name": "climbmix_cp2_16k_h100"
+}
