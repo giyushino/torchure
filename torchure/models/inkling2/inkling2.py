@@ -57,9 +57,10 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attention
 from torch.utils.checkpoint import checkpoint
 
-from torchure.models.layers import LanguageModel, to_compute_dtype
+from torchure.models.layers import FLEX_BLOCK, LanguageModel, to_compute_dtype
 from torchure.models.moe import (
     ExpertBank,
     GroupedLinear,
@@ -143,6 +144,87 @@ def score_bias(
 # 34.7 at 512, 48.3 at 128
 ATTN_CHUNK = 512
 
+_flex_attention = torch.compile(flex_attention, dynamic=False)
+_SINK_MASKS: dict[tuple[int, int | None, torch.device], BlockMask] = {}
+
+
+@torch.compiler.disable
+def _sink_block_mask(S: int, window: int | None, device: torch.device) -> BlockMask:
+    """causal (and optional sliding-window) BlockMask built directly without vmap."""
+    key = (S, window, device)
+    bm = _SINK_MASKS.get(key)
+    if bm is not None:
+        return bm
+    blocks = -(-S // FLEX_BLOCK)
+    first = torch.arange(blocks, device=device) * FLEX_BLOCK
+    last = (first + FLEX_BLOCK - 1).clamp_max(S - 1)
+    i, j = first[:, None] // FLEX_BLOCK, first[None, :] // FLEX_BLOCK
+    full_tile = (
+        (last - first + 1 == FLEX_BLOCK)[:, None]
+        & (last - first + 1 == FLEX_BLOCK)[None, :]
+    )
+    some = j <= i
+    every = (j < i) & full_tile
+    if window is not None:
+        some = some & ((i - j - 1) * FLEX_BLOCK + 1 < window)
+        every = every & ((i - j + 1) * FLEX_BLOCK - 1 < window)
+
+    def ordered(dense: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        dense = dense[None, None].to(torch.int32)
+        return (
+            dense.sum(dim=-1, dtype=torch.int32),
+            dense.argsort(dim=-1, descending=True, stable=True).to(torch.int32),
+        )
+
+    if window is None:
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+    else:
+        def mask_mod(b, h, q, kv):
+            d = q - kv
+            return (d >= 0) & (d < window)
+
+    bm = BlockMask.from_kv_blocks(
+        *ordered(some & ~every), *ordered(every),
+        BLOCK_SIZE=FLEX_BLOCK, mask_mod=mask_mod, seq_lengths=(S, S),
+    )
+    _SINK_MASKS[key] = bm
+    return bm
+
+
+def _flex_sink_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_logits: torch.Tensor,
+    sink: torch.Tensor,
+    window: int | None,
+) -> torch.Tensor:
+    """
+    fused flex attention with relative bias and exact sink scaling. a sink
+    key/value of zero with logit s multiplies the un-sinked output by
+    exp(lse) / (exp(lse) + exp(s)) = sigmoid(lse - s), avoiding materialized
+    score matrices and the chunked loop.
+    """
+    R = rel_logits.shape[-1]
+    bm = _sink_block_mask(q.shape[2], window, q.device)
+
+    def score_mod(score, b, h, q_idx, kv_idx):
+        dist = q_idx - kv_idx
+        in_range = (dist >= 0) & (dist < R)
+        safe = torch.where(in_range, dist, 0)
+        return score + torch.where(in_range, rel_logits[b, h, q_idx, safe], 0.0)
+
+    fn = flex_attention if torch.compiler.is_compiling() else _flex_attention
+    out, aux = fn(
+        q, k, v,
+        score_mod=score_mod,
+        block_mask=bm,
+        enable_gqa=(q.shape[1] != k.shape[1]),
+        return_aux=AuxRequest(lse=True),
+    )
+    return out * torch.sigmoid(aux.lse - sink.float()).to(out.dtype).unsqueeze(-1)
+
 
 def sink_attention(
     q: torch.Tensor,
@@ -164,14 +246,15 @@ def sink_attention(
     window - 1 tokens before it (R must then be the window). key_mask (B, S)
     bool, False on padding. returns (B, H, S, d).
 
-    queries are scored `chunk` at a time (default: ATTN_CHUNK, or `window`
-    if that is smaller) against only the keys their chunk can see. the sink is a
-    zero key and value appended to those, so nothing is concatenated to or
-    cut from the scores, and the causal mask rides in with the bias.
+    on cuda without padding or an explicit chunk size, uses flex attention
+    with exact sigmoid(lse - sink) scaling. otherwise scores queries `chunk`
+    at a time against only the keys their chunk can see.
     """
     B, H, S, d = q.shape
     K = k.shape[1]
     assert window is None or rel_logits.shape[-1] == window, "a sliding layer's bias spans its window"
+    if q.is_cuda and key_mask is None and chunk is None and S >= FLEX_BLOCK:
+        return _flex_sink_attention(q, k, v, rel_logits, sink, window)
     past_fill = 0.0 if window is None else float("-inf")
     chunk = chunk or min(window or S, ATTN_CHUNK)
     q = q * d ** -0.5
