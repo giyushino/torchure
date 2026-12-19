@@ -508,24 +508,14 @@ class InklingCore(nn.Module):
         # set per forward by Inkling2.run_block
         self.activation_checkpointing = False
 
-    def adopt_compile(self) -> None:
+    def compile_units(self, checkpointing: bool = False) -> list[nn.Module]:
         """
-        the trainer compiles a block by replacing its `forward` with a
-        torch.compile'd one (train/parallelize.py). for the core that reaches
-        nothing: with activation checkpointing each layer runs under its own
-        checkpoint, which dynamo does not trace into, so all 36 layer visits
-        ran eager (inkling2 mini 2b, one h100, micro 4: 5.1k tok/s; 8.5k with
-        the layers compiled). take the compiled `forward` as the request, put
-        the python loop back and compile each layer's forward instead, like
-        the layers outside the core. (default compile mode: the trainer's
-        `compile_mode` is not readable from its wrapper.)
+        compile each inner layer rather than the outer loop: with activation
+        checkpointing dynamo does not trace into `checkpoint(layer, ...)`, so
+        compiling `core.forward` leaves all 36 core visits eager (inkling2
+        mini 2b, one h100, micro 4: 5.1k -> 8.5k tok/s).
         """
-        wrapped = vars(self).get("forward")
-        if wrapped is None or not hasattr(wrapped, "_torchdynamo_orig_callable"):
-            return
-        del self.forward
-        for layer in self.layers:
-            layer.forward = torch.compile(layer.forward)
+        return list(self.layers)
 
     def forward(
         self,
@@ -727,7 +717,6 @@ class Inkling2(LanguageModel):
     def run_block(self, block: nn.Module, x: torch.Tensor, sources, key_mask):
         use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
         if isinstance(block, InklingCore):
-            block.adopt_compile()
             block.activation_checkpointing = use_checkpoint
             h, *finished = block(x, sources, key_mask)
             # the core's entry and the blocks its last pass finished

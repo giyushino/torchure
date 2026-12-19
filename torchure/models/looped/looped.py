@@ -85,6 +85,15 @@ class LoopedCore(nn.Module):
         self.loops: int | None = None
         self.grad_loops: int | None = None
 
+    def compile_units(self, checkpointing: bool = False) -> list[nn.Module]:
+        """
+        compile each inner layer when checkpointed or dynamic: dynamo does not
+        keep per-layer checkpoint boundaries intact when compiling the unrolled
+        outer loop (30.1 -> 9.4 GiB at micro 8 on H100). without checkpointing,
+        the unrolled fixed-depth core compiles as one graph.
+        """
+        return list(self.layers) if (checkpointing or self.dynamic) else [self]
+
     def forward(self, x, cos, sin, attention_mask=None):
         if self.dynamic:
             return self._dynamic(x, cos, sin, attention_mask)

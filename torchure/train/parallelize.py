@@ -296,9 +296,17 @@ class ParallelContext:
             return
         mode = self.config["compile_mode"]
         # `forward`, not the module: module.compile() would also trace fsdp's
-        # hooks, which must stay eager
+        # hooks, which must stay eager. a composite unit that checkpoints its
+        # own inner layers (LoopedCore, InklingCore) exposes `compile_units()`
+        # so compilation reaches inside the checkpoints
         for block in self._units(model):
-            block.forward = torch.compile(block.forward, mode=mode)
+            targets = (
+                block.compile_units(model.activation_checkpointing)
+                if hasattr(block, "compile_units")
+                else (block,)
+            )
+            for target in targets:
+                target.forward = torch.compile(target.forward, mode=mode)
         # a fused kernel for the norm's bf16 input x fp32 weight
         if not isinstance(model.norm, nn.Identity):
             model.norm.compile(mode=mode)

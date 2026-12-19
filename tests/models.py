@@ -449,18 +449,9 @@ def test_inkling():
     # looping adds visits, not weights
     sd = model.state_dict()
     assert len({v.data_ptr() for v in sd.values()}) == len(sd), "aliased state_dict entries"
-    # block compile reaches the core's layers: a compiled core.forward (what
-    # the trainer does to every block) is swapped for compiled layer forwards,
-    # since the per-layer checkpoints inside it are not traced into. nothing
-    # is traced until a forward runs, and none does here
-    compiled = build(Inkling2, INKLING_CFG)
-    core = compiled.core
-    core.adopt_compile()
-    assert "forward" not in vars(core) and not any("forward" in vars(la) for la in core.layers)
-    core.forward = torch.compile(core.forward)
-    core.adopt_compile()
-    assert "forward" not in vars(core), "the core's own loop should be python again"
-    assert all(hasattr(vars(la)["forward"], "_torchdynamo_orig_callable") for la in core.layers)
+    # composite block compile: InklingCore exposes compile_units() so
+    # ParallelContext.compile reaches inside its per-layer checkpoints
+    assert model.core.compile_units() == list(model.core.layers)
     assert dynamo_config.recompile_limit >= 2 * (8 + 4) + 2
 
     once = Inkling2(**INKLING_CFG | {"num_passes": 1})
