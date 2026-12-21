@@ -555,11 +555,11 @@ class Trainer:
                 self.checkpointer.save_dataloader(self.dataloader, step, dp_rank)
                 held = self.prefetcher.state_dict()
                 self.checkpointer.save_prefetcher(held, step, dp_rank)
-        if self.rank == 0 and self.keep_last_n is not None:
-            # Only prune once the new step has accepted our writes, but before
-            # publishing it, so keep_last_n older complete saves survive.
-            self.checkpointer.prune(self.keep_last_n, keep=(step,))
-        self.checkpointer.commit(step)
+        # Prune on rank 0 before publishing (inside the background writer when
+        # async_save=True) so keep_last_n older complete saves survive without
+        # stalling training on directory deletion.
+        keep_last_n = self.keep_last_n if self.rank == 0 else None
+        self.checkpointer.commit(step, keep_last_n=keep_last_n)
 
     def _tp_resync(self, step: int) -> float | None:
         """
@@ -1321,8 +1321,8 @@ class Trainer:
             # nothing checks the flag after the loop, so SIGTERM kills again
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             try:
-                # the last async save must finish before exit
-                self.checkpointer.wait()
+                # the last async save must finish before exit; also release staging buffers
+                self.checkpointer.close()
             finally:
                 # so a crash shows as crashed in wandb, not "running"
                 if self.wandb_run is not None:

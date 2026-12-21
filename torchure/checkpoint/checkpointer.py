@@ -42,11 +42,13 @@ the attempt directory is atomically renamed to `published`. No collective
 runs in the async writer. Completed legacy flat directories still load.
 `prune(keep_last_n)` deletes older complete checkpoints.
 
-async (`async_save=True`): save_* snapshot state to cpu and return; commit()
-hands the snapshot to a background thread that writes the files and then the
-marker, while training continues. at most one save is in flight: begin() and
-wait() block on the previous one and re-raise anything it failed with. call
-wait() before exiting.
+async (`async_save=True`): save_* snapshot state into reusable host buffers
+(pinned for cuda tensors, copied non-blocking and synced once at commit),
+deduplicating shared storages such as tied weights; commit() hands the
+snapshot (and any `keep_last_n` pruning) to a background thread that writes
+the files and then the marker, while training continues. at most one save is
+in flight: begin() and wait() block on the previous one and re-raise anything
+it failed with. call wait() or close() before exiting.
 """
 import copy
 import errno
@@ -117,18 +119,84 @@ def _param_names(model: nn.Module, params: list[nn.Parameter]) -> list[list[str]
     return [names.get(id(param), []) for param in params]
 
 
-def _snapshot(obj, memo=None):
+class _StagingPool:
+    """Reusable host buffers (pinned for CUDA sources) for async snapshots.
+
+    At most one async save is in flight, so buffers leased during save N are
+    safe to recycle once save N's writer thread has joined in begin(). Any
+    unused buffers are dropped at commit() so memory stays bounded to one save.
+    """
+
+    def __init__(self) -> None:
+        self._free: dict[tuple[tuple[int, ...], torch.dtype, bool], list[torch.Tensor]] = {}
+        self._in_use: list[torch.Tensor] = []
+
+    def recycle(self) -> None:
+        for buf in self._in_use:
+            key = (tuple(buf.shape), buf.dtype, buf.is_pinned())
+            self._free.setdefault(key, []).append(buf)
+        self._in_use.clear()
+
+    def alloc(self, shape: tuple[int, ...], dtype: torch.dtype, pin: bool) -> torch.Tensor:
+        key = (shape, dtype, pin)
+        bucket = self._free.get(key)
+        if bucket:
+            buf = bucket.pop()
+        elif pin:
+            try:
+                buf = torch.empty(shape, dtype=dtype, pin_memory=True)
+            except RuntimeError:
+                # Fall back to pageable RAM if pinned allocation fails (e.g. memlock limit).
+                bucket = self._free.get((shape, dtype, False))
+                buf = bucket.pop() if bucket else torch.empty(shape, dtype=dtype)
+        else:
+            buf = torch.empty(shape, dtype=dtype)
+        self._in_use.append(buf)
+        return buf
+
+    def trim(self) -> None:
+        self._free.clear()
+
+    def clear(self) -> None:
+        self._free.clear()
+        self._in_use.clear()
+
+
+def _tensor_key(t: torch.Tensor):
+    ptr = t.untyped_storage().data_ptr()
+    if t.numel() == 0 or ptr == 0:
+        return id(t)
+    return (t.device, ptr, t.storage_offset(), t.shape, t.stride(), t.dtype)
+
+
+def _snapshot(
+    obj,
+    memo=None,
+    pool: _StagingPool | None = None,
+    copy_devices: set[torch.device] | None = None,
+):
     """a cpu copy of `obj` that later training steps can't mutate."""
     if memo is None:
         memo = {}
     if torch.is_tensor(obj):
-        if id(obj) not in memo:
-            memo[id(obj)] = obj.detach().to("cpu", copy=True)
-        return memo[id(obj)]
+        t = obj.detach()
+        key = _tensor_key(t)
+        if key not in memo:
+            if pool is not None:
+                pin = t.is_cuda and t.numel() > 0
+                buf = pool.alloc(tuple(t.shape), t.dtype, pin=pin)
+                if t.numel() > 0:
+                    buf.copy_(t, non_blocking=buf.is_pinned())
+                if t.is_cuda and copy_devices is not None:
+                    copy_devices.add(t.device)
+                memo[key] = buf
+            else:
+                memo[key] = t.to("cpu", copy=True)
+        return memo[key]
     if isinstance(obj, dict):
-        return {k: _snapshot(v, memo) for k, v in obj.items()}
+        return {k: _snapshot(v, memo, pool, copy_devices) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_snapshot(v, memo) for v in obj)
+        return type(obj)(_snapshot(v, memo, pool, copy_devices) for v in obj)
     return copy.deepcopy(obj)
 
 
@@ -156,6 +224,8 @@ class Checkpointer:
         self._begun: int | None = None               # step whose files are being written
         self._staging: str | None = None
         self._queue: list[tuple[str, object]] = []   # async: (path, snapshot) not yet written
+        self._pool = _StagingPool()                  # async: reusable host staging buffers
+        self._copy_devices: set[torch.device] = set()  # async: cuda devices with pending D2H copies
         self._thread: threading.Thread | None = None  # async: the save in flight
         self._error: BaseException | None = None      # async: what the last save died of
 
@@ -209,6 +279,8 @@ class Checkpointer:
         if self._begun is not None:
             raise RuntimeError(f"commit checkpoint {self._begun} before starting {step}")
         self.wait()
+        self._pool.recycle()
+        self._copy_devices.clear()
         token = (attempt or uuid.uuid4()).hex
         if attempt is None and self.world_size > 1:
             token = broadcast_string(token)
@@ -231,30 +303,43 @@ class Checkpointer:
         """Write within this attempt: now, or at commit() when async."""
         path = os.path.join(self._write_dir(step), name)
         if self.async_save:
-            self._queue.append((path, _snapshot(state)))
+            self._queue.append((path, _snapshot(state, pool=self._pool, copy_devices=self._copy_devices)))
         else:
             torch.save(state, path)
 
     def _save(self, obj, step: int, name: str) -> None:
         self._put(obj.state_dict(), step, name)
 
-    def commit(self, step: int) -> None:
+    def commit(self, step: int, keep_last_n: int | None = None) -> None:
         """
         mark `step` as saved by this rank, once all its files are on disk.
-        async: start the background write and return.
+        async: wait for batched D2H copies, start the background write (and
+        optional `keep_last_n` prune) and return.
         """
+        if keep_last_n is not None:
+            assert keep_last_n >= 1, "prune would delete every checkpoint"
         if self._begun is None and self.is_complete(step):
             return
         staging = self._write_dir(step)
         self._staging = None
         self._begun = None
         if not self.async_save:
+            if keep_last_n is not None:
+                self.prune(keep_last_n, keep=(step,))
             self._publish_if_ready(step, staging)
             return
+        self._pool.trim()
+        if self._copy_devices:
+            # One sync per CUDA device after all non-blocking D2H copies are enqueued.
+            for device in self._copy_devices:
+                torch.cuda.current_stream(device).synchronize()
+            self._copy_devices.clear()
         jobs, self._queue = self._queue, []
 
         def write() -> None:
             try:
+                if keep_last_n is not None:
+                    self.prune(keep_last_n, keep=(step,))
                 for path, state in jobs:
                     torch.save(state, path)
                 self._publish_if_ready(step, staging)
@@ -292,6 +377,14 @@ class Checkpointer:
         if self._error is not None:
             error, self._error = self._error, None
             raise RuntimeError("async checkpoint save failed") from error
+
+    def close(self) -> None:
+        """finish any in-flight save and release reusable host staging buffers."""
+        try:
+            self.wait()
+        finally:
+            self._pool.clear()
+            self._copy_devices.clear()
 
     def _load(self, step: int, name: str, weights_only: bool = True, mmap: bool = False):
         # cpu: load_state_dict copies into the existing tensors anyway

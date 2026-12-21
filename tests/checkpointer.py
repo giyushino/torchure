@@ -492,6 +492,86 @@ def check_prune(tmp: str) -> None:
     assert r0.prune(1) == [30] and r0.latest() == 40
 
 
+def check_async_staging_and_prune(tmp: str) -> None:
+    """
+    async staging must deduplicate tied weights (shared storage), reuse host
+    buffers across saves, trim unused buffers on shape changes, keep distinct
+    views of the same storage separate, and run keep_last_n pruning in the
+    background writer without blocking commit().
+    """
+    # 1. Tied weights share storage in async model.pt (matching sync torch.save).
+    tied_path = os.path.join(tmp, "tied_async")
+    tied = nn.Module()
+    tied.emb = nn.Embedding(512, 64)
+    tied.head = nn.Linear(64, 512, bias=False)
+    tied.head.weight = tied.emb.weight
+    ckpt = Checkpointer(tied_path, async_save=True)
+    ckpt.save_model(tied, 1)
+    ckpt.commit(1)
+    ckpt.wait()
+    loaded = ckpt._load(1, "model.pt")
+    assert loaded["emb.weight"].untyped_storage().data_ptr() == loaded["head.weight"].untyped_storage().data_ptr()
+    assert torch.equal(loaded["emb.weight"], tied.emb.weight)
+
+    # 2. Buffer reuse across consecutive saves + trim on shape change + close().
+    ptrs1 = [t.data_ptr() for t in ckpt._pool._in_use]
+    assert len(ptrs1) == 1, f"tied weight should stage once, got {len(ptrs1)} buffers"
+    tied.emb.weight.data.add_(1.0)
+    want_step2 = tied.emb.weight.clone()
+    ckpt.save_model(tied, 2)
+    ptrs2 = [t.data_ptr() for t in ckpt._pool._in_use]
+    assert ptrs2 == ptrs1, "second save must reuse the staging buffer instead of reallocating"
+    ckpt.commit(2)
+    tied.emb.weight.data.add_(10.0)
+    ckpt.wait()
+    assert torch.equal(ckpt._load(2, "model.pt")["emb.weight"], want_step2)
+
+    # Different views of the same storage (offset/transpose) must not alias.
+    base = torch.arange(24, dtype=torch.float32).view(4, 6)
+    views = {"top": base[:2], "bot": base[2:], "trans": base.t()}
+    ckpt.save_trainer(views, 3)
+    ckpt.commit(3)
+    ckpt.wait()
+    # The old (512, 64) buffer was not used at step 3 and must have been trimmed.
+    assert ckpt._pool._free == {}
+    got_views = ckpt.load_trainer(3)
+    for k, v in views.items():
+        assert torch.equal(got_views[k], v), f"view {k} corrupted"
+
+    ckpt.close()
+    assert ckpt._pool._free == {} and ckpt._pool._in_use == []
+
+    # 3. Background prune via commit(step, keep_last_n=...) on rank 0.
+    for async_save in (False, True):
+        ppath = os.path.join(tmp, f"commit_prune_{async_save}")
+        model, _, _, _ = build_state(seed=0)
+        r0 = Checkpointer(ppath, rank=0, world_size=2, async_save=async_save)
+        r1 = Checkpointer(ppath, rank=1, world_size=2, async_save=async_save)
+        for step in (10, 20, 30, 40):
+            token = uuid.uuid4()
+            r0.begin(step, token)
+            r0.save_model(model, step)
+            r0.commit(step, keep_last_n=2)
+            r1.begin(step, token)
+            r1.commit(step)
+            r0.wait()
+            r1.wait()
+        # Before publishing 40, prune kept {20, 30}; publishing 40 leaves {20, 30, 40}.
+        assert sorted(r0._steps()) == [20, 30, 40], f"got {sorted(r0._steps())}"
+        assert sorted(os.listdir(ppath)) == ["20", "30", "40"]
+
+        # Invalid keep_last_n fails immediately on commit, not inside the background thread.
+        r0.begin(50, uuid.uuid4())
+        try:
+            r0.commit(50, keep_last_n=0)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("commit(keep_last_n=0) must assert")
+        r0.close()
+        r1.close()
+
+
 def check_inference_load(tmp: str) -> None:
     """the inference loader finds a run under checkpointing.dir and loads it."""
     from torchure.inference import common
@@ -546,6 +626,7 @@ def main() -> None:
         for async_save in (False, True):
             check_interrupted_retry(tmp, async_save)
         check_prune(tmp)
+        check_async_staging_and_prune(tmp)
         check_inference_load(tmp)
         print("all checkpointer checks passed")
     finally:
