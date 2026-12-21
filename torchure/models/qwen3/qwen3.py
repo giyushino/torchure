@@ -13,10 +13,11 @@ from torchure.models.layers import (
     BlockMask,
     RotaryEmbedding,
     SwiGLU,
-    apply_rotary,
     masked_attention,
     swiglu_ffn_dim,
 )
+from torchure.models.norm_triton import add_rmsnorm
+from torchure.models.rope_triton import qk_rmsnorm_rope
 
 
 class Qwen3RotaryEmbedding(RotaryEmbedding):
@@ -93,12 +94,10 @@ class Qwen3GroupQueryAttention(nn.Module):
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
 
     def project_qkv(self, x, cos, sin):
-        Q = self.q_norm(self.split_heads(self.q_proj(x)))
-        K = self.k_norm(self.split_heads(self.k_proj(x)))
+        B, S, _ = x.shape
+        Q = qk_rmsnorm_rope(self.q_proj(x).reshape(B, S, -1, self.head_dim), self.q_norm, cos, sin)
+        K = qk_rmsnorm_rope(self.k_proj(x).reshape(B, S, -1, self.head_dim), self.k_norm, cos, sin)
         V = self.split_heads(self.v_proj(x))
-
-        Q = apply_rotary(Q, cos, sin)
-        K = apply_rotary(K, cos, sin)
         return Q, K, V
 
     def forward(
@@ -142,9 +141,8 @@ class Qwen3TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.gqa(self.norm1(x), cos, sin, attention_mask)
-        x = x + self.ffn(self.norm2(x))
-        return x
+        x, normed = add_rmsnorm(x, self.gqa(self.norm1(x), cos, sin, attention_mask), self.norm2)
+        return x + self.ffn(normed)
 
     def tp_layout(self) -> BlockLayout:
         return BlockLayout(

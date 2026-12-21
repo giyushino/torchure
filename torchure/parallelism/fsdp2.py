@@ -45,8 +45,9 @@ the head weight).
 - flat per-unit buffers: a unit's params sharing a gather dtype travel in one
   all_gather, and those sharing (reduce_dtype, replicate_dim) travel in one
   reduce_scatter (and one hsdp all_reduce), packed/unpacked with foreach ops.
-
-not done yet: dedicated comm stream.
+- hsdp chaining stream: on cuda with `replicate_dim`, a side stream waits for
+  each unit's `reduce_scatter` and launches its `dp_replicate` `all_reduce`
+  immediately without stalling the compute stream or waiting a full unit.
 """
 
 from collections.abc import Callable, Iterable
@@ -204,7 +205,8 @@ class FSDP:
         self._all_reducing: list[_PendingReduce] = []   # hsdp all-reduces in flight
         self._fired: set[int] = set()                   # units done with the current backward
         self._open: list[_Unit] = []                    # block units that began this backward
-        self._backwards = 0                             # completed backwards since the last sync
+        self._backwards = 0
+        self._gather_needs_sync = True                             # completed backwards since the last sync
         self._units: list[_Unit] = []
         self._states: list[_ParamState] = []
         self._by_param: dict[int, tuple[_Unit, _ParamState]] = {}
@@ -230,6 +232,15 @@ class FSDP:
         else:
             self._replicate(model)
         self._build_units(model, list(units))
+        has_hsdp = any(
+            g.replicate_dim is not None for u in self._units for g in u.reduce_groups
+        )
+        if has_hsdp and self._states and self._states[0].sharded.is_cuda:
+            self._hsdp_stream: torch.cuda.Stream | None = torch.cuda.Stream(
+                device=self._states[0].sharded.device
+            )
+        else:
+            self._hsdp_stream = None
         # point every param at its master shard, dropping the full weights
         for st in self._states:
             st.param.data = st.sharded
@@ -489,6 +500,8 @@ class FSDP:
             f"param {st.name!r} entered forward holding an unsharded grad "
             f"{tuple(grad.shape)}; expected the sharded {tuple(st.sharded.shape)}"
         )
+        if self._hsdp_stream is not None:
+            self._hsdp_stream.wait_stream(torch.cuda.current_stream())
         st.sharded_grad = grad if st.sharded_grad is None else st.sharded_grad + grad
         st.param.grad = None
 
@@ -603,6 +616,49 @@ class FSDP:
         if started and root.index not in self._fired:
             self._post_backward(root)
 
+    def _pack_and_reduce_scatter(
+        self, group: _ReduceGroup, grads: list[torch.Tensor | None]
+    ) -> tuple[torch.Tensor, object, torch.Tensor]:
+        g = self.group_size
+        if len(group.params) == 1:
+            st = group.params[0]
+            grad = grads[0]
+            if grad is None:
+                grad = torch.zeros(st.full_shape, dtype=group.dtype, device=st.sharded.device)
+            if grad.dtype != group.dtype:
+                grad = grad.to(group.dtype)
+            pad = st.unsharded.shape[0] - grad.shape[0]
+            if pad:
+                grad = torch.cat([grad, grad.new_zeros((pad, *grad.shape[1:]))])
+            out, work = reduce_scatter(grad, self.mesh, self.shard_dim, "avg", async_op=True)
+            return out, work, grad
+
+        dev = group.params[0].sharded.device
+        buf = torch.empty((g, group.shard_numel), dtype=group.dtype, device=dev)
+        even_dsts, even_srcs = [], []
+        for st, grad, (a, b) in zip(group.params, grads, group.offsets, strict=True):
+            if grad is None:
+                buf[:, a:b].zero_()
+            elif grad.shape[0] == st.unsharded.shape[0]:
+                gv = grad.view(g, -1)
+                for r in range(g):
+                    even_dsts.append(buf[r, a:b])
+                    even_srcs.append(gv[r])
+            else:
+                length = st.sharded.shape[0]
+                full_rows = grad.shape[0]
+                slot = buf[:, a:b].view(g, length, *st.full_shape[1:])
+                slot.zero_()
+                for r in range(g):
+                    r_start = r * length
+                    r_valid = max(0, min(length, full_rows - r_start))
+                    if r_valid:
+                        slot[r, :r_valid].copy_(grad[r_start : r_start + r_valid])
+        if even_dsts:
+            torch._foreach_copy_(even_dsts, even_srcs)
+        out, work = reduce_scatter(buf, self.mesh, self.shard_dim, "avg", async_op=True)
+        return out, work, buf
+
     def _post_backward(self, unit: _Unit) -> None:
         unit.pending = len(unit.params)
         # drain the PREVIOUS unit's reduce-scatters first: they had this
@@ -610,48 +666,24 @@ class FSDP:
         # it bounds in-flight unsharded grads to one unit's worth
         self._drain()
 
-        g = self.group_size
         for group in unit.reduce_groups:
-            if len(group.params) == 1:
-                st = group.params[0]
-                grad = st.param.grad
-                if grad is None:
-                    grad = torch.zeros(st.full_shape, dtype=group.dtype, device=st.sharded.device)
+            grads = []
+            for st in group.params:
+                grads.append(st.param.grad)
                 st.param.grad = None
-                if grad.dtype != group.dtype:
-                    grad = grad.to(group.dtype)
-                pad = st.unsharded.shape[0] - grad.shape[0]
-                if pad:
-                    grad = torch.cat([grad, grad.new_zeros((pad, *grad.shape[1:]))])
-                out, work = reduce_scatter(grad, self.mesh, self.shard_dim, "avg", async_op=True)
-                self._pending.append(_PendingReduce(group, out, work, grad))
+            out, work, buf = self._pack_and_reduce_scatter(group, grads)
+            if self._hsdp_stream is not None and group.replicate_dim is not None:
+                # chain dp_replicate all_reduce right behind reduce_scatter on a
+                # side stream so it starts immediately without stalling compute
+                buf.record_stream(self._hsdp_stream)
+                out.record_stream(self._hsdp_stream)
+                with torch.cuda.stream(self._hsdp_stream):
+                    work.wait()
+                    _, ar_work = all_reduce(
+                        out, self.mesh, group.replicate_dim, "avg", async_op=True
+                    )
+                    self._all_reducing.append(_PendingReduce(group, out, ar_work, out))
             else:
-                dev = group.params[0].sharded.device
-                buf = torch.empty((g, group.shard_numel), dtype=group.dtype, device=dev)
-                even_dsts, even_srcs = [], []
-                for st, (a, b) in zip(group.params, group.offsets, strict=True):
-                    grad = st.param.grad
-                    st.param.grad = None
-                    if grad is None:
-                        buf[:, a:b].zero_()
-                    elif grad.shape[0] == st.unsharded.shape[0]:
-                        gv = grad.view(g, -1)
-                        for r in range(g):
-                            even_dsts.append(buf[r, a:b])
-                            even_srcs.append(gv[r])
-                    else:
-                        length = st.sharded.shape[0]
-                        full_rows = grad.shape[0]
-                        slot = buf[:, a:b].view(g, length, *st.full_shape[1:])
-                        slot.zero_()
-                        for r in range(g):
-                            r_start = r * length
-                            r_valid = max(0, min(length, full_rows - r_start))
-                            if r_valid:
-                                slot[r, :r_valid].copy_(grad[r_start : r_start + r_valid])
-                if even_dsts:
-                    torch._foreach_copy_(even_dsts, even_srcs)
-                out, work = reduce_scatter(buf, self.mesh, self.shard_dim, "avg", async_op=True)
                 self._pending.append(_PendingReduce(group, out, work, buf))
 
         self._reshard(unit)
@@ -670,7 +702,12 @@ class FSDP:
         replica all-reduces async and finish the ones launched last time.
         `final` (from sync) waits for everything.
         """
-        self._finish_all_reduces()
+        if self._hsdp_stream is not None:
+            if final or len(self._all_reducing) >= len(self._units):
+                with torch.cuda.stream(self._hsdp_stream):
+                    self._finish_all_reduces()
+        else:
+            self._finish_all_reduces()
         while self._pending:
             p = self._pending.pop(0)
             p.work.wait()
@@ -682,7 +719,11 @@ class FSDP:
             else:
                 self._accumulate_group(p.group, p.out)
         if final:
-            self._finish_all_reduces()
+            if self._hsdp_stream is not None:
+                with torch.cuda.stream(self._hsdp_stream):
+                    self._finish_all_reduces()
+            else:
+                self._finish_all_reduces()
 
     def _finish_all_reduces(self) -> None:
         while self._all_reducing:
@@ -705,20 +746,17 @@ class FSDP:
         if flat.dtype != master_dtype and all(st.sharded.dtype == master_dtype for st in group.params):
             flat = flat.to(master_dtype)
         add_dsts, add_srcs = [], []
-        new_dsts, new_srcs = [], []
         for st, (a, b) in zip(group.params, group.offsets, strict=True):
             src = flat[a:b].view_as(st.sharded)
             if src.dtype != st.sharded.dtype:
                 src = src.to(st.sharded.dtype)
             if st.sharded_grad is None:
-                st.sharded_grad = torch.empty_like(st.sharded)
-                new_dsts.append(st.sharded_grad)
-                new_srcs.append(src)
+                # contiguous view directly into `flat`: avoids allocating and
+                # copying every param's sharded grad on the first microbatch
+                st.sharded_grad = src
             else:
                 add_dsts.append(st.sharded_grad)
                 add_srcs.append(src)
-        if new_dsts:
-            torch._foreach_copy_(new_dsts, new_srcs)
         if add_dsts:
             torch._foreach_add_(add_dsts, add_srcs)
 
@@ -808,8 +846,13 @@ class FSDP:
         assert self._backwards > 0, (
             "sync() with no completed backward since the last sync()"
         )
+        if self._hsdp_stream is not None:
+            compute_stream = torch.cuda.current_stream()
+            compute_stream.wait_stream(self._hsdp_stream)
         for st in self._states:
             if st.sharded_grad is not None:
+                if self._hsdp_stream is not None:
+                    st.sharded_grad.record_stream(compute_stream)
                 # hand ownership to .grad, so zero_grad ends the accumulation
                 st.param.grad = st.sharded_grad
                 st.sharded_grad = None

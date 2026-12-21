@@ -32,6 +32,7 @@ from torchure.models.layers import (
     apply_rotary,
     masked_attention,
 )
+from torchure.models.norm_triton import add_rmsnorm
 
 
 class Llama3Attention(nn.Module):
@@ -113,9 +114,8 @@ class Llama3TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, attention_mask)
-        x = x + self.ffn(self.norm2(x))
-        return x
+        x, normed = add_rmsnorm(x, self.attn(self.norm1(x), cos, sin, attention_mask), self.norm2)
+        return x + self.ffn(normed)
 
     def tp_layout(self) -> BlockLayout:
         return BlockLayout(

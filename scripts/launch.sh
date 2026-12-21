@@ -46,13 +46,23 @@ export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 
 # load_config resolves `base` chains and rejects unknown keys before any
 # rank starts. hidden from cuda: this helper must not open a gpu context
-ranks="$(CUDA_VISIBLE_DEVICES='' "$python" - "$config" <<'PY'
+read -r ranks uses_a2a <<<"$(CUDA_VISIBLE_DEVICES='' "$python" - "$config" <<'PY'
 import math
 import sys
 
 from torchure.config import load_config
 
-print(math.prod(load_config(sys.argv[1])["mesh"].values()))
+cfg = load_config(sys.argv[1])
+mesh = cfg["mesh"]
+a2a = int(
+    mesh.get("ep", 1) > 2
+    or (
+        cfg["parallelism"] == "fsdp"
+        and cfg["optimizer"]["name"] == "muon"
+        and mesh.get("dp_shard", 1) > 2
+    )
+)
+print(math.prod(mesh.values()), a2a)
 PY
 )"
 
@@ -98,9 +108,12 @@ fi
 # one OpenMP thread per rank: the ranks share the cores, and the measured
 # runs in notes/H100_TRAINING_LOG.md were made this way
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
-# p2p at any topology distance: 8.4x all_reduce bandwidth on an 8x A40 box
-# (notes/DDP.md). train.py defaults it too; here so it shows in the printout
-export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
+# p2p at any topology distance helps ring all_reduce/all_gather on PCIe boxes
+# (notes/DDP.md), but collapses >2-rank all_to_all by 10x on hybrid NVLink+PCIe
+# hosts; leave NCCL's default policy for EP>2 / sharded Muon unless overridden
+if [[ -z ${NCCL_P2P_LEVEL+set} && $uses_a2a == 0 ]]; then
+    export NCCL_P2P_LEVEL=SYS
+fi
 # a SIGTERM stop waits for the next stop check and then for the save;
 # torchrun's 30 s default can SIGKILL the ranks mid-save
 # (notes/ROADMAP.md, known correctness debt)

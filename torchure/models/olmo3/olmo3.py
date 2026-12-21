@@ -34,12 +34,12 @@ from torchure.models.layers import (
     FLEX_BLOCK,
     RotaryEmbedding,
     SwiGLU,
-    apply_rotary,
     causal_block_mask,
     doc_mask,
     masked_attention,
     swiglu_ffn_dim,
 )
+from torchure.models.rope_triton import qk_rmsnorm_rope
 
 
 def _yarn_inv_freq(
@@ -169,11 +169,10 @@ class Olmo3Attention(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        Q = self.q_norm(self.split_heads(self.q_proj(x)))
-        K = self.k_norm(self.split_heads(self.k_proj(x)))
+        B, S, _ = x.shape
+        Q = qk_rmsnorm_rope(self.q_proj(x).reshape(B, S, -1, self.head_dim), self.q_norm, cos, sin)
+        K = qk_rmsnorm_rope(self.k_proj(x).reshape(B, S, -1, self.head_dim), self.k_norm, cos, sin)
         V = self.split_heads(self.v_proj(x))
-        Q = apply_rotary(Q, cos, sin)
-        K = apply_rotary(K, cos, sin)
         out = self.scaled_self_attention(Q, K, V, attention_mask)
         return self.o_proj(self.combine_heads(out))
 

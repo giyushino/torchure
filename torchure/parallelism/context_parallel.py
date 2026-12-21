@@ -158,6 +158,25 @@ def _block_attention(
 _flex = torch.compile(flex_attention, dynamic=False)
 
 
+def _merge_two(out0: torch.Tensor, lse0: torch.Tensor, out1: torch.Tensor, lse1: torch.Tensor) -> torch.Tensor:
+    # sigmoid(lse1 - lse0) is exact for two blocks and fuses into one pass
+    w1 = torch.sigmoid(lse1 - lse0).unsqueeze(-1).to(out0.dtype)
+    return out0 + w1 * (out1 - out0)
+
+
+def _merge_many(outs: list[torch.Tensor], lses: list[torch.Tensor]) -> torch.Tensor:
+    stacked = torch.stack(lses)
+    weights = torch.exp(stacked - torch.logsumexp(stacked, dim=0))
+    merged = outs[0] * weights[0].unsqueeze(-1).to(outs[0].dtype)
+    for out, weight in zip(outs[1:], weights[1:], strict=True):
+        merged = merged + out * weight.unsqueeze(-1).to(out.dtype)
+    return merged
+
+
+_merge_two_compiled = torch.compile(_merge_two, dynamic=False)
+_merge_many_compiled = torch.compile(_merge_many, dynamic=False)
+
+
 def _cp_block_mask(
     q_pos: torch.Tensor,
     k_pos: torch.Tensor,
@@ -452,11 +471,14 @@ class CP:
                 hop.sent = None
                 kv = incoming
 
-        lses = torch.stack(lses)
-        weights = torch.exp(lses - torch.logsumexp(lses, dim=0))
-        merged = outs[0] * weights[0].unsqueeze(-1).to(outs[0].dtype)
-        for out, weight in zip(outs[1:], weights[1:], strict=True):
-            merged = merged + out * weight.unsqueeze(-1).to(out.dtype)
+        if len(outs) == 1:
+            merged = outs[0]
+        elif len(outs) == 2:
+            fn = _merge_two_compiled if Q.is_cuda else _merge_two
+            merged = fn(outs[0], lses[0], outs[1], lses[1])
+        else:
+            fn = _merge_many_compiled if Q.is_cuda else _merge_many
+            merged = fn(outs, lses)
         if skipped:
             zero = sum(t.sum() * 0 for t in skipped)
             merged = merged + zero.to(merged.dtype)

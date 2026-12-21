@@ -324,9 +324,10 @@ class _FusedLinearCE(torch.autograd.Function):
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         grad_hidden = torch.empty_like(hidden)
-        grad_weight = _new_grad_weight(weight)
-
         if _HAS_TRITON and hidden.is_cuda and N > 0:
+            grad_weight = (
+                torch.empty_like(weight, dtype=torch.float32) if weight.requires_grad else None
+            )
             # reuse one (chunk, V) buffer in place: avoids a second logits-sized
             # allocation and keeps each row hot in L2 between the lse and grad passes
             buf_rows = min(chunk_size, N)
@@ -354,12 +355,19 @@ class _FusedLinearCE(torch.autograd.Function):
                     token_loss[s:e] = losses
                 torch.mm(logits, w, out=grad_hidden[s:e])
                 if grad_weight is not None:
-                    torch.addmm(
-                        grad_weight, logits.t(), hidden[s:e],
-                        out_dtype=torch.float32, out=grad_weight,
-                    )
+                    if s == 0:
+                        torch.mm(
+                            logits.t(), hidden[s:e],
+                            out_dtype=torch.float32, out=grad_weight,
+                        )
+                    else:
+                        torch.addmm(
+                            grad_weight, logits.t(), hidden[s:e],
+                            out_dtype=torch.float32, out=grad_weight,
+                        )
             del logits_buf, losses_buf
         else:
+            grad_weight = _new_grad_weight(weight)
             for s in range(0, N, chunk_size):
                 e = min(s + chunk_size, N)
                 chunk_loss, losses, gh, grad_logits = _compiled(_chunk_fwd, hidden.device)(
@@ -452,7 +460,11 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
         loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         if not loss_only:
             grad_hidden = torch.empty_like(hidden)
-            grad_weight = _new_grad_weight(weight)
+            grad_weight = (
+                torch.empty_like(weight, dtype=torch.float32)
+                if (_HAS_TRITON and device.type == "cuda" and N > 0 and weight.requires_grad)
+                else _new_grad_weight(weight)
+            )
 
         if _HAS_TRITON and device.type == "cuda" and N > 0:
             buf_rows = min(chunk_size, N)
@@ -505,10 +517,16 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
                 )
                 torch.mm(logits, w, out=grad_hidden[s:e])
                 if grad_weight is not None:
-                    torch.addmm(
-                        grad_weight, logits.t(), hidden[s:e],
-                        out_dtype=torch.float32, out=grad_weight,
-                    )
+                    if s == 0:
+                        torch.mm(
+                            logits.t(), hidden[s:e],
+                            out_dtype=torch.float32, out=grad_weight,
+                        )
+                    else:
+                        torch.addmm(
+                            grad_weight, logits.t(), hidden[s:e],
+                            out_dtype=torch.float32, out=grad_weight,
+                        )
             del logits_buf, local_max_buf, local_sum_buf, local_tgt_buf
         else:
             for s in range(0, N, chunk_size):

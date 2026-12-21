@@ -34,10 +34,36 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
+from torchure.config import load_config
 from torchure.train.trainer import NonFiniteError, Trainer
 
 # exit status of a run stopped by a non-finite loss / grad norm
 NONFINITE_EXIT = 3
+
+
+def _default_nccl_p2p(config_path: str) -> None:
+    """
+    default NCCL_P2P_LEVEL=SYS for PCIe all_reduce/all_gather (8.4x on 8x A40,
+    +1.3% on 4x H100 NVL DDP), except when the job runs >2-rank all_to_all
+    (EP > 2 or sharded Muon with dp_shard > 2), where SYS collapses PCIe P2P
+    all_to_all by 10x vs NCCL's native NVL/SHM policy (2.30x Kimi EP=4,
+    1.42x Muon+FSDP 4B).
+    """
+    if "NCCL_P2P_LEVEL" in os.environ:
+        return
+    try:
+        cfg = load_config(config_path)
+    except Exception:
+        os.environ["NCCL_P2P_LEVEL"] = "SYS"
+        return
+    mesh = cfg["mesh"]
+    uses_a2a = mesh.get("ep", 1) > 2 or (
+        cfg["parallelism"] == "fsdp"
+        and cfg["optimizer"]["name"] == "muon"
+        and mesh.get("dp_shard", 1) > 2
+    )
+    if not uses_a2a:
+        os.environ["NCCL_P2P_LEVEL"] = "SYS"
 
 
 def parse_args() -> argparse.Namespace:
@@ -91,10 +117,7 @@ def main() -> None:
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("LOCAL_RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
-    # on some pcie boxes nccl's default p2p policy falls back to slow shared
-    # memory across the host bridge; allowing p2p was 8.4x all_reduce
-    # bandwidth on an 8x A40 node (notes/DDP.md)
-    os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
+    _default_nccl_p2p(args.config)
 
     rank = int(os.environ.get("RANK", 0))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
