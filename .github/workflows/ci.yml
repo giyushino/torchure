@@ -3,6 +3,7 @@
 # deliberately excluded (the lint job fails on a tests/*.py this file does
 # not name, so a new test is either run below or listed here):
 # - tests/fused_linear_ce.py (needs cuda; runs on the dev box instead)
+# - tests/triton_kernels.py (needs cuda: ci only runs the pytorch paths)
 # - tests/bench_train.py (training measurements and optional two-gpu smoke)
 # - tests/flex_cp.py (needs two CUDA devices and NCCL)
 # - tests/bench_engines.py (training measurements over several configs, and
@@ -19,7 +20,7 @@
 #   parallel, `--quick` for a ~2 minute subset; it parses the
 #   `run: uv run --no-sync tests/...` lines below, so keep that exact form.
 #   docs/testing.md)
-# the three gpu-only ones run together as `scripts/gpu_check.py <gpu ids>`.
+# the four gpu-only ones run together as `scripts/gpu_check.py <gpu ids>`.
 #
 # torch is installed from the pytorch cpu index (--torch-backend=cpu) so the
 # job pulls ~200MB instead of the multi-GB cuda wheels the lockfile pins for

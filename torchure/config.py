@@ -76,6 +76,8 @@ SCHEMA = {
     "pp": {"schedule": "1f1b"},
     "compile": True,
     "compile_mode": "default",
+    # false: the pytorch reference path of every hand-written kernel (kernels.py)
+    "triton_kernels": True,
     "activation_checkpointing": False,
     # attend within documents only (flex attention, positions restart per
     # doc); documents are split at data.eos_token. supported by every
@@ -186,6 +188,8 @@ DOCS = {
     "pp.schedule": ("`\"1f1b\"` or `\"gpipe\"`", "Pipeline schedule. The microbatches are the step's accumulation steps."),
     "compile": ("bool", "`torch.compile` each block's forward."),
     "compile_mode": ("string", "The `mode` passed to `torch.compile`."),
+    "triton_kernels": ("bool", "Use the hand-written Triton kernels (fused loss, QK-norm + RoPE, KDA) on CUDA; false runs "
+                       "the PyTorch code they replace, for debugging and A/B."),
     "activation_checkpointing": ("bool", "Recompute each block's activations in backward instead of storing them."),
     "doc_mask": ("bool", "Attend within documents only (positions restart per document); documents are split at "
                  "`data.eos_token`. Needs a model with document-mask support and causal attention."),
@@ -544,6 +548,7 @@ def _check_values(config: dict) -> None:
            f"tp.sp_dim {config['tp']['sp_dim']!r}: expected 'seq' or 'batch'")
     expect(config["cp"]["layout"] in (None, "zigzag", "contiguous"),
            f"cp.layout {config['cp']['layout']!r}: expected null, 'zigzag' or 'contiguous'")
+    expect(type(config["triton_kernels"]) is bool, "triton_kernels must be a boolean")
     expect(type(config["cp"]["flex"]) is bool, "cp.flex must be a boolean")
     expect(not config["cp"]["flex"] or config["mesh"].get("cp", 1) > 1,
            "cp.flex requires mesh.cp > 1")

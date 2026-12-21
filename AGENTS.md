@@ -52,7 +52,7 @@ Facts every session otherwise rediscovers. Longer versions: `docs/testing.md`,
   and `scripts/bench_readme.py` refuse on the same rule.
 - Select GPUs with `CUDA_VISIBLE_DEVICES=2,3` (or `GPUS=2,3` for the
   launcher). torchrun gives rank i the i-th visible device.
-- The CUDA-only checks CI cannot run (fused CE, flex ring attention over
+- The CUDA-only checks CI cannot run (fused CE, Triton kernels, flex ring attention over
   NCCL, a two-rank trainer smoke): `uv run --no-sync scripts/gpu_check.py 2 3`.
   Run it after touching the loss, context parallel, pipeline parallel or
   the trainer's GPU path.
@@ -107,6 +107,9 @@ Facts every session otherwise rediscovers. Longer versions: `docs/testing.md`,
 
 - Match the existing style: small modules, lowercase terse comments that say
   why, no new runtime dependencies (optional ones are pyproject extras).
+- Triton kernels: keep the PyTorch reference, a parity test in
+  `tests/triton_kernels.py`, the `triton_kernels` switch, and a gain of at
+  least 3% or real memory (`docs/architecture.md`, "Triton kernels").
 - Do not weaken or delete a test to make it pass. Legacy checkpoint and
   loader-state formats must keep loading.
 - Say what was run and what was only written. Most multi-GPU claims in the

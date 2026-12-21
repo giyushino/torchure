@@ -20,6 +20,8 @@ those three pieces on cuda for chunk=64 and D divisible by 32:
 import torch
 import torch.nn.functional as F
 
+from torchure.kernels import triton_kernels_enabled
+
 try:
     import triton
     import triton.language as tl
@@ -469,6 +471,7 @@ def can_use_triton_kda(q: torch.Tensor, v: torch.Tensor, chunk: int) -> bool:
     D = q.shape[-1]
     return (
         HAS_TRITON
+        and triton_kernels_enabled()
         and q.is_cuda
         and chunk == 64
         and D == v.shape[-1]

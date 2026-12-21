@@ -171,7 +171,8 @@ CI is CPU-only and fp32. On a machine with two idle GPUs:
 uv run --no-sync scripts/gpu_check.py 2 3
 ```
 
-runs `tests/fused_linear_ce.py` (needs CUDA), `tests/flex_cp.py` (two GPUs
+runs `tests/fused_linear_ce.py` and `tests/triton_kernels.py` (the Triton
+kernels against the PyTorch they replace; one GPU), `tests/flex_cp.py` (two GPUs
 over NCCL) and `tests/bench_train.py --smoke` (the trainer on two ranks:
 context-parallel layouts and pipeline schedules must agree on the loss). It
 refuses to start on a GPU with memory in use. See `docs/operations.md`.

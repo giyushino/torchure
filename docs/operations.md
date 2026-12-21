@@ -260,7 +260,7 @@ or logic; one that does not is NCCL, bf16 or real concurrency.
 uv run --no-sync scripts/gpu_check.py 2 3
 ```
 
-runs `tests/fused_linear_ce.py`, `tests/flex_cp.py` under torchrun on two
+runs `tests/fused_linear_ce.py`, `tests/triton_kernels.py`, `tests/flex_cp.py` under torchrun on two
 ranks, and `tests/bench_train.py --smoke`, after confirming the named GPUs
 are idle and again before each step. Verified: argument handling, the
 refusal path against real `nvidia-smi`, `--dry-run` output, and

@@ -6,13 +6,15 @@ the CUDA-only checks ci cannot run, on the gpus you name:
     uv run --no-sync scripts/gpu_check.py 2 3 --check-only  # only the idle check
 
     1. tests/fused_linear_ce.py            fused linear + CE vs the plain head, bf16 (1 gpu)
-    2. tests/flex_cp.py under torchrun     compiled flex ring attention vs full attention,
+    2. tests/triton_kernels.py             QK-norm + RoPE and KDA kernels vs pytorch, values
+                                           and grads (1 gpu)
+    3. tests/flex_cp.py under torchrun     compiled flex ring attention vs full attention,
                                            2 ranks over nccl (2 gpus)
-    3. tests/bench_train.py --smoke        the real trainer on 2 ranks: cp zigzag vs
+    4. tests/bench_train.py --smoke        the real trainer on 2 ranks: cp zigzag vs
                                            contiguous, pp 1f1b vs gpipe, loss parity (2 gpus)
 
-gpu ids are nvidia-smi indices (`2 3` or `2,3`). with one id only step 1
-runs. it refuses to start, and stops between steps, if a named gpu shows
+gpu ids are nvidia-smi indices (`2 3` or `2,3`). with one id only steps 1
+and 2 run. it refuses to start, and stops between steps, if a named gpu shows
 more than --max-used-mib of memory in use: someone else's job is there.
 nothing here checks who owns the memory, so run it only when your own jobs
 on those gpus are finished.
@@ -85,7 +87,10 @@ def parse_gpus(values: list[str]) -> list[int]:
 
 def steps(gpus: list[int], out: Path, python: str) -> list[tuple[str, list[int], list[str]]]:
     """(name, gpus it sees, command), in order."""
-    plan = [("fused_linear_ce", gpus[:1], [python, "tests/fused_linear_ce.py"])]
+    plan = [
+        ("fused_linear_ce", gpus[:1], [python, "tests/fused_linear_ce.py"]),
+        ("triton_kernels", gpus[:1], [python, "tests/triton_kernels.py"]),
+    ]
     if len(gpus) >= 2:
         pair = gpus[:2]
         plan += [

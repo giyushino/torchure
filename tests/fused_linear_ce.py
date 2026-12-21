@@ -9,6 +9,7 @@ run: uv run tests/fused_linear_ce.py
 import torch
 import torch.nn.functional as F
 
+from torchure.kernels import set_triton_kernels
 from torchure.loss.fused_linear_ce import fused_linear_cross_entropy
 
 
@@ -57,9 +58,13 @@ def run_case(B, S, D, V, chunk_size, ignore_frac, weighted=False, device="cuda")
 
 
 if __name__ == "__main__":
-    run_case(2, 128, 64, 1000, chunk_size=64, ignore_frac=0.1)       # uneven chunks
-    run_case(2, 256, 128, 5000, chunk_size=512, ignore_frac=0.0)     # one chunk
-    run_case(2, 4096, 1024, 151936, chunk_size=1024, ignore_frac=0.05)  # real shape
-    run_case(2, 128, 64, 1000, chunk_size=64, ignore_frac=0.5, weighted=True)
-    run_case(2, 4096, 1024, 151936, chunk_size=1024, ignore_frac=0.5, weighted=True)
+    # the triton kernels, then the pytorch path `triton_kernels: false` selects
+    for enabled in (True, False):
+        set_triton_kernels(enabled)
+        print(f"triton_kernels={enabled}")
+        run_case(2, 128, 64, 1000, chunk_size=64, ignore_frac=0.1)       # uneven chunks
+        run_case(2, 256, 128, 5000, chunk_size=512, ignore_frac=0.0)     # one chunk
+        run_case(2, 4096, 1024, 151936, chunk_size=1024, ignore_frac=0.05)  # real shape
+        run_case(2, 128, 64, 1000, chunk_size=64, ignore_frac=0.5, weighted=True)
+        run_case(2, 4096, 1024, 151936, chunk_size=1024, ignore_frac=0.5, weighted=True)
     print("all fused linear CE checks passed")

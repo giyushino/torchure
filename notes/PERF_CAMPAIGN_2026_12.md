@@ -86,3 +86,27 @@
 - **Standalone Triton BSHD RoPE (`rope_bshd`) on Llama3 (no QK-norm)**: 3-rep interleaved A/B on 1-GPU Llama3 1B `m4` was neutral (`45,486 -> 45,510 tok/s`, `+0.05%`); Inductor already fuses pure RoPE without QK-norm. Dropped.
 - **Dual CUDA gather+reduce side streams in FSDP2 (`_gather_stream` + `_reduce_stream`)**: Won on 4-GPU HSDP (`+1.05%` 0.6B `256,943 -> 259,641`, `+1.12%` & `-0.72 GiB` 4B `36,467 -> 36,639`) and FSDP 0.6B (`+0.41%`), but regressed 4-GPU FSDP 4B `m2` by `-1.58%` (`37,781 -> 37,176`) because side-stream `_foreach_copy_` gather unpack contended with GEMMs/NCCL. Kept only zero-copy `sharded_grad` + `_hsdp_stream` chaining.
 - **Removing `NCCL_P2P_LEVEL=SYS` unconditionally**: Regressed 4-GPU DDP 4B `m2` by `-1.24%` (`37,189 -> 36,728 tok/s`). Made `NCCL_P2P_LEVEL` config-aware instead so both ring-only workloads and `all_to_all` workloads get their optimal path.
+
+---
+
+## 2026-12-20 follow-up: which Triton kernels stay
+
+Reviewed the hand-written kernels against the roadmap principles (correctness
+before throughput, config-driven, small readable models).
+
+- **Reverted: `add_rmsnorm` (win 2 above, `models/norm_triton.py`).** Its own
+  A/B was +1.00% on 0.6B, +0.68% on Llama 3 1B and +0.75% on a 4B block, with no
+  memory saved. That does not pay for 176 lines, a hand-written backward with
+  no committed test, and a residual line in two models that no longer reads
+  as the architecture. It also works around Inductor's current fusion
+  choices, so a torch upgrade can erase it. The code is in `41c00d6`. The
+  cumulative +3.91% above therefore no longer applies; win 1's +3.16% does.
+- **Kept: QK-norm + RoPE** (+3.2%, -3.50 GiB on 0.6B), **KDA scan** (+46% on
+  Kimi 4B), **fused loss**.
+- **Added:** config `triton_kernels` (default true; false runs the PyTorch
+  paths), and `tests/triton_kernels.py`, values and every gradient against
+  the PyTorch versions, run by `scripts/gpu_check.py`. The rule for new
+  kernels is in `docs/architecture.md`.
+- **Not run:** all four GPUs were busy, so the new test, the fused-loss test's
+  new `triton_kernels=False` pass and throughput after the revert are written
+  but unmeasured. The test's tolerances come from the errors recorded above.

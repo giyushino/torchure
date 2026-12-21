@@ -1,6 +1,6 @@
 # torchure
 
-A minimal, high-throughput distributed training stack for language models in plain PyTorch.
+A minimal, high-throughput distributed training stack for language models in plain PyTorch, with optional Triton kernels for a few hot paths.
 
 Instead of wrapping Megatron, DeepSpeed, or `torch.distributed` sharding APIs, **torchure** implements its own device mesh, collectives, minimal DTensor, and six composable parallelisms (DDP, FSDP2, HSDP, tensor/sequence, context, expert, and pipeline parallel) from scratch. Each engine is small enough to read end-to-end, verified in CI against single-process references, and scales from a single GPU to multi-node clusters via a single JSON config.
 
@@ -12,7 +12,7 @@ Core runtime dependencies: `torch`, `numpy`, `tokenizers`, `huggingface-hub`, `p
 |---|---|
 | **Parallelism** | From-scratch DDP, FSDP2, HSDP, TP + sequence parallel, CP (ring / flex attention), EP, and PP (GPipe, 1F1B) on one composable mesh ([docs/architecture.md](docs/architecture.md)) |
 | **Models** | Qwen3 (dense), Llama 3, OLMo 3 (sliding-window), Kimi K3.1 (KDA linear attention + MLA + MoE), Inkling2 Mini (looped MoE); plus experimental masked diffusion, looped Qwen3, VLM, and DiT ([docs/models.md](docs/models.md)) |
-| **Performance** | `torch.compile`, bf16, Triton fused linear cross-entropy & KDA kernels, activation checkpointing, cached `BlockMask` document/window masking, AdamW & Muon optimizers |
+| **Performance** | `torch.compile`, bf16, optional Triton kernels (fused linear cross-entropy, QK-norm + RoPE, KDA; `triton_kernels: false` runs the PyTorch versions), activation checkpointing, cached `BlockMask` document/window masking, AdamW & Muon optimizers |
 | **Data** | On-the-fly streaming from Hugging Face Hub, HTTP, or local disk (`jsonl`, `parquet`, token shards) with dynamic dataset mixing and deterministic replay ([docs/data.md](docs/data.md)) |
 | **Operations** | Async sharded checkpoints with arbitrary mesh resharding on resume, graceful SIGTERM checkpointing, JSONL metrics, manifests, and optional W&B ([docs/operations.md](docs/operations.md)) |
 | **Fine-tuning & Inference** | Direct HF weight import/export for Qwen3 & Llama 3, chat SFT, perplexity eval, KV-cached chat REPL, and unified `state_dict` export ([docs/sft.md](docs/sft.md), [docs/inference.md](docs/inference.md)) |

@@ -22,6 +22,7 @@ optional `token_loss`, an (N,) fp32 buffer, is filled with each token's
 import torch
 
 from torchure.core.collective import all_reduce
+from torchure.kernels import triton_kernels_enabled
 
 try:
     import triton
@@ -30,6 +31,10 @@ try:
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
+
+
+def _use_triton(x: torch.Tensor) -> bool:
+    return _HAS_TRITON and triton_kernels_enabled() and x.is_cuda and len(x) > 0
 
 
 if _HAS_TRITON:
@@ -324,7 +329,7 @@ class _FusedLinearCE(torch.autograd.Function):
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         grad_hidden = torch.empty_like(hidden)
-        if _HAS_TRITON and hidden.is_cuda and N > 0:
+        if _use_triton(hidden):
             grad_weight = (
                 torch.empty_like(weight, dtype=torch.float32) if weight.requires_grad else None
             )
@@ -462,11 +467,11 @@ class _VocabParallelFusedLinearCE(torch.autograd.Function):
             grad_hidden = torch.empty_like(hidden)
             grad_weight = (
                 torch.empty_like(weight, dtype=torch.float32)
-                if (_HAS_TRITON and device.type == "cuda" and N > 0 and weight.requires_grad)
+                if (_use_triton(hidden) and weight.requires_grad)
                 else _new_grad_weight(weight)
             )
 
-        if _HAS_TRITON and device.type == "cuda" and N > 0:
+        if _use_triton(hidden):
             buf_rows = min(chunk_size, N)
             logits_buf = torch.empty((buf_rows, rows), dtype=hidden.dtype, device=device)
             local_max_buf = torch.empty((buf_rows,), dtype=torch.float32, device=device)
@@ -615,7 +620,7 @@ def fused_linear_cross_entropy(
         w = weight.to(hidden.dtype)
         row_weight = _row_weights(labels, ignore_index, weights)
         loss_sum = hidden.new_zeros((), dtype=torch.float32)
-        if _HAS_TRITON and hidden.is_cuda and N > 0:
+        if _use_triton(hidden):
             buf_rows = min(chunk_size, N)
             logits_buf = torch.empty((buf_rows, V), dtype=hidden.dtype, device=hidden.device)
             losses_buf = torch.empty((buf_rows,), dtype=torch.float32, device=hidden.device)

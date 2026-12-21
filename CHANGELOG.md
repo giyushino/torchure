@@ -41,6 +41,13 @@ How to read the evidence marks:
   changes that would lower the floor to 3.12 and the test results behind
   that.
 
+### Kernels
+
+- `triton_kernels` (default `true`): `false` runs the PyTorch code behind
+  every hand-written Triton kernel, for debugging and A/B.
+- The residual-add + RMSNorm kernel is gone from Qwen3 and Llama 3: about 1%
+  throughput for a hand-written backward (`notes/PERF_CAMPAIGN_2026_12.md`).
+
 ### Documentation
 
 - `docs/install.md`, `docs/compatibility.md`, this file.

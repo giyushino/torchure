@@ -16,7 +16,6 @@ from torchure.models.layers import (
     masked_attention,
     swiglu_ffn_dim,
 )
-from torchure.models.norm_triton import add_rmsnorm
 from torchure.models.rope_triton import qk_rmsnorm_rope
 
 
@@ -141,8 +140,9 @@ class Qwen3TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x, normed = add_rmsnorm(x, self.gqa(self.norm1(x), cos, sin, attention_mask), self.norm2)
-        return x + self.ffn(normed)
+        x = x + self.gqa(self.norm1(x), cos, sin, attention_mask)
+        x = x + self.ffn(self.norm2(x))
+        return x
 
     def tp_layout(self) -> BlockLayout:
         return BlockLayout(

@@ -13,6 +13,7 @@ graph with no graph breaks.
 import torch
 import torch.nn as nn
 
+from torchure.kernels import triton_kernels_enabled
 from torchure.models.layers import apply_rotary
 
 try:
@@ -25,7 +26,7 @@ except ImportError:
 
 
 def _use_fused(x: torch.Tensor, cos: torch.Tensor) -> bool:
-    if not _HAS_TRITON or not x.is_cuda:
+    if not _HAS_TRITON or not triton_kernels_enabled() or not x.is_cuda:
         return False
     if x.dim() != 4 or cos.dim() != 4:
         return False

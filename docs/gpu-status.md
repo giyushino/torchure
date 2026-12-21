@@ -24,8 +24,9 @@ How to read it:
   Where a number came from a non-interleaved A/B or a shared GPU, the
   source note says so and the caveat is repeated here.
 
-CI is CPU-only. Two test scripts need CUDA and are **not** in CI:
-`tests/fused_linear_ce.py` and `tests/flex_cp.py` (two CUDA devices and
+CI is CPU-only. Three test scripts need CUDA and are **not** in CI:
+`tests/fused_linear_ce.py`, `tests/triton_kernels.py` (added 2026-12-20, not
+yet run on a GPU) and `tests/flex_cp.py` (two CUDA devices and
 NCCL). `tests/bench_*.py` are benchmarks, also excluded
 (`.github/workflows/ci.yml:3-10`).
 

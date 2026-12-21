@@ -468,6 +468,28 @@ a vocab-parallel variant, optional per-token weights (masked diffusion), a
 logit softcap (Inkling2) and a per-token loss buffer (per-source loss of a
 mix).
 
+### Triton kernels
+
+The models and the loss are plain PyTorch. A few hot paths also have a
+hand-written Triton kernel, used on CUDA when Triton is importable and the
+shapes fit:
+
+| kernel | file | replaces |
+|---|---|---|
+| fused loss | `loss/fused_linear_ce.py` | `_chunk_fwd`, `_chunk_loss` and the vocab-parallel chunk loop |
+| QK-norm + RoPE | `models/rope_triton.py` | `apply_rotary(norm(x))` (Qwen3, OLMo 3) |
+| KDA scan | `models/kimi_k31/kda_triton.py` | the rest of `_kda_scan` (Kimi K3.1) |
+
+`triton_kernels: false` turns them all off (`torchure/kernels.py`).
+A new kernel needs:
+
+1. the PyTorch version kept beside it, as the fallback and the reference;
+2. a parity test of values and every gradient in `tests/triton_kernels.py`,
+   which `scripts/gpu_check.py` runs (CI has no GPU);
+3. the switch: its call site checks `triton_kernels_enabled()`;
+4. an interleaved A/B showing at least 3% end-to-end throughput on a model
+   we train, or a real memory saving. Below that, the model code stays plain.
+
 Pipeline parallel supports the `AR` objective only
 (`torchure/config.py:443-445`).
 

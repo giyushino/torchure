@@ -4,12 +4,14 @@ scripts (perplexity eval, chat repl). they run outside the Trainer: a single
 process, straight off a checkpoint dir on disk.
 """
 from torchure.checkpoint.checkpointer import Checkpointer
+from torchure.kernels import set_triton_kernels
 from torchure.models.builder import build_model
 from torchure.config import load_config  # noqa: F401 -- re-exported for the scripts
 from torchure.utils import checkpoint_dir, load_tokenizer
 
 
 def load_model_and_tokenizer(config: dict, step: int, device: str):
+    set_triton_kernels(config.get("triton_kernels", True))
     tokenizer = load_tokenizer(config["data"]["tokenizer"])
     model = build_model(config["model"]["name"], config["model"]["config"])
 

@@ -23,6 +23,7 @@ import torch
 from torchure.checkpoint.checkpointer import Checkpointer, ShardLayout
 from torchure.core.collective import all_reduce
 from torchure.config import load_config, validate
+from torchure.kernels import set_triton_kernels
 from torchure.core.mesh import Mesh, build_mesh
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
@@ -101,6 +102,7 @@ class Trainer:
         if flex_cp:
             self.config["cp"]["flex"] = True
         validate(self.config, world_size)
+        set_triton_kernels(self.config["triton_kernels"])
         self.rank = rank
         self.world_size = world_size
         self.seed = self.config["seed"]

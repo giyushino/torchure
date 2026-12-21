@@ -47,6 +47,7 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `parallelism` | `"ddp"` or `"fsdp"` | `"ddp"` | How the data parallel axes hold the model: replicated, or sharded over `dp_shard`. |
 | `compile` | bool | `true` | `torch.compile` each block's forward. |
 | `compile_mode` | string | `"default"` | The `mode` passed to `torch.compile`. |
+| `triton_kernels` | bool | `true` | Use the hand-written Triton kernels (fused loss, QK-norm + RoPE, KDA) on CUDA; false runs the PyTorch code they replace, for debugging and A/B. |
 | `activation_checkpointing` | bool | `false` | Recompute each block's activations in backward instead of storing them. |
 | `doc_mask` | bool | `false` | Attend within documents only (positions restart per document); documents are split at `data.eos_token`. Needs a model with document-mask support and causal attention. |
 | `log_every` | int | `10` | Steps between metric flushes and console summaries (every step is still recorded). |
