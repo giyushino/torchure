@@ -52,6 +52,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from torchure.models.decode_state import (
+    ConvSpec,
+    DecodeState,
+    KVSpec,
+    Plan,
+    RecurrentSpec,
+    VisitState,
+)
 from torchure.models.kimi_k31.kda_triton import can_use_triton_kda, kda_scan_triton
 from torchure.models.layers import (
     LanguageModel,
@@ -187,8 +195,8 @@ _kda_intra_compiled = torch.compile(_kda_intra, dynamic=False)
 def _kda_scan(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     log_alpha: torch.Tensor, beta: torch.Tensor,
-    chunk: int = KDA_CHUNK,
-) -> torch.Tensor:
+    chunk: int = KDA_CHUNK, state: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     the gated delta rule over a sequence (see _kda_reference), in chunks.
     q/k/v (B, S, H, D), log_alpha (B, S, H, D) <= 0, beta (B, S, H). the state
@@ -199,9 +207,14 @@ def _kda_scan(
     at once. only the state is carried chunk to chunk, two small matmuls per
     chunk, and the outputs then take one batched matmul against every
     chunk's incoming state.
+
+    state: what earlier tokens left (decoding). the scan starts from it
+    instead of zeros and returns (out, the state after the last step).
     """
     B, S, H, D = q.shape
-    if can_use_triton_kda(q, v, chunk):
+    resumed = state is not None
+    # (the kernel starts from zeros and doesn't return its state)
+    if not resumed and can_use_triton_kda(q, v, chunk):
         return kda_scan_triton(q, k, v, log_alpha, beta, chunk)
     sub = KDA_SUB if chunk % KDA_SUB == 0 else chunk
     n = -(-S // chunk)
@@ -222,19 +235,39 @@ def _kda_scan(
     u0, wk, out0, p, kl = intra(q, k, v, g, beta, sub)
     end_decay = g[..., -1, :].exp().unsqueeze(-1)                  # (B, H, N, D, 1)
 
-    state = q.new_zeros(B, H, D, D)
+    if not resumed:
+        state = q.new_zeros(B, H, D, D)
     # unbind once: indexing each chunk separately makes backward scatter
     # into a fresh full-sequence gradient for every chunk. only the incoming
-    # states are needed, so skip the last chunk's outgoing update.
+    # states are needed, so skip the last chunk's outgoing update (unless the
+    # caller wants the final state).
     writes, reads, keys, decays = (t.unbind(2) for t in (u0, wk, kl, end_decay))
     states = [state]
-    for c in range(n - 1):
+    for c in range(n if resumed else n - 1):
         u = writes[c] - reads[c] @ state
         state = decays[c] * state + keys[c].transpose(-1, -2) @ u
         states.append(state)
-    out = out0 + p @ torch.stack(states, dim=2)                    # (B, H, N, C, D)
-    out = out.reshape(B, H, n * chunk, -1)[:, :, :S]
-    return out.transpose(1, 2)
+    out = out0 + p @ torch.stack(states[:n], dim=2)                # (B, H, N, C, D)
+    out = out.reshape(B, H, n * chunk, -1)[:, :, :S].transpose(1, 2)
+    return (out, state) if resumed else out
+
+
+def _kda_step(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    log_alpha: torch.Tensor, beta: torch.Tensor, state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    one token of _kda_reference from a given fp32 state: (out, new state),
+    all inputs as _kda_scan's with S = 1. products and sums rather than
+    matmuls, which autocast would run in bf16; it compiles as part of the block.
+    """
+    q, k, v, beta = (t[:, 0].float() for t in (q, k, v, beta))     # (B, H, D), beta (B, H)
+    q = q * (q.shape[-1] ** -0.5)
+    state = state * log_alpha[:, 0].float().exp().unsqueeze(-1)
+    pred = (state * k.unsqueeze(-1)).sum(dim=-2)
+    delta = beta.unsqueeze(-1) * (v - pred)
+    state = state + k.unsqueeze(-1) * delta.unsqueeze(-2)
+    return (state * q.unsqueeze(-1)).sum(dim=-2).unsqueeze(1), state
 
 
 @torch.compiler.disable
@@ -281,12 +314,41 @@ class KimiDeltaAttention(nn.Module):
         self.out_gate_proj = nn.Linear(emb_dim, width, bias=False)
         self.out_norm = nn.RMSNorm(head_dim, eps=norm_eps)
 
-    def _conv(self, conv: nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
+    def state_specs(self) -> dict:
+        width = self.num_heads * self.head_dim
+        convs = {"q": self.q_conv, "k": self.k_conv, "v": self.v_conv}
+        return {
+            **{name: ConvSpec(width, conv.kernel_size[0]) for name, conv in convs.items()},
+            "s": RecurrentSpec((self.num_heads, self.head_dim, self.head_dim)),
+        }
+
+    def _decode_scan(self, state: VisitState, q, k, v, log_alpha, beta) -> torch.Tensor:
+        """the scan from the state earlier tokens left, leaving the new one."""
+        if state.valid is not None:
+            # a padded step neither writes nor decays: the state at the end of
+            # the row is the one at its last real token
+            real = state.valid[:, :, None]
+            k = k * real.unsqueeze(-1)
+            log_alpha = log_alpha * real.unsqueeze(-1)
+            beta = beta * real
+        before = state.read("s")
+        if q.shape[1] == 1:
+            out, after = _kda_step(q, k, v, log_alpha, beta, before)
+        else:
+            # the state is fp32: no autocast on the matmuls that update it
+            with torch.autocast(q.device.type, enabled=False):
+                out, after = _kda_scan(q, k, v, log_alpha, beta, state=before)
+        state.write("s", after)
+        return out
+
+    def _conv(self, conv: nn.Conv1d, x: torch.Tensor, state: VisitState | None = None,
+              name: str = "") -> torch.Tensor:
         # x (B, S, W) -> causal depthwise conv -> (B, S, W). written as a
         # window product instead of F.conv1d so inductor fuses it with silu
         # and avoids cudnn's slow depthwise backward
         k = conv.kernel_size[0]
-        win = F.pad(x, (0, 0, k - 1, 0)).unfold(1, k, 1)
+        x = F.pad(x, (0, 0, k - 1, 0)) if state is None else state.conv(name, x)
+        win = x.unfold(1, k, 1)
         return (win * conv.weight[:, 0, :].to(x.dtype)).sum(dim=-1)
 
     def forward(
@@ -295,6 +357,7 @@ class KimiDeltaAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         # kda uses no rope (cos / sin are ignored) and can't apply a padding
         # mask, so only the packed path (attention_mask=None) is supported
@@ -304,9 +367,9 @@ class KimiDeltaAttention(nn.Module):
         def heads(y: torch.Tensor) -> torch.Tensor:
             return y.reshape(B, S, H, D)
 
-        q = heads(F.silu(self._conv(self.q_conv, self.q_proj(x))))
-        k = heads(F.silu(self._conv(self.k_conv, self.k_proj(x))))
-        v = heads(self._conv(self.v_conv, self.v_proj(x)))
+        q = heads(F.silu(self._conv(self.q_conv, self.q_proj(x), state, "q")))
+        k = heads(F.silu(self._conv(self.k_conv, self.k_proj(x), state, "k")))
+        v = heads(self._conv(self.v_conv, self.v_proj(x), state, "v"))
         q = F.normalize(q.float(), p=2, dim=-1).to(x.dtype)
         k = F.normalize(k.float(), p=2, dim=-1).to(x.dtype)
 
@@ -317,9 +380,12 @@ class KimiDeltaAttention(nn.Module):
         log_alpha = log_alpha.clamp_min(self.gate_lower_bound)
         beta = torch.sigmoid(self.beta_proj(x))
 
-        checkpointed = self.checkpoint_scan and torch.is_grad_enabled()
-        scan = _kda_scan_checkpointed if checkpointed else _kda_scan
-        out = scan(q, k, v, log_alpha, beta).to(x.dtype)  # (B, S, H, D)
+        if state is None:
+            checkpointed = self.checkpoint_scan and torch.is_grad_enabled()
+            scan = _kda_scan_checkpointed if checkpointed else _kda_scan
+            out = scan(q, k, v, log_alpha, beta).to(x.dtype)  # (B, S, H, D)
+        else:
+            out = self._decode_scan(state, q, k, v, log_alpha, beta).to(x.dtype)
         out = self.out_norm(out.reshape(B, S, H, D))
         out = out * torch.sigmoid(self.out_gate_proj(x).reshape(B, S, H, D))
         return self.o_proj(out.reshape(B, S, H * D))
@@ -348,6 +414,8 @@ class MultiHeadLatentAttention(nn.Module):
         self.qk_rope_dim = qk_rope_dim
         self.v_head_dim = v_head_dim
         self.dsa_topk = dsa_topk
+        # decoding only: which form of the keys and values to cache (_attend_compact)
+        self.compact = True
 
         self.q_down = nn.Linear(emb_dim, q_lora_rank, bias=False)
         self.q_norm = nn.RMSNorm(q_lora_rank, eps=norm_eps)
@@ -364,6 +432,33 @@ class MultiHeadLatentAttention(nn.Module):
             self.index_k_norm = nn.RMSNorm(dsa_index_dim, eps=norm_eps)
             self.dsa_index_heads = dsa_index_heads
             self.dsa_index_dim = dsa_index_dim
+
+    def state_specs(self) -> dict:
+        if self.dsa_topk is not None:
+            raise NotImplementedError("decoding doesn't support mla's dsa_topk")
+        rope, nope = self.qk_rope_dim, self.qk_nope_dim
+        if self.compact:
+            rank = self.kv_up.in_features
+            return {"kv": KVSpec(1, rank + rope, rank)}
+        return {"kv": KVSpec(self.num_heads, nope + rope, self.v_head_dim)}
+
+    def _attend_compact(self, state: VisitState, q_nope, q_rope, latent, k_rope, scale):
+        """
+        the same attention with the normed latent cached instead of the
+        per-head keys and values kv_up makes of it. a head's key is
+        W_k latent, so its score q . (W_k latent) is (W_k^T q) . latent: move
+        W_k to the query and W_v to the output, and every head shares one key
+        and value. 16x smaller at the default shape.
+        """
+        H, nope = self.num_heads, self.qk_nope_dim
+        up = self.kv_up.weight.reshape(H, nope + self.v_head_dim, -1)
+        w_k, w_v = up[:, :nope], up[:, nope:]                       # (H, out, rank)
+        latent = latent.unsqueeze(1)                                # (B, 1, S, rank)
+        out = state.attend(
+            "kv", torch.cat([q_nope @ w_k, q_rope], dim=-1),
+            torch.cat([latent, k_rope], dim=-1), latent, scale=scale,
+        )
+        return out @ w_v.transpose(-1, -2)
 
     def _dsa_mask(self, x: torch.Tensor, S: int) -> torch.Tensor:
         """(B, 1, S, S) bool mask: causal and within each query's top-k."""
@@ -387,6 +482,7 @@ class MultiHeadLatentAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         B, S, _ = x.shape
         H = self.num_heads
@@ -399,18 +495,25 @@ class MultiHeadLatentAttention(nn.Module):
         kv_latent, k_rope = kv_raw.split(
             [kv_raw.size(-1) - self.qk_rope_dim, self.qk_rope_dim], dim=-1
         )
-        kv = self.kv_up(self.kv_norm(kv_latent))
-        kv = kv.reshape(B, S, H, self.qk_nope_dim + self.v_head_dim).transpose(1, 2)
-        k_nope, v = kv.split([self.qk_nope_dim, self.v_head_dim], dim=-1)
+        kv_latent = self.kv_norm(kv_latent)
 
         # rope only on the rope slices; k_rope is one shared head, broadcast
         q_rope = apply_rotary(q_rope, cos, sin)
         k_rope = apply_rotary(k_rope.reshape(B, S, 1, self.qk_rope_dim).transpose(1, 2), cos, sin)
+        scale = (self.qk_nope_dim + self.qk_rope_dim) ** -0.5
+        if state is not None and self.compact:
+            out = self._attend_compact(state, q_nope, q_rope, kv_latent, k_rope, scale)
+            return self._project_out(x, out)
+
+        kv = self.kv_up(kv_latent)
+        kv = kv.reshape(B, S, H, self.qk_nope_dim + self.v_head_dim).transpose(1, 2)
+        k_nope, v = kv.split([self.qk_nope_dim, self.v_head_dim], dim=-1)
         Q = torch.cat([q_nope, q_rope], dim=-1)
         K = torch.cat([k_nope, k_rope.expand(-1, H, -1, -1)], dim=-1)
 
-        scale = (self.qk_nope_dim + self.qk_rope_dim) ** -0.5
-        if attention_mask is None and self.dsa_topk is None:
+        if state is not None:
+            out = state.attend("kv", Q, K, v, scale=scale)
+        elif attention_mask is None and self.dsa_topk is None:
             out = F.scaled_dot_product_attention(Q, K, v, is_causal=True, scale=scale)
         else:
             causal = torch.ones(S, S, dtype=torch.bool, device=x.device).tril()
@@ -421,6 +524,11 @@ class MultiHeadLatentAttention(nn.Module):
                 attn_mask = attn_mask & attention_mask.bool()[:, None, None, :]
             out = F.scaled_dot_product_attention(Q, K, v, attn_mask=attn_mask, scale=scale)
 
+        return self._project_out(x, out)
+
+    def _project_out(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """gate each head of out (B, H, S, v) from the layer input, and project."""
+        B, H, S, _ = out.shape
         gate = torch.sigmoid(self.out_gate(x)).reshape(B, S, H, 1).transpose(1, 2)
         out = (out * gate).transpose(1, 2).reshape(B, S, H * self.v_head_dim)
         return self.o_proj(out)
@@ -526,16 +634,17 @@ class KimiK31Block(nn.Module):
         attention_mask: torch.Tensor | None = None,
         completed: tuple[torch.Tensor, ...] = (),
         has_partial: bool = True,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         if not self.use_attn_res:
-            x = x + self.attn(self.norm1(x), cos, sin, attention_mask)
+            x = x + self.attn(self.norm1(x), cos, sin, attention_mask, state)
             x = x + self.ffn(self.norm2(x))
             return x
 
         # x is the current block's partial sum (zeros at a block boundary)
         sources = list(completed) + ([x] if has_partial else [])
         h = attn_res_mix(sources, self.attn_res_q_attn, self.attn_res_norm)
-        partial = x + self.attn(self.norm1(h), cos, sin, attention_mask)
+        partial = x + self.attn(self.norm1(h), cos, sin, attention_mask, state)
         h = attn_res_mix([*completed, partial], self.attn_res_q_mlp, self.attn_res_norm)
         return partial + self.ffn(self.norm2(h))
 
@@ -718,6 +827,29 @@ class KimiK31(LanguageModel):
         """
         return [moe.experts for moe in self.moe_layers()]
 
+    @property
+    def compact_mla(self) -> bool:
+        """
+        decoding: cache mla's latent (True) or its expanded per-head keys and
+        values. it changes decode_plan, so set it before building a state.
+        """
+        return all(b.attn.compact for b in self.blocks
+                   if isinstance(b.attn, MultiHeadLatentAttention))
+
+    @compact_mla.setter
+    def compact_mla(self, compact: bool) -> None:
+        for block in self.blocks:
+            if isinstance(block.attn, MultiHeadLatentAttention):
+                block.attn.compact = compact
+
+    def decode_plan(self) -> Plan:
+        """
+        kda: three conv tails and the (H, D, D) recurrent matrix; mla: kv.
+        the attention residuals mix values of one token over depth, so a
+        one-token forward recomputes them.
+        """
+        return [block.attn.state_specs() for block in self.blocks]
+
     def balance_step(self, reduce=None) -> dict[str, torch.Tensor]:
         """router-bias load balancing over every moe layer (moe.balance_router_bias)."""
         return balance_router_bias(self.moe_layers(), self.router_bias_rate, reduce)
@@ -728,8 +860,13 @@ class KimiK31(LanguageModel):
         attention_mask: torch.Tensor | None = None,
         return_hidden_states: bool = False,
         return_final_hidden: bool = False,
+        state: DecodeState | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        position_ids, attention_mask, cacheable = positions(x, attention_mask)
+        if state is not None:
+            assert attention_mask is None, "decoding takes its padding from state.valid"
+            position_ids, cacheable = state.position_ids, False
+        else:
+            position_ids, attention_mask, cacheable = positions(x, attention_mask)
 
         emb = to_compute_dtype(self.token_emb(x))
         cos, sin = self.rope(position_ids, cacheable=cacheable)
@@ -742,8 +879,10 @@ class KimiK31(LanguageModel):
 
         if not self.use_attn_res:
             h = emb
-            for block in self.blocks:
-                if use_checkpoint:
+            for i, block in enumerate(self.blocks):
+                if state is not None:
+                    h = block(h, cos, sin, state=state.visit(i))
+                elif use_checkpoint:
                     h = checkpoint(block, h, cos, sin, attention_mask, use_reentrant=False)
                 else:
                     h = block(h, cos, sin, attention_mask)
@@ -755,7 +894,9 @@ class KimiK31(LanguageModel):
             for i, block in enumerate(self.blocks):
                 has_partial = (i % self.attn_res_block_size) != 0
                 args = (partial, cos, sin, attention_mask, tuple(completed), has_partial)
-                if use_checkpoint:
+                if state is not None:
+                    partial = block(*args, state=state.visit(i))
+                elif use_checkpoint:
                     partial = checkpoint(block, *args, use_reentrant=False)
                 else:
                     partial = block(*args)

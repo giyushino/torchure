@@ -150,7 +150,12 @@ def sort_by_expert(
     # with it the result) doesn't depend on the sort's tie-breaking
     order = flat.argsort(stable=True)
     k = indices.shape[1]
-    counts = torch.bincount(flat, minlength=num_experts)
+    if torch.is_grad_enabled():
+        counts = torch.bincount(flat, minlength=num_experts)
+    else:
+        # the same counts at a fixed size: bincount's output length depends on
+        # the data, which decoding can't compile or record in a cuda graph
+        counts = flat.new_zeros(num_experts).scatter_add_(0, flat, torch.ones_like(flat))
     return order // k, order % k, counts
 
 

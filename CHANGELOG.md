@@ -18,6 +18,19 @@ How to read the evidence marks:
 
 ## Unreleased
 
+### Decoding through the training module (CPU)
+
+- `model(ids, state=...)`: every causal model can decode from saved state,
+  through the protocol in `models/decode_state.py`. `decode_plan()` says what
+  each layer visit keeps (KV, conv tails, recurrent state), `ReferenceState` is
+  a slow, simple implementation, and faster ones live outside torchure (`ummm`).
+  Covers Qwen3, Llama 3, OLMo 3 windows, looped Qwen3 (every loop pass has its
+  own state), Kimi K3.1 (KDA, compact MLA) and Inkling2 mini.
+  `state=None`, the default, is the unchanged training path.
+  `CachedDecoder` and `chat.py` are as before.
+- `FSDP.full_params(dtype=None)`: the full weights, one unit at a time, without
+  writing a checkpoint. Collective, between steps.
+
 ### Llama 3.1 RoPE and HF import (CPU)
 
 - Llama 3.1 / 3.2 scaled RoPE: `rope_scaling` on `llama3`, read by the HF

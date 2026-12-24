@@ -28,7 +28,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchure.models.dense import BlockLayout, DenseDecoder, combine_heads, split_heads
+from torchure.models.decode_state import VisitState
+from torchure.models.dense import (
+    BlockLayout,
+    DenseDecoder,
+    combine_heads,
+    dense_kv_spec,
+    split_heads,
+)
 from torchure.models.layers import (
     BlockMask,
     RotaryEmbedding,
@@ -101,15 +108,22 @@ class Llama3Attention(nn.Module):
         V = split_heads(self.v_proj(x), self.head_dim)
         return Q, K, V
 
+    def kv_spec(self):
+        return dense_kv_spec(self)
+
     def forward(
         self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         Q, K, V = self.project_qkv(x, cos, sin)
-        out = self.scaled_self_attention(Q, K, V, attention_mask)
+        if state is None:
+            out = self.scaled_self_attention(Q, K, V, attention_mask)
+        else:
+            out = state.attend("kv", Q, K, V)
         return self.o_proj(combine_heads(out, self.head_dim))
 
 
@@ -129,8 +143,9 @@ class Llama3TransformerBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, attention_mask)
+        x = x + self.attn(self.norm1(x), cos, sin, attention_mask, state)
         x = x + self.ffn(self.norm2(x))
         return x
 

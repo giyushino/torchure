@@ -63,6 +63,7 @@ import torch.nn.functional as F
 from torch.nn.attention.flex_attention import AuxRequest, flex_attention
 from torch.utils.checkpoint import checkpoint
 
+from torchure.models.decode_state import ConvSpec, DecodeState, KVSpec, Plan, VisitState
 from torchure.models.layers import (
     FLEX_BLOCK,
     LanguageModel,
@@ -285,12 +286,20 @@ class ShortConv(nn.Module):
         x: torch.Tensor,
         key_mask: torch.Tensor | None = None,
         taps_from: torch.Tensor | None = None,
+        state: VisitState | None = None,
+        name: str = "",
     ) -> torch.Tensor:
+        """state / name: when decoding, where the inputs before x are kept."""
         B, S, width = x.shape
-        # padding is zeros to the conv, like the tokens before the sequence
-        context = x if key_mask is None else x * key_mask[:, :, None].to(x.dtype)
+        if state is None:
+            # padding is zeros to the conv, like the tokens before the sequence
+            context = x if key_mask is None else x * key_mask[:, :, None].to(x.dtype)
+            context = F.pad(context, (0, 0, self.kernel - 1, 0))
+        else:
+            # (right padding comes after every real token: no need to zero it)
+            context = state.conv(name, x)
         # (B, S, width, kernel), the last dim running back in time
-        windows = F.pad(context, (0, 0, self.kernel - 1, 0)).unfold(1, self.kernel, 1).flip(-1)
+        windows = context.unfold(1, self.kernel, 1).flip(-1)
         taps = self.taps.t().to(x.dtype)                                 # (width, kernel)
         if self.tap_proj is not None:
             dynamic = self.tap_proj(taps_from).reshape(B, S, self.num_heads, 1, self.kernel)
@@ -353,6 +362,7 @@ class InklingAttention(nn.Module):
         k_in: torch.Tensor,
         v_in: torch.Tensor,
         key_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         """x is the query-side input: it also drives the bias, the sink and the gate."""
         B, S, _ = x.shape
@@ -361,21 +371,29 @@ class InklingAttention(nn.Module):
         q = l2_clip(self.q_proj(x).reshape(B, S, H, d).float() * self.q_scale, self.qk_clip)
         rel = self.rel_proj(x).reshape(B, S, H, self.rel_dim).float() * self.rel_scale
         rel = l2_clip(rel, self.rel_clip)
-        if self.window is None and S > self.log_scale_floor:
+        if self.window is None and state is not None:
+            # by true position, however few tokens this call has. always
+            # computed (it is exactly 1 up to the floor): no branch on data
+            position = (state.position_ids + 1) / self.log_scale_floor
+            tau = 1.0 + self.log_scale_alpha * torch.log(position.clamp(min=1.0))
+            q, rel = q * tau[:, :, None, None], rel * tau[:, :, None, None]
+        elif self.window is None and S > self.log_scale_floor:
             position = torch.arange(1, S + 1, device=x.device) / self.log_scale_floor
             tau = 1.0 + self.log_scale_alpha * torch.log(position.clamp(min=1.0))
             q, rel = q * tau[:, None, None], rel * tau[:, None, None]
-        k = self.k_conv(self.k_proj(k_in), key_mask, k_in).reshape(B, S, K, d)
+        k = self.k_conv(self.k_proj(k_in), key_mask, k_in, state, "k").reshape(B, S, K, d)
         k = l2_clip(k.float(), self.qk_clip)
-        v = rms(self.v_conv(self.v_proj(v_in), key_mask, v_in).reshape(B, S, K, d), self.norm_eps)
+        v = self.v_conv(self.v_proj(v_in), key_mask, v_in, state, "v").reshape(B, S, K, d)
+        v = rms(v, self.norm_eps)
 
         dtype = v.dtype
-        out = sink_attention(
-            q.to(dtype).transpose(1, 2), k.to(dtype).transpose(1, 2), v.transpose(1, 2),
-            (rel.to(dtype) @ self.rel_bank.to(dtype)).transpose(1, 2),
-            self.sink_proj(x).transpose(1, 2),
-            self.window, key_mask,
-        )
+        q, k, v = q.to(dtype).transpose(1, 2), k.to(dtype).transpose(1, 2), v.transpose(1, 2)
+        rel_logits = (rel.to(dtype) @ self.rel_bank.to(dtype)).transpose(1, 2)
+        sink = self.sink_proj(x).transpose(1, 2)
+        if state is None:
+            out = sink_attention(q, k, v, rel_logits, sink, self.window, key_mask)
+        else:
+            out = state.attend("kv", q, k, v, rel_logits=rel_logits, sink=sink)
         out = out.transpose(1, 2).reshape(B, S, H * d)
         return self.o_proj(out * torch.sigmoid(self.out_gate(x)))
 
@@ -501,6 +519,7 @@ class InklingLayer(nn.Module):
         sources: tuple[torch.Tensor, ...],
         key_mask: torch.Tensor | None = None,
         messages: tuple[torch.Tensor, ...] | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         """
         x: the current block's partial sum; at a block boundary, the previous
@@ -523,13 +542,28 @@ class InklingLayer(nn.Module):
         inputs = [norms[i % len(norms)](h) for i, h in enumerate(inputs)]
         q_in, k_in, v_in = inputs if len(inputs) == 3 else inputs * 3
 
-        out = self.attn_conv(self.attn(q_in, k_in, v_in, key_mask), key_mask)
+        out = self.attn(q_in, k_in, v_in, key_mask, state)
+        out = self.attn_conv(out, key_mask, None, state, "attn_out")
         partial = out if self.is_boundary else x + out
 
         h = depth_mix((*sources, rms(partial, self.norm_eps)), self.ffn_res_q)[0]
         if messages is not None:
             h = self.message_gates[3](h, messages[3])
-        return partial + self.ffn_conv(self.ffn(self.norm2(h)), key_mask)
+        return partial + self.ffn_conv(self.ffn(self.norm2(h)), key_mask, None, state, "ffn_out")
+
+
+    def decode_spec(self) -> dict:
+        """the state of one visit of this layer."""
+        attn = self.attn
+        d = attn.head_dim
+        width = self.attn_conv.taps.shape[1]
+        return {
+            "kv": KVSpec(attn.num_kv_heads, d, d, attn.window),
+            "k": ConvSpec(attn.num_kv_heads * d, attn.k_conv.kernel),
+            "v": ConvSpec(attn.num_kv_heads * d, attn.v_conv.kernel),
+            "attn_out": ConvSpec(width, self.attn_conv.kernel),
+            "ffn_out": ConvSpec(width, self.ffn_conv.kernel),
+        }
 
 
 def run_layers(
@@ -541,11 +575,14 @@ def run_layers(
     use_checkpoint: bool,
     previous: tuple[torch.Tensor, ...] | None = None,
     message_q: torch.Tensor | None = None,
+    state: DecodeState | None = None,
+    visit: int = 0,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """
     `layers` in order; returns the last partial sum and the sources, grown at
     each block boundary. previous / message_q: the last pass's (rmsnormed)
     block sums and each layer's queries over them, in a core's later passes.
+    state / visit: when decoding, and the index of the first layer's visit.
     """
     for i, layer in enumerate(layers):
         if layer.is_boundary:
@@ -554,7 +591,8 @@ def run_layers(
         if use_checkpoint:
             x = checkpoint(layer, x, sources, key_mask, messages, use_reentrant=False)
         else:
-            x = layer(x, sources, key_mask, messages)
+            x = layer(x, sources, key_mask, messages,
+                      None if state is None else state.visit(visit + i))
     return x, sources
 
 
@@ -589,6 +627,8 @@ class InklingCore(nn.Module):
         x: torch.Tensor,
         sources: tuple[torch.Tensor, ...],
         key_mask: torch.Tensor | None = None,
+        state: DecodeState | None = None,
+        visit: int = 0,
     ) -> tuple[torch.Tensor, ...]:
         """
         returns (the last pass's partial sum, *the rmsnormed sums of the
@@ -596,12 +636,13 @@ class InklingCore(nn.Module):
         add to their sources.
         """
         previous = None
-        for _ in range(self.num_passes):
+        for p in range(self.num_passes):
             h, grown = run_layers(
                 self.layers, x, sources, key_mask, self.norm_eps,
                 # per layer application: checkpointing the whole core would
                 # recompute (and hold) every pass at once
                 self.activation_checkpointing, previous, self.message_q,
+                state, visit + p * len(self.layers),
             )
             # past the given sources and this pass's entry (x itself)
             finished = grown[len(sources) + 1 :]
@@ -734,6 +775,19 @@ class Inkling2(LanguageModel):
             layer.attn.o_proj.weight.data.mul_(residual_scale)
             layer.ffn.experts.down.weight.data.mul_(residual_scale)
 
+    def decode_plan(self) -> Plan:
+        """
+        one entry per layer visit: every pass through the core has its own.
+        depth mixes and messages combine values of one token, so a later call
+        recomputes them and they are not state.
+        """
+        plan = []
+        for block in self.blocks:
+            looped = isinstance(block, InklingCore)
+            layers = list(block.layers) * block.num_passes if looped else [block]
+            plan += [layer.decode_spec() for layer in layers]
+        return plan
+
     def tp_plan(self, tp_size: int, vocab_parallel: bool = True) -> dict[str, list[nn.Module]]:
         """
         vocab only. the tp engine shards (b, s, d) regions with one input, and
@@ -781,14 +835,16 @@ class Inkling2(LanguageModel):
         """
         return balance_router_bias(self.moe_layers(), self.router_bias_rate, reduce)
 
-    def run_block(self, block: nn.Module, x: torch.Tensor, sources, key_mask):
+    def run_block(self, block: nn.Module, x: torch.Tensor, sources, key_mask,
+                  state: DecodeState | None = None, visit: int = 0):
         use_checkpoint = self.activation_checkpointing and torch.is_grad_enabled()
         if isinstance(block, InklingCore):
             block.activation_checkpointing = use_checkpoint
-            h, *finished = block(x, sources, key_mask)
+            h, *finished = block(x, sources, key_mask, state, visit)
             # the core's entry and the blocks its last pass finished
             return h, (*sources, rms(x, self.norm_eps), *finished)
-        return run_layers([block], x, sources, key_mask, self.norm_eps, use_checkpoint)
+        return run_layers([block], x, sources, key_mask, self.norm_eps, use_checkpoint,
+                          state=state, visit=visit)
 
     def forward(
         self,
@@ -796,20 +852,26 @@ class Inkling2(LanguageModel):
         attention_mask: torch.Tensor | None = None,
         return_hidden_states: bool = False,
         return_final_hidden: bool = False,
+        state: DecodeState | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """
         x: token ids (B, S). attention_mask (B, S), False on padding: padded
         tokens are not attended to and are zeros to the convs. positions are
         the row index either way (there is no absolute position).
+        state: what earlier calls left behind (models/decode_state.py); x is
+        then the tokens after it, and padding is state.valid.
         """
+        assert state is None or attention_mask is None, "decoding takes its padding from state.valid"
         key_mask = None if attention_mask is None else attention_mask.bool()
         # (cast after the norm: its fp32 gain would make the stream fp32)
         h = to_compute_dtype(self.emb_norm(self.token_emb(x)))
         hidden_states: list[torch.Tensor] = [h] if return_hidden_states else []
 
         sources: tuple[torch.Tensor, ...] = ()
+        visit = 0
         for block in self.blocks:
-            h, sources = self.run_block(block, h, sources, key_mask)
+            h, sources = self.run_block(block, h, sources, key_mask, state, visit)
+            visit += len(block.layers) * block.num_passes if isinstance(block, InklingCore) else 1
             if return_hidden_states:
                 hidden_states.append(h)
         h = depth_mix((*sources, rms(h, self.norm_eps)), self.final_res_q)[0]

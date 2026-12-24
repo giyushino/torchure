@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from torchure.models.decode_state import DecodeState, KVSpec, Plan
 from torchure.models.layers import LanguageModel, doc_mask, positions, to_compute_dtype
 
 
@@ -19,6 +20,12 @@ def combine_heads(x: torch.Tensor, head_dim: int) -> torch.Tensor:
     """(B, heads, S, head_dim) -> (B, S, heads * head_dim)."""
     B, heads, S, _ = x.shape
     return x.transpose(1, 2).reshape(B, S, heads * head_dim)
+
+
+def dense_kv_spec(attention: nn.Module, window: int | None = None) -> KVSpec:
+    """the kv cache of an attention with `num_kv_heads` heads of `head_dim`."""
+    d = attention.head_dim
+    return KVSpec(attention.num_kv_heads, d, d, window)
 
 
 @dataclass(frozen=True)
@@ -134,6 +141,17 @@ class DenseDecoder(LanguageModel):
             return checkpoint(block, x, *args, use_reentrant=False)
         return block(x, *args)
 
+    def decode_block(self, block: nn.Module, x: torch.Tensor, cos, sin, state: DecodeState,
+                     visit: int) -> tuple[torch.Tensor, int]:
+        """(the block's output, the index of the next visit)."""
+        return block(x, cos, sin, None, state.visit(visit)), visit + 1
+
+    def decode_plan(self) -> Plan:
+        """one kv cache per block; a block's attention knows its own shape."""
+        if not getattr(self, "causal", True):
+            raise NotImplementedError("a bidirectional model has no next token to decode")
+        return [{"kv": block.tp_layout().attention.kv_spec()} for block in self.blocks]
+
     def document_mask(self, ids: torch.Tensor):
         position_ids, masks = doc_mask(ids, self.doc_mask_eos)
         return position_ids, masks[None]
@@ -145,12 +163,20 @@ class DenseDecoder(LanguageModel):
         return_hidden_states: bool = False,
         return_final_hidden: bool = False,
         inputs_embeds: torch.Tensor | None = None,
+        state: DecodeState | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """
         x: token ids (B, S). inputs_embeds, if given, replaces token_emb(x)
         (the vlm splices image features in); x still sets the positions.
+        state: what earlier calls left behind (models/decode_state.py); x is
+        then the tokens after it, and padding is state.valid.
         """
-        if self.doc_mask_eos is not None and attention_mask is None:
+        if state is not None:
+            assert attention_mask is None and self.doc_mask_eos is None, (
+                "decoding takes its padding from state.valid and has no document mask"
+            )
+            position_ids, cacheable = state.position_ids, False
+        elif self.doc_mask_eos is not None and attention_mask is None:
             position_ids, attention_mask = self.document_mask(x)
             cacheable = False
         else:
@@ -160,8 +186,12 @@ class DenseDecoder(LanguageModel):
         cos, sin = self.rope(position_ids, cacheable=cacheable)
         hidden_states: list[torch.Tensor] = [x] if return_hidden_states else []
 
+        visit = 0
         for block in self.blocks:
-            x = self.run_block(block, x, cos, sin, attention_mask)
+            if state is None:
+                x = self.run_block(block, x, cos, sin, attention_mask)
+            else:
+                x, visit = self.decode_block(block, x, cos, sin, state, visit)
             if return_hidden_states:
                 hidden_states.append(x)
 

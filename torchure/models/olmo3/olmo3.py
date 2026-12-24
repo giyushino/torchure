@@ -30,7 +30,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchure.models.dense import BlockLayout, DenseDecoder, combine_heads, split_heads
+from torchure.models.decode_state import VisitState
+from torchure.models.dense import (
+    BlockLayout,
+    DenseDecoder,
+    combine_heads,
+    dense_kv_spec,
+    split_heads,
+)
 from torchure.models.layers import (
     FLEX_BLOCK,
     RotaryEmbedding,
@@ -155,18 +162,25 @@ class Olmo3Attention(nn.Module):
             attn_mask = attn_mask & attention_mask.bool()[:, None, None, :]
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
 
+    def kv_spec(self):
+        return dense_kv_spec(self, self.sliding_window)
+
     def forward(
         self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
         B, S, _ = x.shape
         Q = qk_rmsnorm_rope(self.q_proj(x).reshape(B, S, -1, self.head_dim), self.q_norm, cos, sin)
         K = qk_rmsnorm_rope(self.k_proj(x).reshape(B, S, -1, self.head_dim), self.k_norm, cos, sin)
         V = split_heads(self.v_proj(x), self.head_dim)
-        out = self.scaled_self_attention(Q, K, V, attention_mask)
+        if state is None:
+            out = self.scaled_self_attention(Q, K, V, attention_mask)
+        else:
+            out = state.attend("kv", Q, K, V)
         return self.o_proj(combine_heads(out, self.head_dim))
 
 
@@ -197,8 +211,9 @@ class Olmo3TransformerBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        state: VisitState | None = None,
     ) -> torch.Tensor:
-        x = x + self.post_attn_norm(self.attn(x, cos, sin, attention_mask))
+        x = x + self.post_attn_norm(self.attn(x, cos, sin, attention_mask, state))
         x = x + self.post_ffn_norm(self.ffn(x))
         return x
 

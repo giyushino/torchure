@@ -128,13 +128,26 @@ class LoopedCore(nn.Module):
                 state = self.one_loop(state, e, cos, sin, attention_mask)
         return state
 
-    def one_loop(self, state, e, cos, sin, attention_mask):
+    def decode(self, x, cos, sin, state, visit: int):
+        """`forward` at num_loops, each layer visit with its own state."""
+        e, x = x, (torch.zeros_like(x) if self.injection != "none" else x)
+        for _ in range(self.num_loops):
+            x = self.injected(x, e)
+            for layer in self.layers:
+                x = layer(x, cos, sin, None, state.visit(visit))
+                visit += 1
+        return x, visit
+
+    def injected(self, state, e):
+        """a loop's input: the state so far with the prelude's output e added."""
         if self.injection == "add":
-            x = state + e
-        elif self.injection == "linear":
-            x = self.inject(torch.cat([state, e], dim=-1))
-        else:
-            x = state
+            return state + e
+        if self.injection == "linear":
+            return self.inject(torch.cat([state, e], dim=-1))
+        return state
+
+    def one_loop(self, state, e, cos, sin, attention_mask):
+        x = self.injected(state, e)
         for layer in self.layers:
             if self.activation_checkpointing and torch.is_grad_enabled():
                 x = checkpoint(layer, x, cos, sin, attention_mask, use_reentrant=False)
@@ -307,6 +320,29 @@ class LoopedQwen3(Qwen3):
             for block in self.blocks
         ]
         return {**super().pp_plan(), "costs": costs}
+
+    def decode_plan(self) -> list[dict]:
+        """
+        prelude, then core layers x num_loops, then coda: loops share weights,
+        not keys. reads the current num_loops, so changing it needs a new state.
+        """
+        if not self.causal:
+            raise NotImplementedError("a bidirectional model has no next token to decode")
+        if self.core.state_init_std:
+            raise NotImplementedError(
+                "state_init_std draws new noise in every forward, so a token's keys would "
+                "not be the ones a later forward recomputes"
+            )
+        plan = []
+        for block in self.blocks:
+            layers = list(block.layers) * block.num_loops if isinstance(block, LoopedCore) else [block]
+            plan += [{"kv": layer.gqa.kv_spec()} for layer in layers]
+        return plan
+
+    def decode_block(self, block, x, cos, sin, state, visit):
+        if isinstance(block, LoopedCore):
+            return block.decode(x, cos, sin, state, visit)
+        return super().decode_block(block, x, cos, sin, state, visit)
 
     def run_block(self, block: nn.Module, x: torch.Tensor, *args) -> torch.Tensor:
         if isinstance(block, LoopedCore):

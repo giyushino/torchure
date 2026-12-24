@@ -72,6 +72,10 @@ class LanguageModel(nn.Module):
     def pp_plan(self) -> dict:
         raise NotImplementedError(f"{type(self).__name__} doesn't support pipeline parallel")
 
+    def decode_plan(self) -> list[dict]:
+        """the state each layer visit carries between tokens (models/decode_state.py)."""
+        raise NotImplementedError(f"{type(self).__name__} doesn't support decoding")
+
     def ep_plan(self) -> list[nn.Module]:
         """the expert banks expert parallel shards; none for a dense model."""
         return []

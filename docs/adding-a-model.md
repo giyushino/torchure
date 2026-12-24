@@ -238,6 +238,21 @@ What PP needs from the model:
   because its core is one entry of `blocks` that runs several times
   (`torchure/models/looped/looped.py:92-101`).
 
+### `decode_plan()`
+
+What the model must remember between tokens to be sampled without rerunning
+its prefix: one dict of named specs (`KVSpec`, `ConvSpec`, `RecurrentSpec`) per
+layer *visit*, so a looped layer has several. `forward(..., state=None)` hands
+each visit's state to its block, whose attention goes through
+`state.attend(...)`, and takes positions from `state.position_ids`.
+`torchure/models/decode_state.py` is the protocol, and its first docstring the
+rules. A `DenseDecoder` only needs `kv_spec()` on its attention and `state`
+passed through. Without a plan a model trains normally and raises
+`NotImplementedError` when asked to decode.
+
+Test it with `check()` from `tests/decode_state.py`: whatever way the prompt is
+cut up, decoding must equal the full forward.
+
 ## Expert parallel (MoE models only)
 
 `ep_plan()` returns the model's `ExpertBank` modules

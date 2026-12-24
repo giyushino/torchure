@@ -56,7 +56,7 @@ the head weight).
   immediately without stalling the compute stream or waiting a full unit.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
 import torch
@@ -796,6 +796,68 @@ class FSDP:
         """`param`'s true unsharded shape (its local shard may be padded)."""
         entry = self._by_param.get(id(param))
         return tuple(param.shape) if entry is None else entry[1].full_shape
+
+    def full_params(
+        self, dtype: torch.dtype | None = None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """
+        every parameter's full value as (name in model.named_parameters(),
+        tensor), padding removed, in `dtype` (None: as it is stored). for
+        copying the weights elsewhere, e.g. into an inference model. buffers
+        are not included: fsdp keeps them whole on every rank.
+
+        collective along shard_dim: every rank has to iterate it, and to the
+        same point. call it between steps, when every param points at its
+        shard. each name comes once (a tied weight under its first name), in
+        unit order, which is not named_parameters()'s.
+
+        a unit is gathered when the iterator reaches it and freed when it moves
+        on, so at most one unit is held twice. shards are cast before they
+        travel. a yielded tensor is a fresh copy, except those fsdp never split
+        (frozen params; everything when the shard axis has size 1): they are
+        the live weights when `dtype` changes nothing.
+        """
+        # checked here and not at the first next(), hence the inner generator
+        for unit in self._units:
+            self._assert_free(unit)
+        return self._full_params(dtype)
+
+    def _assert_free(self, unit: _Unit) -> None:
+        assert unit.status == _FREE, (
+            f"unit {unit.index} is {unit.status}; read the full weights between steps, "
+            "when every param points at its shard (reshard() after a forward with no backward)"
+        )
+
+    def _full_params(self, dtype: torch.dtype | None) -> Iterator[tuple[str, torch.Tensor]]:
+        for unit in self._units:
+            self._assert_free(unit)
+            by_dtype: dict[torch.dtype, list[_ParamState]] = {}
+            for st in unit.params:
+                by_dtype.setdefault(dtype or st.sharded.dtype, []).append(st)
+            for send_dtype, states in by_dtype.items():
+                flat = torch.empty(
+                    sum(st.sharded.numel() for st in states),
+                    dtype=send_dtype, device=states[0].sharded.device,
+                )
+                sizes = [st.sharded.numel() for st in states]
+                torch._foreach_copy_(
+                    [part.view_as(st.sharded)
+                     for part, st in zip(flat.split(sizes), states, strict=True)],
+                    [st.sharded for st in states],
+                )
+                # (ranks, one rank's flat shards)
+                ranks = all_gather(flat[None], self.mesh, self.shard_dim)
+                for st, part in zip(states, ranks.split(sizes, dim=1), strict=True):
+                    # dim 0 of the param runs over the ranks, padding last
+                    full = torch.empty(
+                        (len(part) * len(st.sharded), *st.full_shape[1:]),
+                        dtype=send_dtype, device=part.device,
+                    )
+                    full.view_as(part).copy_(part)
+                    yield st.name, full[: st.full_shape[0]]
+        for name, param in self.model.named_parameters():
+            if id(param) not in self._by_param:
+                yield name, param.detach().to(dtype or param.dtype)
 
     def prepare_backward(self) -> None:
         """
