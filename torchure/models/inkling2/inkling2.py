@@ -37,9 +37,11 @@ reference in transformers (`models/inkling2_loop`):
 
 two things are done differently from the reference, for training:
 
-  - the reference materializes (B, H, S, S) scores for every layer. here a
-    sliding layer scores each chunk of `window` queries against the keys
-    it can see (at most 2 * window - 1), so the cost is O(S * window).
+  - the reference materializes (B, H, S, S) scores for every layer. on cuda
+    both sliding and full layers use FlexAttention with cached `BlockMask`
+    and exact `sigmoid(lse - sink)` scaling; on cpu a sliding layer scores
+    chunks of `window` queries against at most `2 * window - 1` keys
+    (O(S * window)).
   - the routed experts are one stacked bank driven by a sort and a grouped
     matmul (models/moe.py), which is also what expert parallel shards.
 

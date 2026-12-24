@@ -96,7 +96,7 @@ The trainer picks its **sync axis** from this: `dp_cp` when cp > 1, else
 | `broadcast` | same, in place | `src` is a coordinate in the group, not a global rank |
 | `all_gather` | x group | ordered by coordinate; optional caller-owned output buffer (dim 0 only) |
 | `reduce_scatter` | / group | needs an even split; `all_gather(reduce_scatter(x)) == all_reduce(x)` |
-| `all_to_all` | same, new tensor | even, or uneven with `input_splits` / `output_splits` (expert dispatch); sync only |
+| `all_to_all` | same, new tensor | even, or uneven with `input_splits` / `output_splits` (expert dispatch, sharded Muon / HyperBall); `async_op` on uneven |
 | `ring_send_recv` | same, new tensor | send to coord+shift, receive from coord-shift, as one batched op |
 | `send_recv` | same, in place | directed p2p; a send and a recv to the same neighbour must be one call |
 
@@ -115,10 +115,9 @@ Rules a caller relies on:
   backend explicitly because these paths are chosen by backend name
   (`torchure/train/train.py:86-90`).
 
-`core/placement.py` (`Shard`, `Replicate`, `Partial` value types) and
-`core/dtensor.py` (a bookkeeping wrapper with an explicit `redistribute`
-table) name layouts. Unlike PyTorch's DTensor this is not a dispatch
-subclass: ops do not propagate placements.
+`core/placement.py` provides local sharding math (`Shard` for even dim
+splits and `padded_chunk` for zero-padded uneven splits) without wrapping
+parameters in a tensor subclass: params stay plain `nn.Parameter` tensors.
 
 ## How each engine hooks into the model
 

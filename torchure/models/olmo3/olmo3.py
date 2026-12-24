@@ -15,8 +15,9 @@ deliberate deviations (so the trainer's tp/sp works, see tp_plan):
     norms the flattened (heads*head_dim) q/k jointly; per-head is the form
     the olmo 3 paper describes ("normalized per head") and the only form
     that stays correct when heads are sharded over tp.
-  - sliding window is an explicit bool mask on top of sdpa instead of a
-    flash-attention window argument; same math, more memory at long seq.
+  - sliding window uses cached FlexAttention (`causal_block_mask`) on cuda
+    when packed without padding, and falls back to an explicit bool mask over
+    sdpa on cpu or with padding.
 
 defaults are the real 7b shape. trainer contract, same as qwen3: `blocks`,
 `norm`, `lm_head.weight`, `init_weights()`, `tp_plan()`,
@@ -29,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchure.models.dense import BlockLayout, DenseDecoder
+from torchure.models.dense import BlockLayout, DenseDecoder, combine_heads, split_heads
 from torchure.models.layers import (
     FLEX_BLOCK,
     RotaryEmbedding,
@@ -132,14 +133,6 @@ class Olmo3Attention(nn.Module):
         self.q_norm = nn.RMSNorm(head_dim, eps=norm_eps)
         self.k_norm = nn.RMSNorm(head_dim, eps=norm_eps)
 
-    def split_heads(self, x: torch.Tensor) -> torch.Tensor:
-        B, S, width = x.shape
-        return x.reshape(B, S, width // self.head_dim, self.head_dim).transpose(1, 2)
-
-    def combine_heads(self, x: torch.Tensor) -> torch.Tensor:
-        B, heads, S, _ = x.shape
-        return x.transpose(1, 2).reshape(B, S, heads * self.head_dim)
-
     def scaled_self_attention(self, Q, K, V, attention_mask):
         # (context parallel replaces this method with ring attention)
         S = Q.size(-2)
@@ -172,9 +165,9 @@ class Olmo3Attention(nn.Module):
         B, S, _ = x.shape
         Q = qk_rmsnorm_rope(self.q_proj(x).reshape(B, S, -1, self.head_dim), self.q_norm, cos, sin)
         K = qk_rmsnorm_rope(self.k_proj(x).reshape(B, S, -1, self.head_dim), self.k_norm, cos, sin)
-        V = self.split_heads(self.v_proj(x))
+        V = split_heads(self.v_proj(x), self.head_dim)
         out = self.scaled_self_attention(Q, K, V, attention_mask)
-        return self.o_proj(self.combine_heads(out))
+        return self.o_proj(combine_heads(out, self.head_dim))
 
 
 class Olmo3TransformerBlock(nn.Module):
@@ -258,24 +251,6 @@ class Olmo3(DenseDecoder):
         self.norm = nn.RMSNorm(emb_dim, eps=norm_eps)
         # olmo 3 does not tie embeddings
         self.lm_head = nn.Linear(emb_dim, vocab_size, bias=False)
-
-    def init_weights(self, std: float = 0.02) -> None:
-        """same contract as qwen3: every param/buffer set, elementwise."""
-        self.rope.init_buffers()
-        for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.normal_(module.weight, mean=0.0, std=std)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
-            elif isinstance(module, nn.Embedding):
-                nn.init.normal_(module.weight, mean=0.0, std=std)
-            elif isinstance(module, nn.RMSNorm) and module.weight is not None:
-                nn.init.ones_(module.weight)
-
-        residual_scale = (2 * len(self.blocks)) ** -0.5
-        for block in self.transformer_blocks():
-            block.attn.o_proj.weight.data.mul_(residual_scale)
-            block.ffn.down_proj.weight.data.mul_(residual_scale)
 
     def cp_plan(self) -> dict:
         """what context parallel hooks; the ring applies each layer's sliding window."""

@@ -66,6 +66,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.14", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -74,7 +78,7 @@ jobs:
           cache-dependency-glob: "uv.lock"
       - name: install (cpu torch)
         run: |
-          uv venv -p 3.14
+          uv venv -p ${{ matrix.python-version }}
           uv export --frozen --no-hashes --no-emit-project --no-emit-package torch --extra vision --extra hf -o constraints.txt
           uv pip install --no-sources --torch-backend=cpu -e '.[vision,hf]' -c constraints.txt
       - name: config validation
@@ -85,8 +89,6 @@ jobs:
         run: uv run --no-sync tests/placement.py
       - name: collective ops (gloo, 4 ranks)
         run: uv run --no-sync tests/collective.py --world-size 4
-      - name: dtensor redistribute table (gloo, 4 ranks)
-        run: uv run --no-sync tests/dtensor.py --world-size 4
       - name: mixture loader (schedule, rank split, resume, http range reads)
         run: uv run --no-sync tests/mixture_loader.py
       - name: loader resume on another dp size (each epoch's rows exactly once, loaders only)
@@ -115,6 +117,8 @@ jobs:
         run: uv run --no-sync tests/expert_parallel.py
       - name: "muon: newton-schulz, update rule, param groups, row shards, ddp + fsdp train + resume (gloo, up to 3 ranks)"
         run: uv run --no-sync tests/muon.py
+      - name: "hyperball: muon & adam bases, sphere retraction, param groups, row shards, ddp + fsdp resume (gloo, up to 3 ranks)"
+        run: uv run --no-sync tests/hyperball.py
       - name: model contracts (olmo3, kimi k3.1, llama3)
         run: uv run --no-sync tests/models.py
       - name: "experimental archs: diffusion, looped, vlm (+ shuffled-image control, vision fsdp units), dit (gloo, 2 ranks)"

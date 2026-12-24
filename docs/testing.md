@@ -47,7 +47,7 @@ runner reads this from each test's source (`--list` shows it):
 
 | policy | how the test picks its port | tests | what the runner does |
 |---|---|---|---|
-| env | `os.environ.setdefault("MASTER_PORT", <constant>)` | collective, dtensor, data_parallel, grad_helper, fsdp2, missing_grads, expert_parallel | exports a free port of its own per test (30300-30699, probed) |
+| env | `os.environ.setdefault("MASTER_PORT", <constant>)` | collective, data_parallel, grad_helper, fsdp2, missing_grads, expert_parallel | exports a free port of its own per test (30300-30699, probed) |
 | flag | `--port-base` | trainer | passes a block of 400 ports, all probed free (30700 and up) |
 | fixed | computed inside the test: `29x00 + pid % 200`, plus one per scenario, or a constant | sharded_checkpoint (29700+), tensor_parallel (29900+), context_parallel (29300+), pipeline_parallel (29500+), sigterm (29100+), experimental_archs (29563) | cannot move it, so these run one at a time |
 | none | no process group | the rest | nothing |

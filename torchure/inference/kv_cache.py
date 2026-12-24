@@ -10,6 +10,7 @@ models/layers.positions does), so a padded row computes what it would alone.
 import torch
 import torch.nn.functional as F
 
+from torchure.models.dense import combine_heads
 from torchure.models.layers import to_compute_dtype
 from torchure.models.llama3.llama3 import Llama3
 from torchure.models.qwen3.qwen3 import Qwen3
@@ -89,7 +90,7 @@ class CachedDecoder:
                 out = F.scaled_dot_product_attention(
                     q, keys[:, :, :end], values[:, :, :end], attn_mask=mask, enable_gqa=True,
                 )
-            x = x + attn.o_proj(attn.combine_heads(out))
+            x = x + attn.o_proj(combine_heads(out, attn.head_dim))
             x = x + block.ffn(block.norm2(x))
         self.length = end
         return model.lm_head(model.norm(x[:, -1]))

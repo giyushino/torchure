@@ -59,9 +59,10 @@ axis is the mean over all tokens. CP itself has nothing to sync.
 
 attention kernel: the default `_block_attention` is plain matmul + softmax.
 it stores an (S_local x S_local) fp32 score matrix per head per ring step.
-`--flex-cp` instead fuses the block on cuda, keeping the same ring and
-merge. it still builds the boolean mask but not the per-head scores. the
-different reduction order changes bf16 rounding.
+`cp.flex` (`--flex-cp`) instead fuses each non-empty block on cuda with
+compiled FlexAttention over a cached `BlockMask`, skipping empty hops while
+keeping the same ring and compiled LSE merge. the different reduction order
+changes bf16 rounding.
 
 compile: the ring is opaque to torch.compile, so a compiled block splits into
 graphs around its attention.

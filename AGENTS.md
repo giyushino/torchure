@@ -5,7 +5,7 @@ Facts every session otherwise rediscovers. Longer versions: `docs/testing.md`,
 
 ## Environment
 
-- uv project, Python 3.14, torch from the CUDA 13.2 index. Run things with
+- uv project, Python >=3.12,<3.15 (dev on 3.14), torch from the CUDA 13.2 index. Run things with
   `uv run --no-sync <cmd>`. Do not `uv sync` casually: a plain `uv sync`
   drops the optional extras (wandb, vision, hf, ...).
 - In a git worktree with no `.venv`, `uv run` silently creates an empty one

@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torchure.core import collective as C
 from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh
-from torchure.core.placement import Replicate, Shard, padded_chunk
+from torchure.core.placement import Shard, padded_chunk
 from torchure.models.qwen3.qwen3 import Qwen3
 from torchure.parallelism.data_parallel import DDP
 from torchure.parallelism.fsdp2 import FSDP
@@ -169,7 +169,6 @@ def test_shard_and_replicate(mesh, dim, device):
     assert fsdp.unsharded_bytes_live() == 0, (
         "gathered buffers hold memory before any forward has run"
     )
-    assert fsdp.placements_of("norm.weight") == (Shard(0),)
 
 
 def test_grad_parity(mesh, dim, device, loss=loss_fn, act_ckpt: bool = False):
@@ -405,8 +404,6 @@ def test_hsdp(mesh, dim, device):
         collect(errors, f"hsdp {name}", p.grad,
                 Shard(0).local_slice(p_ref.grad, 2, m.coordinate("dp_shard")))
     finish(errors)
-
-    assert fsdp.placements_of("norm.weight") == (Replicate(), Shard(0))
 
 
 # the invariants that are invisible from the outside

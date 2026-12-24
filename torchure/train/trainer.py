@@ -43,9 +43,8 @@ try:
 except ImportError:
     wandb = None
 
-# i think we can remove this soon, forgot what version
-# of pytorch this is no longer needed for
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+# reduces cuda allocator fragmentation near peak hbm; setdefault lets callers override
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # the tokenizer's thread pool (rayon) defaults to one thread per core, per
 # rank. on a 384-core box that is no faster than 16 threads at tokenizing a

@@ -32,9 +32,10 @@ scaled defaults; `__main__` prints the exact total / active counts):
     the completed block sums, and the current partial
   - first layer is dense (first_k_dense_replace=1 in the real config)
 
-pure pytorch throughout. the kda recurrence is solved chunkwise (see
-_kda_scan; compiler-disabled, like the tp collectives). the routed experts
-are one stacked bank driven by a sort and a grouped matmul (models/moe.py).
+the kda recurrence is solved chunkwise: triton kernels on cuda when
+`triton_kernels` is on (`kda_triton.py`), pure pytorch `_kda_scan` otherwise.
+the routed experts are one stacked bank driven by a sort and a grouped matmul
+(`models/moe.py`).
 
 trainer contract, same as qwen3: `blocks`, `norm`, `lm_head.weight`,
 `init_weights()`, `tp_plan()`, `activation_checkpointing`,
@@ -442,8 +443,6 @@ class LatentMoE(nn.Module):
         super().__init__()
         self.num_experts = num_experts
         self.experts_per_token = experts_per_token
-        self.beta = beta
-        self.linear_beta = linear_beta
         self.down_proj = nn.Linear(emb_dim, latent_dim, bias=False)
         self.latent_norm = nn.RMSNorm(latent_dim, eps=norm_eps)
         self.up_proj = nn.Linear(latent_dim, emb_dim, bias=False)
@@ -461,9 +460,6 @@ class LatentMoE(nn.Module):
             SiTUMLP(emb_dim, shared_dim, emb_dim, beta, linear_beta)
             for _ in range(num_shared_experts)
         )
-
-    def _situ(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        return situ_glu(gate, up, self.beta, self.linear_beta)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, _ = x.shape

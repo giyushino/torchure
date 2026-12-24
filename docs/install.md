@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Python | 3.14 (see [Python versions](#python-versions) for why not older) |
+| Python | 3.12 to 3.14 (developed on 3.14; 3.12 is tested in CI; see [Python versions](#python-versions)) |
 | torch | 2.13 to 2.16; the lockfile installs 2.14.1 |
 | OS | Linux for training. The CPU tests need nothing but Python and torch |
 | GPU | NVIDIA. The default build is CUDA 13.2 and needs driver 580 or newer; for an older driver see the `cu126` line below |
@@ -55,7 +55,7 @@ They install torch from wherever you point them and the newest versions the
 ranges in `pyproject.toml` allow:
 
 ```bash
-python3.14 -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv && . .venv/bin/activate   # Python 3.12–3.14
 
 # pick the torch build first (any of pytorch's indexes), then the package
 pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu132
@@ -65,7 +65,7 @@ pip install -e .
 or with uv choosing the index from the driver it finds:
 
 ```bash
-uv venv -p 3.14
+uv venv -p 3.14                                   # 3.12, 3.13, or 3.14
 uv pip install --torch-backend=auto -e .          # or cpu, cu126, cu130, cu132
 ```
 
@@ -172,27 +172,19 @@ torchure.train.train` on the same config, and `torchure export` and
 
 ## Python versions
 
-`requires-python` is still `==3.14.*`. Every file parses on 3.10 through
-3.13, and torch 2.14.1 has wheels for 3.12 and 3.13, so the floor is set by
-two uses of newer standard library, not by syntax:
+`requires-python` is `>=3.12,<3.15`. Python 3.14 is the development version,
+and CI runs the `test` job on both 3.14 and 3.12.
 
-| what | where | needs | effect below that |
-|---|---|---|---|
-| `from compression import zstd` | `torchure/dataloader/replay.py:12` (module level), `torchure/dataloader/sources.py:428` (when a `.zst` file is read), `tests/data_sources.py:31` | 3.14 | the trainer imports `replay.py`, so `torchure train`, `eval` and anything else that builds a loader fail at import on 3.12 and 3.13 |
-| `itertools.batched(..., strict=False)` | `torchure/dataloader/mixture.py:354` | 3.13 for `strict`, 3.12 for `batched` | resuming a rolling-shuffle loader fails on 3.12 |
+Two stdlib details set the 3.12 floor:
 
-What was measured: with those two things changed in a scratch copy (import
-`zstd` from the `backports.zstd` package when `compression` is missing; drop
-`strict=False`, which is the default), the 15-suite subset passes 15 / 15
-on both Python 3.12.13 and 3.13.13, and so do the sigterm,
-experimental_archs, expert_parallel, context_parallel and
-pipeline_parallel suites (20 suites each). Lowering the floor to 3.12 is therefore those
-two edits plus, in `pyproject.toml`, `requires-python = ">=3.12,<3.15"` and
-the dependency `backports.zstd; python_version < "3.14"`. It was not done
-here because the loader files belong to another change in flight.
+- `.zst` decompression uses `compression.zstd` from the standard library on
+  3.14 and falls back to `backports.zstd` (installed via the
+  `python_version < '3.14'` dependency marker) on 3.12 and 3.13.
+- `torchure/dataloader/mixture.py` uses `itertools.batched`, which was added
+  in 3.12 (without `strict=`, which was added in 3.13).
 
-Below 3.12 was not tried: `itertools.batched` does not exist there.
-Python 3.15 was not tried either.
+Below 3.12 is not supported (`itertools.batched` does not exist there).
+Python 3.15 has not been tried.
 
 ## Troubleshooting
 
@@ -205,5 +197,5 @@ Python 3.15 was not tried either.
 - **`AttributeError: 'tokenizers.Tokenizer' object has no attribute
   'token_to_id'`**: tokenizers 1.x got installed by something that ignored
   the range. `pip install 'tokenizers<1'`.
-- **`ModuleNotFoundError: No module named 'compression'`**: Python older
-  than 3.14.
+- **`ModuleNotFoundError: No module named 'backports'` (or `'compression'`)**:
+  Python 3.12/3.13 installed without dependencies; `pip install backports.zstd`.

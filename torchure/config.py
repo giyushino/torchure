@@ -344,8 +344,13 @@ KWARG_DOCS = {
     "last_epoch": "Scheduler step to start from; leave unset (resume restores it).",
     "lr": "Base learning rate.",
     "weight_decay": "Applied to the weights of linear / embedding modules only (`optimizer/builder.py`).",
+    "base": "Base update direction for `hyperball`: `\"muon\"` (MuonH) or `\"adam\"` (AdamH).",
+    "momentum": "Momentum coefficient for matrix updates (or SGD).",
+    "nesterov": "Use Nesterov momentum.",
+    "ns_steps": "Newton-Schulz orthogonalization iterations.",
     "betas": "Adam moment coefficients.",
     "fused": "Use the fused CUDA implementation.",
+    "shards": "Row-sharding layout supplied by `optimizer/builder.py` under FSDP.",
 }
 
 # constructor options that are themselves constructor options of another class
@@ -554,6 +559,10 @@ def _check_values(config: dict) -> None:
            "cp.flex requires mesh.cp > 1")
     expect(config["pp"]["schedule"] in ("1f1b", "gpipe"),
            f"pp.schedule {config['pp']['schedule']!r}: expected '1f1b' or 'gpipe'")
+    if config["optimizer"]["name"] == "hyperball":
+        base = config["optimizer"]["config"].get("base", "muon")
+        expect(base in ("muon", "adam"),
+               f"optimizer.config.base {base!r}: expected 'muon' or 'adam'")
     ckpt = config["checkpointing"]
     init = config["init_from"]
     expect(not (init["checkpoint"] and init["hf"]), "init_from needs checkpoint or hf, not both")

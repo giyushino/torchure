@@ -160,7 +160,6 @@ def generate(
     max_new_tokens: int,
     temperature: float,
     top_k: int,
-    device: str | None = None,
     eos_id: int | None = None,
     kv_cache: bool = False,
     *,
@@ -175,7 +174,6 @@ def generate(
     str back) or a batch of them (a list back). generation ends at eos_id,
     any of stop_ids, or once the completion contains one of stop_strings,
     which is cut off together with what follows it.
-    `device` is unused (the model's own is): kept for existing callers.
     """
     prompts = [prompt] if isinstance(prompt, str) else list(prompt)
     encoded = [tokenizer.encode(text).ids for text in prompts]
@@ -395,7 +393,7 @@ def main() -> None:
             return reply(model, chat, [system + p for p in prompts], args.max_new_tokens,
                          temperature=args.temperature, top_k=args.top_k, **options)
         return generate(model, tokenizer, prompts, args.max_new_tokens, args.temperature,
-                        args.top_k, device, eos_id, **options)
+                        args.top_k, eos_id, **options)
 
     if args.prompts:
         prompts = read_prompts(args.prompts, chat_mode)

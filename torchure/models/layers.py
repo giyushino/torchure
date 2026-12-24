@@ -313,7 +313,7 @@ def masked_attention(
     """flex attention under a BlockMask; (B, H, S, D) in and out, gqa ok."""
     gqa = Q.size(1) != K.size(1)
     if Q.device.type == "cpu":
-        # compiled flex backward fails on cpu (torch 2.10): same mask, dense, through sdpa
+        # compiled flex backward is unsupported on cpu: same mask, dense, through sdpa
         B, _, S, _ = Q.shape
         dense = create_mask(block_mask.mask_mod, B, 1, S, S, device=Q.device)
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=dense, enable_gqa=gqa)

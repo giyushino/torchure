@@ -1,8 +1,9 @@
+"""unfused next-token cross-entropy fallback (used when `fused_linear_ce: false`)."""
+
 import torch
 import torch.nn.functional as F
 
 
-# TODO: move shifting out of the loss so other objectives can reuse it
 def cross_entropy_loss(
     labels: torch.Tensor, logits: torch.Tensor, ignore_index: int,
     token_loss: torch.Tensor | None = None,

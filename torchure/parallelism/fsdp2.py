@@ -5,7 +5,7 @@ gathered only while its unit computes. hsdp when `replicate_dim` is set too.
 a param keeps ONE nn.Parameter; its `.data` is swapped between the fp32
 shard (what the optimizer sees) and a gathered full buffer (forward and
 backward). so a tied weight stays tied, grad hooks register once, and the
-optimizer never sees a DTensor.
+optimizer always sees a plain tensor.
 
 units: the caller passes the submodules to gather and free together (for a
 transformer, its blocks); fsdp never looks at the model's attribute names.
@@ -21,6 +21,12 @@ head). it stays gathered from forward until its backward, because code
 outside `model.forward` may still read those weights (the fused loss reads
 the head weight).
 
+- flat per-unit buffers: params of one unit sharing a dtype are packed into
+  one contiguous flat buffer per all_gather and per reduce_scatter (one
+  collective per dtype instead of one per param); on the first microbatch
+  each sharded grad views the reduce_scatter output directly. under hsdp,
+  a dedicated `_hsdp_stream` chains the `dp_replicate` all_reduce right
+  after the `dp_shard` reduce_scatter.
 - grad accumulation: grads are reduce-scattered every microbatch, so
   `requires_sync` is ignored. holding full grads across an accumulation step
   would give back the memory fsdp exists to save.
@@ -64,7 +70,7 @@ from torchure.core.collective import (
     reduce_scatter,
 )
 from torchure.core.meta import materialize
-from torchure.core.placement import Placements, Replicate, Shard, padded_chunk
+from torchure.core.placement import padded_chunk
 
 # unit lifecycle states
 _FREE = "free"            # params point at shards; buffer storage is 0 bytes
@@ -98,7 +104,6 @@ class _ParamState:
     full: torch.Tensor              # view of `unsharded` without the padding; param.data when gathered
     full_shape: tuple[int, ...]     # the param's true unsharded shape
     valid: int                      # rows of `sharded` this rank owns; the rest is padding
-    placements: Placements          # layout over (dp_replicate, dp_shard)
     replicate_dim: str | None = None  # mesh axis its replicas (hsdp) are averaged over
     sharded_grad: torch.Tensor | None = None
 
@@ -385,7 +390,6 @@ class FSDP:
         return groups
 
     def _make_state(self, name: str, param: nn.Parameter) -> _ParamState:
-        placement = Shard(0)
         from_meta = id(param) in self._meta_shapes
         full_shape = self._meta_shapes[id(param)] if from_meta else tuple(param.shape)
         assert len(full_shape) > 0, (
@@ -413,11 +417,8 @@ class FSDP:
         _free_storage(unsharded)
 
         replicate_dim = self._replicate_dim(param)
-        placements: Placements = (
-            (Replicate(), placement) if replicate_dim is not None else (placement,)
-        )
         return _ParamState(
-            name, param, sharded, unsharded, full, full_shape, valid, placements,
+            name, param, sharded, unsharded, full, full_shape, valid,
             replicate_dim,
         )
 
@@ -872,9 +873,3 @@ class FSDP:
                 if dst is not None:
                     live += dst.untyped_storage().size()
         return live
-
-    def placements_of(self, name: str) -> Placements:
-        for st in self._states:
-            if st.name == name:
-                return st.placements
-        raise KeyError(name)

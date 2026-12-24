@@ -6,11 +6,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name="giyushino", email="allanzhang440@gmail.com" }]
 
-# 3.14 is the floor the code needs today: dataloader/replay.py and sources.py
-# read .zst through the stdlib `compression.zstd` (new in 3.14), and the
-# trainer imports replay.py. docs/install.md has what was tested and what a
-# 3.12 floor would take.
-requires-python = "==3.14.*"
+# 3.12 is the floor: dataloader/mixture.py uses itertools.batched (new in 3.12),
+# and <3.14 falls back to backports.zstd where 3.14 uses stdlib compression.zstd.
+# 3.14 is the development version; 3.12 runs in ci alongside it.
+requires-python = ">=3.12,<3.15"
 keywords = ["pytorch", "training"]
 
 # the ranges are what the cpu suites were run on (docs/install.md), not a
@@ -25,6 +24,8 @@ dependencies = [
     "huggingface-hub>=1",
     # parquet sources (dataloader/sources.py)
     "pyarrow>=24",
+    # stdlib compression.zstd was added in 3.14
+    "backports.zstd; python_version < '3.14'",
 ]
 
 [project.scripts]

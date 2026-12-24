@@ -1,3 +1,5 @@
+"""small shared path and tokenizer helpers."""
+
 import os
 
 

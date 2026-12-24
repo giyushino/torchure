@@ -1,3 +1,5 @@
+"""model registry and constructor dispatch (`model.name` -> class)."""
+
 import torch.nn as nn
 
 from torchure.models.dit.dit import Qwen3DiT

@@ -483,10 +483,10 @@ Without `params`, which the trainer supplies.
 | key | type | default | meaning |
 |---|---|---|---|
 | `lr` | `float` | `0.001` | Base learning rate. |
-| `momentum` | `int` | `0` | See `torch.optim.sgd.SGD`. |
+| `momentum` | `int` | `0` | Momentum coefficient for matrix updates (or SGD). |
 | `dampening` | `int` | `0` | See `torch.optim.sgd.SGD`. |
 | `weight_decay` | `float` | `0.0` | Applied to the weights of linear / embedding modules only (`optimizer/builder.py`). |
-| `nesterov` | `bool` | `false` | See `torch.optim.sgd.SGD`. |
+| `nesterov` | `bool` | `false` | Use Nesterov momentum. |
 | `maximize` | `bool` | `false` | See `torch.optim.sgd.SGD`. |
 | `foreach` |  | `null` | See `torch.optim.sgd.SGD`. |
 | `differentiable` | `bool` | `false` | See `torch.optim.sgd.SGD`. |
@@ -498,12 +498,26 @@ Without `params`, which the trainer supplies.
 |---|---|---|---|
 | `lr` | `float` | `0.001` | Base learning rate. |
 | `weight_decay` | `float` | `0.0` | Applied to the weights of linear / embedding modules only (`optimizer/builder.py`). |
-| `momentum` | `float` | `0.95` | See `torchure.optimizer.muon.Muon`. |
-| `nesterov` | `bool` | `true` | See `torchure.optimizer.muon.Muon`. |
-| `ns_steps` | `int` | `5` | See `torchure.optimizer.muon.Muon`. |
+| `momentum` | `float` | `0.95` | Momentum coefficient for matrix updates (or SGD). |
+| `nesterov` | `bool` | `true` | Use Nesterov momentum. |
+| `ns_steps` | `int` | `5` | Newton-Schulz orthogonalization iterations. |
 | `betas` | `tuple[float, float]` | `[0.9, 0.95]` | Adam moment coefficients. |
 | `eps` | `float` | `1e-08` | Added to the denominator for numerical stability. |
-| `shards` | `torchure.optimizer.muon.RowShards \| None` | `null` | See `torchure.optimizer.muon.Muon`. |
+| `shards` | `torchure.optimizer.muon.RowShards \| None` | `null` | Row-sharding layout supplied by `optimizer/builder.py` under FSDP. |
+
+### optimizer.name: `hyperball`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `lr` | `float` | `0.001` | Base learning rate. |
+| `weight_decay` | `float` | `0.0` | Applied to the weights of linear / embedding modules only (`optimizer/builder.py`). |
+| `base` | `str` | `"muon"` | Base update direction for `hyperball`: `"muon"` (MuonH) or `"adam"` (AdamH). |
+| `momentum` | `float` | `0.95` | Momentum coefficient for matrix updates (or SGD). |
+| `nesterov` | `bool` | `true` | Use Nesterov momentum. |
+| `ns_steps` | `int` | `5` | Newton-Schulz orthogonalization iterations. |
+| `betas` | `tuple[float, float]` | `[0.9, 0.95]` | Adam moment coefficients. |
+| `eps` | `float` | `1e-08` | Added to the denominator for numerical stability. |
+| `shards` | `torchure.optimizer.muon.RowShards \| None` | `null` | Row-sharding layout supplied by `optimizer/builder.py` under FSDP. |
 
 ## optimizer.scheduler
 

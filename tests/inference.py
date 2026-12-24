@@ -257,7 +257,7 @@ def test_stops():
     prompts = ["w1 w2 w3", "w9", "w4 w5 w6 w7 w8"]
     new = 16
     plain = generate(model, TOK, prompts, new, 0.0, 0, pad_id=PAD)
-    assert plain == [generate(model, TOK, p, new, 0.0, 0, "cpu", None) for p in prompts]
+    assert plain == [generate(model, TOK, p, new, 0.0, 0) for p in prompts]
     words = [text.split() for text in plain]
     for p, w in zip(prompts, words, strict=True):
         assert len(w) == len(p.split()) + new and " ".join(w).startswith(p)
@@ -268,7 +268,7 @@ def test_stops():
     at = words[0].index(token, first)
     got = generate(model, TOK, prompts[0], new, 0.0, 0, stop_ids=[TOK.token_to_id(token)])
     assert got.split() == words[0][:at + 1], got
-    assert generate(model, TOK, prompts[0], new, 0.0, 0, "cpu", TOK.token_to_id(token)) == got
+    assert generate(model, TOK, prompts[0], new, 0.0, 0, TOK.token_to_id(token)) == got
 
     # a stop string of two tokens, in one row of the batch only: that row is
     # cut before it and stops generating, the others run on

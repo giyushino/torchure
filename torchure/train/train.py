@@ -57,9 +57,13 @@ def _default_nccl_p2p(config_path: str) -> None:
         os.environ["NCCL_P2P_LEVEL"] = "SYS"
         return
     mesh = cfg["mesh"]
+    opt_name = cfg["optimizer"]["name"]
+    sharded_ns = opt_name == "muon" or (
+        opt_name == "hyperball" and cfg["optimizer"]["config"].get("base", "muon") == "muon"
+    )
     uses_a2a = mesh.get("ep", 1) > 2 or (
         cfg["parallelism"] == "fsdp"
-        and cfg["optimizer"]["name"] == "muon"
+        and sharded_ns
         and mesh.get("dp_shard", 1) > 2
     )
     if not uses_a2a:

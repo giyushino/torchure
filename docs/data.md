@@ -215,7 +215,7 @@ up to one file and a window holds whole files. Splitting them was
 investigated and not built:
 
 - The decompressor is the standard library's (`compression.zstd`, python
-  3.14), which can decompress any single frame, so no dependency stands in
+  3.14; `backports.zstd` on 3.12–3.13), which can decompress any single frame, so no extra framing library stands in
   the way. Frame boundaries can be found without decompressing, by walking
   frame and block headers; a 30-line pure-python scan takes 0.2 ms for a
   22 MB file (525 block headers).

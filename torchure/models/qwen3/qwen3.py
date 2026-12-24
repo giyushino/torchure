@@ -1,14 +1,10 @@
-"""
-self contained dense qwen3
-
-TODO: maybe remove the rope cache, it doesn't seem to give any speedup
-"""
+"""self contained dense qwen3."""
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchure.models.dense import BlockLayout, DenseDecoder
+from torchure.models.dense import BlockLayout, DenseDecoder, combine_heads, split_heads
 from torchure.models.layers import (
     BlockMask,
     RotaryEmbedding,
@@ -17,13 +13,6 @@ from torchure.models.layers import (
     swiglu_ffn_dim,
 )
 from torchure.models.rope_triton import qk_rmsnorm_rope
-
-
-class Qwen3RotaryEmbedding(RotaryEmbedding):
-    """plain rope at qwen3's base."""
-
-    def __init__(self, head_dim: int, base: int = 1_000_000):
-        super().__init__(head_dim, base)
 
 
 class Qwen3GroupQueryAttention(nn.Module):
@@ -59,19 +48,6 @@ class Qwen3GroupQueryAttention(nn.Module):
         self.q_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
 
-    # head counts are read off the tensor, not self.num_heads: under tensor
-    # parallel each rank holds only its slice of the heads
-
-    def split_heads(self, x: torch.Tensor) -> torch.Tensor:
-        # (B, S, heads * head_dim) -> (B, heads, S, head_dim)
-        B, S, width = x.shape
-        return x.reshape(B, S, width // self.head_dim, self.head_dim).transpose(1, 2)
-
-    def combine_heads(self, x: torch.Tensor) -> torch.Tensor:
-        # (B, heads, S, head_dim) -> (B, S, heads * head_dim)
-        B, heads, S, _ = x.shape
-        return x.transpose(1, 2).reshape(B, S, heads * self.head_dim)
-
     def scaled_self_attention(self, Q, K, V, attention_mask):
         # document masking (layers.doc_mask)
         if isinstance(attention_mask, BlockMask):
@@ -96,7 +72,7 @@ class Qwen3GroupQueryAttention(nn.Module):
         B, S, _ = x.shape
         Q = qk_rmsnorm_rope(self.q_proj(x).reshape(B, S, -1, self.head_dim), self.q_norm, cos, sin)
         K = qk_rmsnorm_rope(self.k_proj(x).reshape(B, S, -1, self.head_dim), self.k_norm, cos, sin)
-        V = self.split_heads(self.v_proj(x))
+        V = split_heads(self.v_proj(x), self.head_dim)
         return Q, K, V
 
     def forward(
@@ -108,7 +84,7 @@ class Qwen3GroupQueryAttention(nn.Module):
     ) -> torch.Tensor:
         Q, K, V = self.project_qkv(x, cos, sin)
         attn_output = self.scaled_self_attention(Q, K, V, attention_mask)
-        return self.o_proj(self.combine_heads(attn_output))
+        return self.o_proj(combine_heads(attn_output, self.head_dim))
 
 
 class Qwen3TransformerBlock(nn.Module):
@@ -170,7 +146,7 @@ class Qwen3(DenseDecoder):
         self.emb_dim = emb_dim
         self.causal = causal
         self.token_emb = nn.Embedding(vocab_size, emb_dim)
-        self.rope = Qwen3RotaryEmbedding(head_dim)
+        self.rope = RotaryEmbedding(head_dim, base=1_000_000)
         self.blocks = nn.ModuleList(
             Qwen3TransformerBlock(
                 num_heads, emb_dim, num_kv_heads, head_dim, ffn_dim, norm_eps, causal
@@ -183,32 +159,6 @@ class Qwen3(DenseDecoder):
         self.norm = nn.RMSNorm(emb_dim, eps=norm_eps)
         self.lm_head = nn.Linear(emb_dim, vocab_size, bias=False)
         self.lm_head.weight = self.token_emb.weight
-
-    def init_weights(self, std: float = 0.02) -> None:
-        """
-        gpt/llama-style init. projections that write into the residual stream
-        (o_proj, down_proj) are scaled by 1/sqrt(2 * num_layers) so variance
-        doesn't compound with depth.
-
-        initializes ALL state, buffers included, so it is also what gives a
-        model built on the meta device its values. every init here is
-        elementwise, so it stays correct when fsdp hands it shards.
-        """
-        self.rope.init_buffers()
-        for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.normal_(module.weight, mean=0.0, std=std)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
-            elif isinstance(module, nn.Embedding):
-                nn.init.normal_(module.weight, mean=0.0, std=std)
-            elif isinstance(module, nn.RMSNorm) and module.weight is not None:
-                nn.init.ones_(module.weight)
-
-        residual_scale = (2 * self.depth) ** -0.5
-        for block in self.transformer_blocks():
-            block.gqa.o_proj.weight.data.mul_(residual_scale)
-            block.ffn.down_proj.weight.data.mul_(residual_scale)
 
     def cp_plan(self) -> dict:
         """what context parallel hooks (parallelism/context_parallel.py)."""

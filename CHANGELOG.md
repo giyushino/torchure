@@ -37,9 +37,9 @@ How to read the evidence marks:
 - `tokenizers` is capped below 1.0. It was unpinned, and 1.0 removes
   `Tokenizer.token_to_id`, which the loaders call: an install made with
   pip instead of the lockfile was broken.
-- Python stays at 3.14 only. `docs/install.md` lists the two small code
-  changes that would lower the floor to 3.12 and the test results behind
-  that.
+- Python requirement relaxed to `>=3.12,<3.15` (with `backports.zstd` on
+  `<3.14` and stdlib `compression.zstd` on 3.14). 3.14 stays the development
+  version; CI runs the `test` job on both 3.14 and 3.12.
 
 ### Kernels
 

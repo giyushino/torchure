@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchure.models.dense import BlockLayout, DenseDecoder
+from torchure.models.dense import BlockLayout, DenseDecoder, combine_heads, split_heads
 from torchure.models.layers import (
     BlockMask,
     RotaryEmbedding,
@@ -53,17 +53,6 @@ class Llama3Attention(nn.Module):
         self.v_proj = nn.Linear(emb_dim, kv_out, bias=False)
         self.o_proj = nn.Linear(emb_dim, emb_dim, bias=False)
 
-    # head counts are read off the tensor, not self.num_heads: under tensor
-    # parallel each rank holds only its slice of the heads
-
-    def split_heads(self, x: torch.Tensor) -> torch.Tensor:
-        B, S, width = x.shape
-        return x.reshape(B, S, width // self.head_dim, self.head_dim).transpose(1, 2)
-
-    def combine_heads(self, x: torch.Tensor) -> torch.Tensor:
-        B, heads, S, _ = x.shape
-        return x.transpose(1, 2).reshape(B, S, heads * self.head_dim)
-
     def scaled_self_attention(self, Q, K, V, attention_mask):
         # (context parallel replaces this method with ring attention)
         # document masking (layers.doc_mask)
@@ -79,9 +68,9 @@ class Llama3Attention(nn.Module):
         return F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask, enable_gqa=True)
 
     def project_qkv(self, x, cos, sin):
-        Q = apply_rotary(self.split_heads(self.q_proj(x)), cos, sin)
-        K = apply_rotary(self.split_heads(self.k_proj(x)), cos, sin)
-        V = self.split_heads(self.v_proj(x))
+        Q = apply_rotary(split_heads(self.q_proj(x), self.head_dim), cos, sin)
+        K = apply_rotary(split_heads(self.k_proj(x), self.head_dim), cos, sin)
+        V = split_heads(self.v_proj(x), self.head_dim)
         return Q, K, V
 
     def forward(
@@ -93,7 +82,7 @@ class Llama3Attention(nn.Module):
     ) -> torch.Tensor:
         Q, K, V = self.project_qkv(x, cos, sin)
         out = self.scaled_self_attention(Q, K, V, attention_mask)
-        return self.o_proj(self.combine_heads(out))
+        return self.o_proj(combine_heads(out, self.head_dim))
 
 
 class Llama3TransformerBlock(nn.Module):
@@ -148,21 +137,6 @@ class Llama3(DenseDecoder):
         self.lm_head = nn.Linear(emb_dim, vocab_size, bias=False)
         if tie_embeddings:
             self.lm_head.weight = self.token_emb.weight
-
-    def init_weights(self, std: float = 0.02) -> None:
-        """same contract as qwen3: every param / buffer set, elementwise."""
-        self.rope.init_buffers()
-        for module in self.modules():
-            if isinstance(module, (nn.Linear, nn.Embedding)):
-                nn.init.normal_(module.weight, mean=0.0, std=std)
-            elif isinstance(module, nn.RMSNorm) and module.weight is not None:
-                nn.init.ones_(module.weight)
-
-        # projections writing into the residual stream, scaled by depth
-        residual_scale = (2 * len(self.blocks)) ** -0.5
-        for block in self.transformer_blocks():
-            block.attn.o_proj.weight.data.mul_(residual_scale)
-            block.ffn.down_proj.weight.data.mul_(residual_scale)
 
     def cp_plan(self) -> dict:
         """what context parallel hooks (parallelism/context_parallel.py)."""

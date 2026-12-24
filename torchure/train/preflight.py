@@ -51,6 +51,12 @@ def optimizer_state_per_param(config: dict) -> tuple[float | None, str]:
         return (3.0, "adam m, v, max v") if options.get("amsgrad") else (2.0, "adam m, v")
     if name == "sgd":
         return (1.0, "momentum") if options.get("momentum") else (0.0, "no state")
+    if name == "muon":
+        return (1.0, "momentum on matrices (~1x; adam m, v on non-matrices)")
+    if name == "hyperball":
+        if options.get("base", "muon") == "adam":
+            return (2.0, "adam m, v + scalar radius")
+        return (1.0, "momentum on matrices (~1x; adam m, v on non-matrices)")
     return None, f"unknown for optimizer {name!r}"
 
 

@@ -12,6 +12,7 @@ import torch.optim as optim
 from torchure.models.moe import GroupedLinear
 
 from torchure.checkpoint.layout import UNSHARDED, ShardLayout
+from torchure.optimizer.hyperball import HyperBall
 from torchure.optimizer.muon import Muon, RowShards
 from torchure.optimizer.scheduler import WarmupStableDecayScheduler, CosineAnnealingScheduler
 
@@ -22,6 +23,7 @@ OPTIMIZER_REGISTRY = {
     "adamw": optim.AdamW,
     "sgd": optim.SGD,
     "muon": Muon,
+    "hyperball": HyperBall,
 }
 
 # the mesh axis fsdp cuts rows over
@@ -33,12 +35,14 @@ SCHEDULER_REGISTRY = {
 }
 
 
-def _muon_params(model: nn.Module, layout: ShardLayout, mesh) -> tuple[set[int], RowShards | None]:
+def _matrix_params(
+    model: nn.Module, layout: ShardLayout, mesh, opt_name: str,
+) -> tuple[set[int], RowShards | None]:
     """
-    ids of the weights muon orthogonalizes: linear and expert-bank matrices.
-    the head (and so a tied embedding) is left to adamw, as are embeddings
-    and convs. also, the ones this rank holds only some rows of (fsdp),
-    whose matrices muon puts together on one rank each step.
+    ids of the hidden weight matrices muon / hyperball operate on: linear and
+    expert-bank weights. the head (and so a tied embedding) is left to adamw,
+    as are embeddings and convs. also, the ones this rank holds only some
+    rows of (fsdp), whose rows are gathered or norm-reduced across dp_shard.
     """
     embeddings = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
     out, rows = set(), {}
@@ -50,8 +54,8 @@ def _muon_params(model: nn.Module, layout: ShardLayout, mesh) -> tuple[set[int],
             continue
         # a cut over a leading dim (expert parallel, fsdp of an expert bank)
         # keeps each matrix whole. a cut through the matrix leaves this rank a
-        # piece of it, and the orthogonalized piece is not a piece of the
-        # orthogonalized matrix
+        # piece of it, and neither orthogonalization nor uncoordinated norm
+        # reduction applies across arbitrary axes
         cuts = [
             (layout.axes[axis] if layout.axes else None, dim % weight.dim())
             for axis, dim in layout.splits.get(id(weight), ())
@@ -59,7 +63,7 @@ def _muon_params(model: nn.Module, layout: ShardLayout, mesh) -> tuple[set[int],
         ]
         if cuts and (cuts != [(_ROW_SHARD_AXIS, 0)] or mesh is None):
             raise ValueError(
-                f"muon needs each weight matrix whole on its rank, or cut by rows over "
+                f"{opt_name} needs each weight matrix whole on its rank, or cut by rows over "
                 f"{_ROW_SHARD_AXIS} alone (fsdp), but {name}.weight is sharded along dim "
                 f"{cuts[0][1]} over {cuts[0][0] or 'an unnamed axis'}: tensor parallel isn't supported"
             )
@@ -72,7 +76,7 @@ def _muon_params(model: nn.Module, layout: ShardLayout, mesh) -> tuple[set[int],
 def build_optimizer(
     model: nn.Module, optim_name: str, optim_config: dict, layout: ShardLayout = UNSHARDED, mesh=None,
 ) -> optim.Optimizer:
-    """`layout`, `mesh`: how this run shards the model's params, for muon."""
+    """`layout`, `mesh`: how this run shards the model's params, for muon / hyperball."""
     cfg = dict(optim_config)
     weight_decay = cfg.pop("weight_decay", 0.0)
 
@@ -91,15 +95,19 @@ def build_optimizer(
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
 
-    if OPTIMIZER_REGISTRY[optim_name] is Muon:
-        muon, cfg["shards"] = _muon_params(model, layout, mesh)
+    cls = OPTIMIZER_REGISTRY[optim_name]
+    if cls in (Muon, HyperBall):
+        flag = "muon" if cls is Muon else "hyperball"
+        matrices, cfg["shards"] = _matrix_params(model, layout, mesh, optim_name)
+        # hyperball pins each matrix's frobenius norm instead of decaying it
+        matrix_wd = weight_decay if cls is Muon else 0.0
         param_groups = [
-            {"params": [p for p in decay_params if id(p) in muon], "weight_decay": weight_decay},
-            {"params": [p for p in decay_params if id(p) not in muon], "weight_decay": weight_decay, "muon": False},
-            {"params": nodecay_params, "weight_decay": 0.0, "muon": False},
+            {"params": [p for p in decay_params if id(p) in matrices], "weight_decay": matrix_wd},
+            {"params": [p for p in decay_params if id(p) not in matrices], "weight_decay": weight_decay, flag: False},
+            {"params": nodecay_params, "weight_decay": 0.0, flag: False},
         ]
 
-    return OPTIMIZER_REGISTRY[optim_name](param_groups, **cfg)
+    return cls(param_groups, **cfg)
 
 
 def build_scheduler(optimizer: optim.Optimizer, scheduler_config: dict) -> optim.lr_scheduler.LRScheduler:

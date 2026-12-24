@@ -9,6 +9,18 @@ from torch.utils.checkpoint import checkpoint
 from torchure.models.layers import LanguageModel, doc_mask, positions, to_compute_dtype
 
 
+def split_heads(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """(B, S, heads * head_dim) -> (B, heads, S, head_dim); reads head count off `x` for tp."""
+    B, S, width = x.shape
+    return x.reshape(B, S, width // head_dim, head_dim).transpose(1, 2)
+
+
+def combine_heads(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """(B, heads, S, head_dim) -> (B, S, heads * head_dim)."""
+    B, heads, S, _ = x.shape
+    return x.transpose(1, 2).reshape(B, S, heads * head_dim)
+
+
 @dataclass(frozen=True)
 class BlockLayout:
     """The same projections, but different norm placement across architectures."""
@@ -77,6 +89,34 @@ class DenseDecoder(LanguageModel):
             "hidden_dim": self.emb_dim,
             "costs": costs,
         }
+
+    def init_weights(self, std: float = 0.02) -> None:
+        """
+        gpt/llama-style init. projections that write into the residual stream
+        (o_proj, down_proj) are scaled by 1/sqrt(2 * depth) so variance
+        doesn't compound with depth.
+
+        initializes ALL state, buffers included, so it is also what gives a
+        model built on the meta device its values. every init here is
+        elementwise, so it stays correct when fsdp hands it shards.
+        """
+        self.rope.init_buffers()
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, mean=0.0, std=std)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+            elif isinstance(module, nn.Embedding):
+                nn.init.normal_(module.weight, mean=0.0, std=std)
+            elif isinstance(module, nn.RMSNorm) and module.weight is not None:
+                nn.init.ones_(module.weight)
+
+        depth = getattr(self, "depth", len(self.blocks))
+        residual_scale = (2 * depth) ** -0.5
+        for block in self.transformer_blocks():
+            layout = block.tp_layout()
+            layout.attention.o_proj.weight.data.mul_(residual_scale)
+            layout.ffn.down_proj.weight.data.mul_(residual_scale)
 
     def transformer_blocks(self) -> list[nn.Module]:
         """

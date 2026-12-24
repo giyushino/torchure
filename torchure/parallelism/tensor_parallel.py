@@ -45,10 +45,10 @@ on 1/tp of the tokens.
     head input, vocab      identity             all_reduce
     head output, vocab     all_gather(vocab)    local slice(vocab)
 
-everything else is replicated and needs no comm: tp peers get the same batch
-and the same activations, so they compute the same grads. nothing re-syncs
-those replicas, which relies on the kernels being deterministic across peers,
-same as megatron.
+everything else is replicated and needs no per-step comm: tp peers get the
+same batch and activations, so they compute matching grads; `resync()`
+re-broadcasts tp=0's replicated params, buffers and optimizer state at every
+checkpoint and reports any drift.
 
 overlap (`overlap="backward"` or `"collective_matmul"`, needs sp): a region's
 entry gather + column linears, and its row linear + exit scatter, are

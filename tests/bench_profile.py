@@ -10,7 +10,7 @@ over the same warmed-up trainer:
              kernel runs (launch / python overhead: what cuda graphs or a
              bigger micro batch could remove), kernels launched per step
 
-    CUDA_VISIBLE_DEVICES=2 uv run tests/bench_profile.py --config configs/qwen3_dense_bench_1xh100.json \
+    CUDA_VISIBLE_DEVICES=2 uv run tests/bench_profile.py --config configs/experiments/qwen3_dense_bench_1xh100.json \
         --set data.source=data/smoke_climbmix --out profile.json
 
 one rank per process: under torchrun every rank profiles and rank 0

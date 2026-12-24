@@ -5,7 +5,7 @@ trainer the way train.py does (not as a --steps benchmark: eval batches and
 the run record are part of a real start), then times the first three steps.
 
     T0=$(date +%s.%N) uv run torchrun --standalone --nproc-per-node 2 tests/bench_startup.py \
-        --config configs/qwen3_dense_reference_2xh100.json --t0 $T0 --out startup.json
+        --config configs/experiments/qwen3_dense_reference_2xh100.json --t0 $T0 --out startup.json
 
 --t0 is the launch time taken in the shell, so the torchrun spawn and the
 interpreter start are counted too. overrides are tests/bench_train.py's.

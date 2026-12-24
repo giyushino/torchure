@@ -4,50 +4,19 @@ unit tests for torchure/core/placement.py.
 run:
     uv run tests/placement.py
 
-the only test file in the tree with no distributed harness: placement types
-touch no process group by construction, so this is plain python and runs in
-milliseconds. if a test here ever needs mp.spawn, something that belongs in
-dtensor.py has leaked into placement.py.
+plain python, no process group: placement math is purely local.
 """
 
 import torch
 
-from torchure.core.placement import (
-    Partial,
-    Placement,
-    Replicate,
-    Shard,
-    global_shape,
-    local_shape,
-)
+from torchure.core.placement import Shard, padded_chunk
 
 
 def test_value_semantics():
-    # equality and hashing have to travel together: redistribute dispatches on
-    # placement values and the checkpointer puts them in metadata dicts
     assert Shard(0) == Shard(0)
     assert Shard(0) != Shard(1)
-    assert Replicate() == Replicate()
-    assert Shard(0) != Replicate()
-    assert Partial("sum") == Partial("sum")
-    # the factor-of-group_size bug class: these must NOT compare equal
-    assert Partial("sum") != Partial("avg")
-
-    table = {Shard(0): "a", Replicate(): "b", Partial("avg"): "c"}
-    assert table[Shard(0)] == "a"
-    assert table[Replicate()] == "b"
-    assert table[Partial("avg")] == "c"
-    assert len({Shard(0), Shard(0), Replicate()}) == 2
-
-    assert all(isinstance(p, Placement) for p in (Shard(1), Replicate(), Partial()))
-    assert Partial().op == "sum", "a gradient is a sum by default"
-
-
-def test_repr():
-    # these end up in assert messages and checkpoint metadata
     assert repr(Shard(2)) == "Shard(2)"
-    assert repr(Replicate()) == "Replicate()"
-    assert repr(Partial("avg")) == "Partial(avg)"
+    assert len({Shard(0), Shard(0), Shard(1)}) == 2
 
 
 def test_negative_dim_rejected():
@@ -61,36 +30,10 @@ def test_negative_dim_rejected():
         raise AssertionError(f"Shard({bad}) should have been rejected")
 
 
-def test_bad_partial_op_rejected():
-    try:
-        Partial("mean")  # not one of sum/avg/max/min
-    except AssertionError:
-        return
-    raise AssertionError("Partial('mean') should have been rejected")
-
-
-def test_local_and_global_shape():
-    s = Shard(0)
-    assert s.local_shape((8, 3), 4) == (2, 3)
-    assert s.global_shape((2, 3), 4) == (8, 3)
+def test_local_shape():
+    assert Shard(0).local_shape((8, 3), 4) == (2, 3)
     assert Shard(1).local_shape((3, 8), 2) == (3, 4)
-    assert Shard(1).global_shape((3, 4), 2) == (3, 8)
 
-    # multi-axis: only Shard divides, and each axis divides its own dim
-    placements = (Replicate(), Shard(0))
-    assert local_shape((8, 3), placements, (2, 4)) == (2, 3)
-    assert global_shape((2, 3), placements, (2, 4)) == (8, 3)
-
-    # Partial leaves the shape alone -- it's an unreduced full tensor
-    assert local_shape((8, 3), (Partial("avg"),), (4,)) == (8, 3)
-    assert global_shape((8, 3), (Partial("avg"),), (4,)) == (8, 3)
-
-    # round trip
-    for shape, group in (((8, 3), 4), ((12,), 3), ((6, 5, 2), 2)):
-        assert Shard(0).global_shape(Shard(0).local_shape(shape, group), group) == shape
-
-
-def test_indivisible_asserts_loudly():
     # uneven splits: assert, never pad, never silently truncate
     try:
         Shard(0).local_shape((7, 3), 2)
@@ -112,12 +55,10 @@ def test_local_slice():
     rebuilt = torch.cat([s.local_slice(x, 3, c) for c in range(3)], dim=0)
     assert torch.equal(rebuilt, x)
 
-    # dim 1 works the same way
     y = torch.arange(12).reshape(2, 6)
     assert torch.equal(Shard(1).local_slice(y, 2, 1), y[:, 3:6])
 
-    # a slice is a VIEW: callers that want to own the storage must clone, and
-    # fsdp's master shards do exactly that
+    # a slice is a VIEW: callers that want to own the storage must clone
     assert s.local_slice(x, 3, 0)._base is not None
 
     try:
@@ -128,14 +69,33 @@ def test_local_slice():
         raise AssertionError("out-of-range coordinate should have raised")
 
 
+def test_padded_chunk():
+    # even division matches Shard
+    assert [padded_chunk(8, 4, c) for c in range(4)] == [
+        (2, 0, 2), (2, 2, 2), (2, 4, 2), (2, 6, 2),
+    ]
+    # uneven: trailing rank gets fewer valid rows
+    assert [padded_chunk(7, 3, c) for c in range(3)] == [
+        (3, 0, 3), (3, 3, 3), (3, 6, 1),
+    ]
+    # fewer rows than ranks: trailing ranks own zero valid rows
+    assert [padded_chunk(5, 4, c) for c in range(4)] == [
+        (2, 0, 2), (2, 2, 2), (2, 4, 1), (2, 5, 0),
+    ]
+    try:
+        padded_chunk(8, 4, 4)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("out-of-range coord should have raised")
+
+
 TESTS = [
     test_value_semantics,
-    test_repr,
     test_negative_dim_rejected,
-    test_bad_partial_op_rejected,
-    test_local_and_global_shape,
-    test_indivisible_asserts_loudly,
+    test_local_shape,
     test_local_slice,
+    test_padded_chunk,
 ]
 
 

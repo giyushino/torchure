@@ -28,11 +28,13 @@ run: uv run -m torchure.models.hf_import hf://Qwen/Qwen3-0.6B --prompt "The capi
      uv run -m torchure.models.hf_import hf://meta-llama/Llama-3.2-1B --prompt "The capital of France is"
 """
 
+import itertools
 import json
 import math
 import mmap
 import re
 import struct
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -168,7 +170,19 @@ def read_tensors(reader: Reader, chunk_mb: float = 16, threads: int = 8, *,
     spans = ((path, offset + pos, min(limit, length - pos))
              for path, offset, length, _ in chunks for pos in range(0, length, limit))
     pool = ThreadPoolExecutor(threads)
-    buffers = pool.map(lambda span: reader.read(*span), spans, buffersize=2 * threads)
+
+    # bounded in-flight reads (Executor.map's buffersize= is python 3.14+)
+    def _bounded_reads():
+        it = iter(spans)
+        pending = deque(pool.submit(reader.read, *span)
+                        for span in itertools.islice(it, 2 * threads))
+        while pending:
+            data = pending.popleft().result()
+            if (span := next(it, None)) is not None:
+                pending.append(pool.submit(reader.read, *span))
+            yield data
+
+    buffers = _bounded_reads()
 
     def tensors():
         try:

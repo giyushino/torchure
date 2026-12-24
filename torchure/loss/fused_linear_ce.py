@@ -1,5 +1,9 @@
 """
-chunked fused linear + cross-entropy (Liger-style, pure torch + compile).
+chunked fused linear + cross-entropy (Liger-style).
+
+on cuda with `triton_kernels: true`, online-lse triton kernels overwrite a
+single reused `(chunk, vocab)` buffer in place; otherwise a compiled pytorch
+path runs the same math (`triton_kernels: false` or cpu).
 
 with a ~152k vocab, full logits are the biggest activation in the step
 (2.5 GB bf16 at B=2, S=4096, plus the fp32 upcast in F.cross_entropy).

@@ -14,7 +14,10 @@ import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from compression import zstd
+try:
+    from compression import zstd  # stdlib from python 3.14
+except ImportError:
+    from backports import zstd  # same api, pypi backports.zstd
 
 from torchure.dataloader.overlap import Shingler, main, normalize, text_hash
 
