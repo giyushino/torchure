@@ -309,6 +309,7 @@ KWARG_DOCS = {
     "causal": "Causal attention; false = bidirectional (for the masked-diffusion objective).",
     "sliding_window": "Attention window in tokens for the windowed layers.",
     "rope_base": "Base of the rotary position frequencies.",
+    "rope_scaling": "Llama 3.1's scaled RoPE: `factor`, `low_freq_factor`, `high_freq_factor`, `original_max`; null = plain RoPE.",
     "tie_embeddings": "Share the token embedding with the LM head.",
     "prelude_layers": "Layers before the looped core.",
     "core_layers": "Layers in the looped core (shared across loops).",

@@ -860,6 +860,10 @@ class Trainer:
                 requested = effective.arguments.get(key)
                 if requested is not None and requested != value:
                     raise ValueError(f"init_from.hf {key}={value}, model requests {requested}")
+            # null is a real setting here (plain rope), not "take the repo's"
+            stored, requested = (c.get("rope_scaling") for c in (hf_config, effective.arguments))
+            if stored != requested:
+                raise ValueError(f"init_from.hf rope_scaling={stored}, model requests {requested}")
             params = dict(self.model.named_parameters())
             load_hf_weights(
                 self.model, init["hf"], model_name,

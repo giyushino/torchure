@@ -40,8 +40,9 @@ from torchure.models.hf_import import hf_weight_key, load_hf_weights
 from torchure.checkpoint.layout import ShardLayout
 from torchure.inference.hf_export import export_hf
 from torchure.inference.kv_cache import CachedDecoder
-from torchure.models.hf_import import IMPORTERS, MODEL_TYPES, hf_model_config
-from torchure.models.llama3.llama3 import Llama3
+from torchure.models.hf_import import IMPORTERS, MODEL_TYPES, UnsupportedModel, hf_model_config
+from torchure.models.layers import RotaryEmbedding
+from torchure.models.llama3.llama3 import Llama3, Llama3RotaryEmbedding
 from torchure.models.qwen3.qwen3 import Qwen3
 
 TINY = Qwen3Config(
@@ -59,11 +60,20 @@ LLAMA = dict(
 TINY_LLAMA = LlamaConfig(**LLAMA, tie_word_embeddings=True)
 # llama 3 8B's: its own lm_head.weight in the file
 TINY_LLAMA_UNTIED = LlamaConfig(**LLAMA, tie_word_embeddings=False)
+# llama 3.1 and later. original_max is small so that a 48-token batch reaches
+# past it and every branch (kept, interpolated, divided) has a frequency
+SCALING = {"factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0}
+TINY_LLAMA_SCALED = LlamaConfig(
+    **{k: v for k, v in LLAMA.items() if k != "rope_theta"}, tie_word_embeddings=True,
+    rope_parameters={"rope_type": "llama3", "rope_theta": 10_000.0, **SCALING,
+                     "original_max_position_embeddings": 32},
+)
 # (label, transformers class, its config, our model name, our class)
 FAMILIES = (
     ("qwen3", Qwen3ForCausalLM, TINY, "qwen3_dense", Qwen3),
     ("llama tied", LlamaForCausalLM, TINY_LLAMA, "llama3", Llama3),
     ("llama untied", LlamaForCausalLM, TINY_LLAMA_UNTIED, "llama3", Llama3),
+    ("llama scaled rope", LlamaForCausalLM, TINY_LLAMA_SCALED, "llama3", Llama3),
 )
 
 
@@ -163,14 +173,56 @@ def test_llama_config():
     assert config_of(flat) == config_of(hf)
     for bad in ({"hidden_act": "gelu"}, {"attention_bias": True}, {"mlp_bias": True},
                 {"head_dim": 24}, {"model_type": "qwen3"},
-                {"rope_parameters": {"rope_theta": 500_000.0, "rope_type": "llama3", "factor": 8}}):
+                {"rope_parameters": {"rope_theta": 500_000.0, "rope_type": "yarn", "factor": 8}}):
         try:
             config_of(hf | bad)
-        except AssertionError:
+        except UnsupportedModel:
             pass
         else:
             raise AssertionError(f"imported an unsupported llama config: {bad}")
+    # 3.1's scaled rope, as transformers 5 nests it and as the hub's repos have it
+    want = {**SCALING, "original_max": 32}
+    scaled = json.loads(TINY_LLAMA_SCALED.to_json_string())
+    assert config_of(scaled)["rope_scaling"] == want
+    old = {k: v for k, v in scaled.items() if k != "rope_parameters"} | {
+        "rope_theta": 10_000.0,
+        "rope_scaling": {**SCALING, "rope_type": "llama3", "original_max_position_embeddings": 32},
+    }
+    assert config_of(old) == config_of(scaled)
     print("llama config mapping: rope base, eps, mlp width, tie; unsupported variants rejected")
+
+
+@torch.no_grad()
+def test_scaled_rope():
+    """llama 3.1's real numbers: transformers' frequencies, and logits past original_max."""
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    real = LlamaConfig(
+        hidden_size=2048, num_attention_heads=32, max_position_embeddings=131_072,
+        rope_parameters={"rope_type": "llama3", "rope_theta": 500_000.0, **SCALING,
+                         "original_max_position_embeddings": 8192},
+    )
+    rope = Llama3RotaryEmbedding(64, 500_000.0, **SCALING, original_max=8192)
+    torch.testing.assert_close(rope.inv_freq, LlamaRotaryEmbedding(real).inv_freq,
+                               atol=0, rtol=1e-6)
+    plain = RotaryEmbedding(64, base=500_000.0).inv_freq
+    kept, divided = rope.inv_freq == plain, (rope.inv_freq * 8 / plain - 1).abs() < 1e-6
+    assert kept.any() and divided.any() and (~kept & ~divided).any(), "a branch went untested"
+
+    torch.manual_seed(3)
+    reference = random_reference(LlamaForCausalLM, TINY_LLAMA_SCALED)
+    ids = torch.randint(0, 512, (1, 600))
+    with tempfile.TemporaryDirectory() as path:
+        reference.save_pretrained(path)
+        model = from_hf(path).eval()
+    theirs = reference(input_ids=ids).logits
+    worst = (model(ids) - theirs).abs().max().item()
+    assert worst < 1e-4, worst
+    model.rope = RotaryEmbedding(16, base=10_000.0)
+    without = (model(ids) - theirs).abs().max().item()
+    assert without > 100 * worst, f"the scaling made no difference ({without:.1e})"
+    print(f"llama scaled rope: frequencies match, 600-token logits max abs diff {worst:.2e} "
+          f"({without:.2e} with plain rope)")
 
 
 def test_selective_reads():
@@ -369,6 +421,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     test_selective_reads()
     test_llama_config()
+    test_scaled_rope()
     test_local()
     test_sharded_initialization()
     test_export()

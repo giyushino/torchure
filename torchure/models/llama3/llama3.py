@@ -8,6 +8,8 @@ test the model contract:
     has no `shared` modules
   - untied embedding / lm_head by default (llama 3 8B / 70B, llama 3.1);
     `tie_embeddings: true` ties them (llama 3.2 1B / 3B)
+  - `rope_scaling` (llama 3.1 and later) stretches the slow rope frequencies
+    for a longer context; None is llama 3's plain rope
   - head_dim is emb_dim / num_heads, rope base 500k, norm eps 1e-5, and the
     mlp width is given, not derived (14336 at 8B)
 
@@ -19,6 +21,8 @@ trainer contract, same as qwen3: `blocks`, `norm`, `lm_head.weight`,
 `init_weights()`, `tp_plan()`, `cp_plan()`, `pp_plan()`, and a forward taking
 `return_final_hidden` / `inputs_embeds`.
 """
+
+import math
 
 import torch
 import torch.nn as nn
@@ -32,6 +36,30 @@ from torchure.models.layers import (
     apply_rotary,
     masked_attention,
 )
+
+
+class Llama3RotaryEmbedding(RotaryEmbedding):
+    """
+    llama 3.1's rope: frequencies slower than original_max / low_freq_factor
+    positions per turn are divided by `factor`, those faster than
+    original_max / high_freq_factor stay, and the ones between interpolate.
+    """
+
+    def __init__(self, head_dim: int, base: float, factor: float, low_freq_factor: float,
+                 high_freq_factor: float, original_max: int):
+        # needed by `frequencies`, which the base constructor calls
+        self.scaling = {"factor": factor, "low_freq_factor": low_freq_factor,
+                        "high_freq_factor": high_freq_factor, "original_max": original_max}
+        super().__init__(head_dim, base)
+
+    def frequencies(self, device: torch.device) -> tuple[torch.Tensor, float]:
+        inv_freq, scale = super().frequencies(device)
+        s = self.scaling
+        # turns within original_max positions
+        turns = s["original_max"] * inv_freq / (2 * math.pi)
+        low, high = s["low_freq_factor"], s["high_freq_factor"]
+        keep = ((turns - low) / (high - low)).clamp(0, 1)
+        return inv_freq * (keep + (1 - keep) / s["factor"]), scale
 
 
 class Llama3Attention(nn.Module):
@@ -124,11 +152,15 @@ class Llama3(DenseDecoder):
         norm_eps: float = 1e-5,
         rope_base: float = 500_000,
         tie_embeddings: bool = False,
+        # llama 3.1+: {factor, low_freq_factor, high_freq_factor, original_max}
+        rope_scaling: dict | None = None,
     ):
         super().__init__()
         self.emb_dim = emb_dim
         self.token_emb = nn.Embedding(vocab_size, emb_dim)
-        self.rope = RotaryEmbedding(emb_dim // num_heads, base=rope_base)
+        head_dim = emb_dim // num_heads
+        self.rope = (RotaryEmbedding(head_dim, base=rope_base) if rope_scaling is None
+                     else Llama3RotaryEmbedding(head_dim, rope_base, **rope_scaling))
         self.blocks = nn.ModuleList(
             Llama3TransformerBlock(num_heads, emb_dim, num_kv_heads, ffn_dim, norm_eps)
             for _ in range(num_layers)

@@ -30,11 +30,21 @@ def _qwen3(model, cfg: dict) -> dict:
 
 
 def _llama3(model, cfg: dict) -> dict:
+    scaling = cfg.get("rope_scaling")
+    if scaling is not None:
+        scaling = {
+            "rope_type": "llama3",
+            "factor": scaling["factor"],
+            "low_freq_factor": scaling["low_freq_factor"],
+            "high_freq_factor": scaling["high_freq_factor"],
+            "original_max_position_embeddings": scaling["original_max"],
+        }
     return {
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
         "head_dim": model.emb_dim // cfg["num_heads"],
         "rope_theta": model.rope.base,
+        "rope_scaling": scaling,
         "mlp_bias": False,
         "tie_word_embeddings": model.lm_head.weight is model.token_emb.weight,
         # LlamaConfig's own defaults are llama 2's (1 / 2)

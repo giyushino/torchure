@@ -291,6 +291,7 @@ The options are the constructor arguments of the class `model.name` selects; a n
 | `norm_eps` | `float` | `1e-05` | Epsilon of the norms. |
 | `rope_base` | `float` | `500000` | Base of the rotary position frequencies. |
 | `tie_embeddings` | `bool` | `false` | Share the token embedding with the LM head. |
+| `rope_scaling` | `dict \| None` | `null` | Llama 3.1's scaled RoPE: `factor`, `low_freq_factor`, `high_freq_factor`, `original_max`; null = plain RoPE. |
 
 ### model.name: `kimi_k31`
 

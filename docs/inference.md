@@ -131,14 +131,15 @@ The model is picked by `config.json`'s `model_type`:
 | `model_type` | torchure model | notes |
 | --- | --- | --- |
 | `qwen3` | `qwen3_dense` | rope base 1e6, tied head (what `models/qwen3` hardcodes) |
-| `llama` | `llama3` | rope base, norm eps, mlp width and the tie are read from the config: Llama 3.2 1B / 3B (tied head), 3 / 3.1 8B (separate `lm_head.weight`) |
+| `llama` | `llama3` | rope base, norm eps, mlp width and the tie are read from the config: Llama 3.2 1B / 3B (tied head), 3 / 3.1 8B (separate `lm_head.weight`); plain RoPE or 3.1's scaled one (`rope_type: llama3`) |
 
-Llama mapping: `rope_theta -> rope_base`, `rms_norm_eps -> norm_eps`,
+Llama mapping: `rope_theta -> rope_base`, `rope_scaling -> rope_scaling`, `rms_norm_eps -> norm_eps`,
 `intermediate_size -> ffn_dim`, `tie_word_embeddings -> tie_embeddings`,
 `self_attn -> attn`, `mlp -> ffn`, `input_layernorm -> norm1`,
 `post_attention_layernorm -> norm2`. Refused: an activation other than silu,
 attention or mlp biases, a `head_dim` that is not `hidden_size / heads`, a
-rope type other than `default`.
+rope type other than `default` and `llama3` (UnsupportedModel, raised from
+`config.json` before any weights are read).
 
 ```bash
 # load and continue a prompt (greedy)

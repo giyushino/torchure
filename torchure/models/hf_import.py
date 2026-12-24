@@ -204,24 +204,40 @@ def read_tensors(reader: Reader, chunk_mb: float = 16, threads: int = 8, *,
 # qwen3
 
 
-def _rope(hf: dict) -> dict:
+class UnsupportedModel(ValueError, AssertionError):
+    """
+    a repo that is not one of the models here. raised from config.json alone,
+    before any weights are read. (an AssertionError too: it used to be one.)
+    """
+
+
+def _require(ok, reason: str) -> None:
+    if not ok:
+        raise UnsupportedModel(reason)
+
+
+def _rope(hf: dict, types: tuple[str, ...] = ("default",)) -> dict:
     # transformers 5 nests the rope settings; 4.x has them at the top level
-    rope = hf.get("rope_parameters") or {
-        "rope_theta": hf["rope_theta"],
-        "rope_type": (hf.get("rope_scaling") or {}).get("rope_type", "default"),
-    }
-    assert rope.get("rope_type", "default") == "default", f"unsupported rope {rope}"
+    # (and older configs than that call rope_type `type`)
+    rope = hf.get("rope_parameters")
+    if not rope:
+        scaling = hf.get("rope_scaling") or {}
+        rope = {"rope_type": scaling.get("type", "default"), **scaling,
+                "rope_theta": hf.get("rope_theta", 10_000.0)}
+    _require(rope.get("rope_type", "default") in types, f"unsupported rope {rope}")
     return rope
 
 
 def qwen3_config(hf: dict) -> dict:
     """a `qwen3_dense` model config from the repo's config.json."""
-    assert hf["model_type"] == "qwen3", f"model_type {hf['model_type']!r}, not qwen3"
+    _require(hf["model_type"] == "qwen3", f"model_type {hf['model_type']!r}, not qwen3")
     # what models/qwen3 hardcodes
     rope = _rope(hf)
-    assert rope["rope_theta"] == 1_000_000, f"unsupported rope {rope}"
-    assert hf["hidden_act"] == "silu" and not hf["attention_bias"]
-    assert hf["tie_word_embeddings"], "models/qwen3 ties lm_head to the embedding"
+    _require(rope["rope_theta"] == 1_000_000, f"unsupported rope {rope}")
+    _require(hf["hidden_act"] == "silu", f"unsupported activation {hf['hidden_act']!r}")
+    _require(not hf["attention_bias"], "models/qwen3 has no attention biases")
+    _require(not hf.get("use_sliding_window"), "models/qwen3 has no sliding window")
+    _require(hf["tie_word_embeddings"], "models/qwen3 ties lm_head to the embedding")
     return {
         "num_layers": hf["num_hidden_layers"],
         "num_heads": hf["num_attention_heads"],
@@ -260,14 +276,24 @@ def llama3_config(hf: dict) -> dict:
     """
     a `llama3` model config from the repo's config.json. models/llama3 takes
     the rope base, norm eps, mlp width and the tie as arguments, so any plain
-    LlamaForCausalLM maps (3.2 1B / 3B tie the head, 3 / 3.1 8B do not).
+    LlamaForCausalLM maps (3.2 1B / 3B tie the head, 3 / 3.1 8B do not), with
+    plain rope or llama 3.1's scaled one.
     """
-    assert hf["model_type"] == "llama", f"model_type {hf['model_type']!r}, not llama"
-    assert hf["hidden_act"] == "silu", f"unsupported activation {hf['hidden_act']!r}"
-    assert not hf.get("attention_bias") and not hf.get("mlp_bias"), "models/llama3 has no biases"
+    _require(hf["model_type"] == "llama", f"model_type {hf['model_type']!r}, not llama")
+    _require(hf["hidden_act"] == "silu", f"unsupported activation {hf['hidden_act']!r}")
+    _require(not hf.get("attention_bias") and not hf.get("mlp_bias"), "models/llama3 has no biases")
     head_dim = hf["hidden_size"] // hf["num_attention_heads"]
     # models/llama3 has no separate head_dim (and no qk-norm)
-    assert hf.get("head_dim") in (None, head_dim), f"head_dim {hf['head_dim']} != {head_dim}"
+    _require(hf.get("head_dim") in (None, head_dim), f"head_dim {hf.get('head_dim')} != {head_dim}")
+    rope = _rope(hf, ("default", "llama3"))
+    scaling = {}
+    if rope.get("rope_type") == "llama3":  # 3.1 and later
+        scaling = {"rope_scaling": {
+            "factor": rope["factor"],
+            "low_freq_factor": rope["low_freq_factor"],
+            "high_freq_factor": rope["high_freq_factor"],
+            "original_max": rope["original_max_position_embeddings"],
+        }}
     return {
         "num_layers": hf["num_hidden_layers"],
         "num_heads": hf["num_attention_heads"],
@@ -276,8 +302,9 @@ def llama3_config(hf: dict) -> dict:
         "vocab_size": hf["vocab_size"],
         "ffn_dim": hf["intermediate_size"],
         "norm_eps": hf["rms_norm_eps"],
-        "rope_base": _rope(hf)["rope_theta"],
+        "rope_base": rope["rope_theta"],
         "tie_embeddings": bool(hf.get("tie_word_embeddings", True)),
+        **scaling,
     }
 
 
@@ -317,9 +344,8 @@ MODEL_TYPES = {"qwen3": "qwen3_dense", "llama": "llama3"}
 def hf_model_name(hf: dict) -> str:
     """the IMPORTERS entry for a repo's config.json."""
     model_type = hf.get("model_type")
-    assert model_type in MODEL_TYPES, (
-        f"no importer for model_type {model_type!r}; supported: {sorted(MODEL_TYPES)}"
-    )
+    _require(model_type in MODEL_TYPES,
+             f"no importer for model_type {model_type!r}; supported: {sorted(MODEL_TYPES)}")
     return MODEL_TYPES[model_type]
 
 

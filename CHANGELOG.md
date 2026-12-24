@@ -18,6 +18,17 @@ How to read the evidence marks:
 
 ## Unreleased
 
+### Llama 3.1 RoPE and HF import (CPU)
+
+- Llama 3.1 / 3.2 scaled RoPE: `rope_scaling` on `llama3`, read by the HF
+  importer and written by the exporter. Repos with `rope_type: llama3` used to
+  be refused. `init_from.hf` now raises if the config's `rope_scaling` is not
+  the repo's.
+- Unsupported HF configs raise `UnsupportedModel` (a `ValueError` that is also an
+  `AssertionError`, which is what they raised before), from `config.json` alone.
+  Qwen3 configs with `use_sliding_window` are now refused instead of being read
+  as full attention.
+
 ### Packaging and command line (CPU)
 
 - A `torchure` command. `torchure train`, `eval`, `eval-tasks`, `chat`,
