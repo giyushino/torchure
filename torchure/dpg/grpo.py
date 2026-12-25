@@ -34,7 +34,7 @@ from torchure.dpg.metagrad import (
     TargetFn,
     extract_params,
 )
-from torchure.dpg.optim import ParamDict
+from torchure.dpg.optim import OptState, ParamDict
 from torchure.inference.chat import generate_ids
 from torchure.parallelism.data_parallel import DDP
 
@@ -65,7 +65,14 @@ class GRPOConfig:
     groupless_advantage: bool = False
     naive_reward: bool = False
     normalize_metagrads: bool = False
+    # divide each rollout's reward by its target token count. the inner loss
+    # sums tokens as pretraining does, so a raw metagradient grows with
+    # length; per token, GRPO can't win by just writing longer (or shorter)
+    per_token_reward: bool = False
     inner_shuffle: bool = True
+    # control: advantages from seeded gaussian noise, not the metagradient.
+    # scoring still runs, so the logged reward and the timing match a real run
+    random_reward: bool = False
 
     stop_ids: tuple[int, ...] = ()
     pad_token_id: int = 0
@@ -88,6 +95,7 @@ class StepMetrics:
     rollout_sec: float
     metagrad_sec: float
     update_sec: float
+    target_theta0: float | None = None
     inner_losses: list[float] = field(default_factory=list)
     target_extras: dict[str, float] = field(default_factory=dict)
 
@@ -107,6 +115,9 @@ class StepMetrics:
             "time/metagrad_sec": self.metagrad_sec,
             "time/update_sec": self.update_sec,
         }
+        if self.target_theta0 is not None:
+            out["target_metric/theta0"] = self.target_theta0
+            out["target_metric/delta"] = self.target_metric - self.target_theta0
         if self.inner_losses:
             out["inner/loss_start"] = self.inner_losses[0]
             out["inner/loss_end"] = self.inner_losses[-1]
@@ -258,6 +269,8 @@ class DPGTrainer:
         *,
         target_batches: list[dict[str, torch.Tensor]] | None = None,
         target_init_params: ParamDict | None = None,
+        target_init_state: OptState | None = None,
+        ref_params: ParamDict | None = None,
         generator_tokenizer=None,
         target_tokenizer=None,
         mesh: MeshLike | None = None,
@@ -288,15 +301,20 @@ class DPGTrainer:
             else target_init_params
         )
 
+        # e.g. a pretraining checkpoint's adamw moments (warm_start.py); None = fresh
+        self.target_init_state = target_init_state
+
         # wrap generator in torchure DDP for multi-rank runs
         self.ddp = DDP(generator, mesh, dp_axis) if (mesh is not None and self.dp_size > 1) else None
 
         # reference params only needed if KL penalty is active
         self.ref_params: ParamDict | None = None
         if cfg.kl_coef > 0.0:
-            self.ref_params = {
-                k: p.detach().clone() for k, p in generator.named_parameters()
-            }
+            self.ref_params = (
+                {k: p.detach().clone() for k, p in generator.named_parameters()}
+                if ref_params is None
+                else {k: v.detach().to(device=self.device).clone() for k, v in ref_params.items()}
+            )
 
         self.optimizer = torch.optim.AdamW(
             generator.parameters(),
@@ -372,13 +390,28 @@ class DPGTrainer:
         *,
         step: int,
         eval_only: bool = False,
+        local_suffixes: list[list[int]] | None = None,
     ) -> tuple[torch.Tensor, MetagradResult]:
         """
         all-gather synthetic sequences across DP ranks and score them via the
         inner metagradient engine. returns `(global_rewards, summary_result)`.
         """
         cfg = self.cfg
-        target_seqs = self._reencode_for_target(local_responses)
+        # a chat stop token ends the turn, not the document: the target trains
+        # on `text <eos>` the way pretraining rows are delimited
+        stops = set(cfg.stop_ids)
+        trimmed = []
+        for r in local_responses:
+            r = list(r)
+            while r and r[-1] in stops:
+                r.pop()
+            trimmed.append(r)
+        target_seqs = self._reencode_for_target(trimmed)
+        if local_suffixes is not None:
+            # target-tokenizer ids appended after each rollout, e.g. the source
+            # chunk a rephrase is trained next to; the target sees the sequence
+            # the student will actually train on
+            target_seqs = [list(t) + list(s) for t, s in zip(target_seqs, local_suffixes, strict=True)]
         local_ids, local_labels = pack_target_sequences(
             target_seqs,
             seq_len=cfg.target_seq_len,
@@ -403,12 +436,13 @@ class DPGTrainer:
                 self.target_fn,
                 target_batches=self.target_batches,
                 init_params=self.target_init_params,
+                init_state=self.target_init_state,
                 shuffle=cfg.inner_shuffle,
                 seed=cfg.seed + step,
                 naive=naive,
                 normalize_metagrads=cfg.normalize_metagrads,
             )
-            return res.metagrads, res
+            return self._per_token(res.metagrads, global_labels, naive), res
 
         # cross_group_batching=False: score each inverse-group (1 rollout/prompt) independently
         global_n = int(global_ids.size(0))
@@ -424,12 +458,13 @@ class DPGTrainer:
                 self.target_fn,
                 target_batches=self.target_batches,
                 init_params=self.target_init_params,
+                init_state=self.target_init_state,
                 shuffle=cfg.inner_shuffle,
                 seed=cfg.seed + step * 1009 + g_idx,
                 naive=False,
                 normalize_metagrads=cfg.normalize_metagrads,
             )
-            rewards[idx_dev] = res.metagrads
+            rewards[idx_dev] = res.metagrads.to(rewards.dtype)
             target_vals.append(res.target_metric)
             last_res = res
 
@@ -441,7 +476,13 @@ class DPGTrainer:
             final_params=last_res.final_params,
             metrics=last_res.metrics,
         )
-        return rewards, summary
+        return self._per_token(rewards, global_labels, False), summary
+
+    def _per_token(self, rewards: torch.Tensor, labels: torch.Tensor, naive: bool) -> torch.Tensor:
+        if not self.cfg.per_token_reward or naive:
+            return rewards
+        valid = (labels != -100) & (labels != self.engine.pad_token_id)
+        return rewards / valid.sum(dim=-1).clamp_min(1).to(rewards.dtype)
 
     def _compute_ref_log_probs(
         self,
@@ -581,8 +622,17 @@ class DPGTrainer:
 
         return last_pg, last_kl, last_gnorm
 
-    def train_step(self, batch_prompt_ids: Sequence[Sequence[int]]) -> StepMetrics:
-        """execute one full GRPO step: rollout -> metagradient -> policy update."""
+    def train_step(
+        self,
+        batch_prompt_ids: Sequence[Sequence[int]],
+        batch_suffix_ids: Sequence[Sequence[int]] | None = None,
+    ) -> StepMetrics:
+        """
+        execute one full GRPO step: rollout -> metagradient -> policy update.
+        `batch_suffix_ids` (one per prompt, target tokenizer) is appended to
+        every rollout of that prompt before scoring; the policy loss still
+        covers only the generated tokens.
+        """
         cfg = self.cfg
         assert len(batch_prompt_ids) == cfg.prompts_per_step, (
             f"expected {cfg.prompts_per_step} prompts, got {len(batch_prompt_ids)}"
@@ -601,13 +651,31 @@ class DPGTrainer:
 
         # 2. inner metagradient scoring
         t1 = time.perf_counter()
-        global_rewards, mg_res = self._score_rollouts(local_responses, step=step)
+        local_suffixes = None
+        if batch_suffix_ids is not None:
+            local_suffixes = [list(batch_suffix_ids[p_start + i // cfg.group_size])
+                              for i in range(len(local_responses))]
+        global_rewards, mg_res = self._score_rollouts(local_responses, step=step,
+                                                      local_suffixes=local_suffixes)
+        # baseline target at theta_0 on the same target_batches so delta cancels
+        # resampled-slice variance (one cheap no-grad eval)
+        p0 = self.target_init_params
+        if next(iter(p0.values())).device != self.engine.device:
+            p0 = {k: v.to(device=self.engine.device, dtype=self.engine.dtype) for k, v in p0.items()}
+        target_theta0, _, _ = self.engine._eval_target(
+            p0, self.target_fn, self.target_batches, need_grad=False
+        )
         metagrad_sec = time.perf_counter() - t1
 
         # 3. advantage computation & GRPO update
         t2 = time.perf_counter()
+        adv_rewards = global_rewards
+        if cfg.random_reward:
+            # same seed on every rank, so ranks agree on the global advantages
+            g = torch.Generator().manual_seed(cfg.seed * 100_003 + step)
+            adv_rewards = torch.randn(global_rewards.shape, generator=g, dtype=torch.float64).to(global_rewards.device)
         global_adv = compute_advantages(
-            global_rewards, cfg.group_size, groupless=cfg.groupless_advantage
+            adv_rewards, cfg.group_size, groupless=cfg.groupless_advantage
         )
         local_n = len(local_responses)
         r_start = self.dp_rank * local_n
@@ -634,6 +702,7 @@ class DPGTrainer:
             rollout_sec=rollout_sec,
             metagrad_sec=metagrad_sec,
             update_sec=update_sec,
+            target_theta0=target_theta0,
             inner_losses=mg_res.inner_losses,
             target_extras=mg_res.metrics,
         )

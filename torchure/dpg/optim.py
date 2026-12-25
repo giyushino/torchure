@@ -134,6 +134,8 @@ class FunctionalAdamW:
         eps_root: float = 1e-9,
         weight_decay: float = 1e-4,
         warmup_steps: int | None = None,
+        weight_decay_mask: dict[str, bool] | None = None,
+        max_norm: float | None = None,
     ):
         self.lr = lr
         self.b1, self.b2 = betas
@@ -141,6 +143,11 @@ class FunctionalAdamW:
         self.eps_root = eps_root
         self.weight_decay = weight_decay
         self.warmup_steps = warmup_steps
+        # name -> decayed? (torchure decays linear/embedding weights only);
+        # None decays everything, as optax.adamw does
+        self.weight_decay_mask = weight_decay_mask
+        # global grad-norm clip inside the step, so the vjp sees it too
+        self.max_norm = max_norm
 
     def init_state(self, params: ParamDict) -> AdamWState:
         return AdamWState(
@@ -161,6 +168,12 @@ class FunctionalAdamW:
         new_m: ParamDict = {}
         new_v: ParamDict = {}
 
+        if self.max_norm is not None:
+            # matches torch.nn.utils.clip_grad_norm_: scale = min(1, max / (norm + 1e-6))
+            norm = torch.sqrt(sum((g * g).sum() for g in grads.values()))
+            scale = torch.clamp(self.max_norm / (norm + 1e-6), max=1.0)
+            grads = {k: g * scale for k, g in grads.items()}
+
         for k, p in params.items():
             g = grads[k]
             m = self.b1 * state.m[k] + (1.0 - self.b1) * g
@@ -169,7 +182,8 @@ class FunctionalAdamW:
             v_hat = v / bc2
             denom = torch.sqrt(v_hat + self.eps_root) + self.eps
             upd = m_hat / denom
-            if self.weight_decay != 0.0:
+            decayed = self.weight_decay_mask is None or self.weight_decay_mask.get(k, False)
+            if self.weight_decay != 0.0 and decayed:
                 upd = upd + self.weight_decay * p
             new_params[k] = p - lr * upd
             new_m[k] = m

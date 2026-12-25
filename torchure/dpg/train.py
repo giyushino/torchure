@@ -22,6 +22,7 @@ from torchure.dpg.metagrad import MetagradEngine, extract_params
 from torchure.dpg.optim import make_inner_optimizer
 from torchure.dpg.prompts import load_prompts, render_prompt_ids
 from torchure.dpg.targets import build_target
+from torchure.dpg.warm_start import load_warm_start
 from torchure.models.builder import build_model
 from torchure.models.hf_import import from_hf
 from torchure.utils import load_tokenizer
@@ -42,9 +43,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _load_model(spec: dict, device: torch.device) -> torch.nn.Module:
+def _load_model(spec: dict, device: torch.device, *, load_init_checkpoint: bool = True) -> torch.nn.Module:
     if spec.get("hf"):
         model = from_hf(spec["hf"], stream=bool(spec.get("stream", False)))
+        if load_init_checkpoint and spec.get("init_checkpoint"):
+            # e.g. a generator saved by save_generator in an earlier DPG run
+            state = torch.load(spec["init_checkpoint"], map_location="cpu", weights_only=False)
+            model.load_state_dict(state["model"])
     else:
         model = build_model(spec["name"], spec["config"])
         model.init_weights()
@@ -70,10 +75,9 @@ def _build_chat_format(prompt_cfg: dict, tokenizer):
         return None
     from torchure.inference.chat import ChatFormat
 
-    template = prompt_cfg.get("chat_template")
-    if template is not None:
-        return ChatFormat.from_template(template, tokenizer)
-    return ChatFormat.chatml(tokenizer)
+    # template: None = built-in ChatML, a .jinja path, or "tokenizer" for the
+    # one shipped with `chat_tokenizer`
+    return ChatFormat(tokenizer, prompt_cfg.get("chat_template"), prompt_cfg.get("chat_tokenizer"))
 
 
 def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: str | None = None,
@@ -114,6 +118,7 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
         gen_spec = cfg["generator"]
         tgt_spec = cfg.get("target_model", gen_spec)
         gen_tok_name = gen_spec.get("tokenizer") or gen_spec.get("hf", "").removeprefix("hf://")
+        warm_cfg = tgt_spec.get("warm_start")
         tgt_tok_name = tgt_spec.get("tokenizer") or tgt_spec.get("hf", "").removeprefix("hf://")
         gen_tok = load_tokenizer(gen_tok_name) if gen_tok_name else None
         tgt_tok = (
@@ -123,13 +128,41 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
         )
 
         # models
-        generator = _load_model(gen_spec, device)
-        target_model = _load_model(tgt_spec, device)
-
-        # inner optimizer & metagradient engine
+        grpo_raw = cfg.get("grpo", {})
+        kl_to_base = bool(grpo_raw.get("kl_to_base", False)) and float(grpo_raw.get("kl_coef", 0.0)) > 0.0
+        ref_params = None
+        if kl_to_base and gen_spec.get("init_checkpoint"):
+            # anchor KL to the original base HF weights instead of the stage's init_checkpoint
+            generator = _load_model(gen_spec, device, load_init_checkpoint=False)
+            ref_params = {k: p.detach().clone() for k, p in generator.named_parameters()}
+            state = torch.load(gen_spec["init_checkpoint"], map_location="cpu", weights_only=False)
+            generator.load_state_dict(state["model"])
+            generator = generator.to(device)
+        else:
+            generator = _load_model(gen_spec, device)
         inner_cfg = cfg.get("inner", {})
         inner_dtype = torch.bfloat16 if inner_cfg.get("dtype") == "bf16" else torch.float32
-        inner_opt = make_inner_optimizer(
+        warm = None
+        if warm_cfg:
+            # target = a pretraining checkpoint with its adamw state, lr at that
+            # step, decay groups and clip; `inner.optimizer/lr/...` are ignored
+            warm = load_warm_start(
+                warm_cfg["run_dir"], warm_cfg.get("step"), device, dtype=inner_dtype,
+                lr=warm_cfg.get("lr"), clip=bool(warm_cfg.get("clip", True)),
+            )
+            target_model = warm.model
+            run_tok = warm.config["data"]["tokenizer"]
+            if not tgt_tok_name and run_tok != gen_tok_name:
+                # same object when names match: no decode / re-encode of rollouts
+                tgt_tok = load_tokenizer(run_tok)
+            if rank == 0:
+                print(f"warm start: {warm_cfg['run_dir']} step {warm.step}, adam step "
+                      f"{warm.state.step}, lr {warm.lr:.3e}", flush=True)
+        else:
+            target_model = _load_model(tgt_spec, device)
+
+        # inner optimizer & metagradient engine
+        inner_opt = warm.optimizer if warm is not None else make_inner_optimizer(
             inner_cfg.get("optimizer", "adamw"),
             lr=float(inner_cfg.get("lr", 1e-6)),
             weight_decay=float(inner_cfg.get("weight_decay", 1e-4)),
@@ -161,7 +194,7 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
             mesh=mesh,
             dp_axis="dp",
         )
-        init_params = extract_params(target_model, dtype=inner_dtype)
+        init_params = warm.params if warm is not None else extract_params(target_model, dtype=inner_dtype)
         target_fn, target_batches = build_target(
             cfg["target"], target_model, init_params, tokenizer=tgt_tok, pad_token_id=pad_id
         )
@@ -186,6 +219,19 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
             for p in raw_prompts
         ]
 
+        # optional per-prompt text appended to every rollout before scoring
+        # (target tokenizer), e.g. the source chunk a rephrase is trained with
+        train_suffix_ids = None
+        if prompt_cfg.get("target_suffix_field"):
+            field = prompt_cfg["target_suffix_field"]
+            assert str(prompt_cfg["train_path"]).endswith(".jsonl"), "target_suffix_field needs a jsonl prompt file"
+            assert tgt_tok is not None, "target_suffix_field needs a target tokenizer"
+            with open(prompt_cfg["train_path"], encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+            rows = rows[: len(raw_prompts)]
+            assert len(rows) == len(raw_prompts)
+            train_suffix_ids = [tgt_tok.encode(r[field], add_special_tokens=False).ids for r in rows]
+
         val_prompt_ids = None
         if prompt_cfg.get("val_path"):
             val_raw = load_prompts(
@@ -201,7 +247,6 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
             ]
 
         # GRPO config
-        grpo_raw = cfg.get("grpo", {})
         stop_tokens = grpo_raw.get("stop_tokens", [])
         stop_ids = tuple(_token_id(gen_tok, t) for t in stop_tokens)
         if eos_id is not None and eos_id not in stop_ids and gen_tok is tgt_tok:
@@ -228,7 +273,9 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
             groupless_advantage=bool(grpo_raw.get("groupless_advantage", False)),
             naive_reward=bool(grpo_raw.get("naive_reward", False)),
             normalize_metagrads=bool(grpo_raw.get("normalize_metagrads", False)),
+            per_token_reward=bool(grpo_raw.get("per_token_reward", False)),
             inner_shuffle=bool(grpo_raw.get("inner_shuffle", True)),
+            random_reward=bool(grpo_raw.get("random_reward", False)),
             stop_ids=stop_ids,
             pad_token_id=gen_pad_id,
             eos_token_id=eos_id,
@@ -242,6 +289,8 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
             cfg=grpo_cfg,
             target_batches=target_batches,
             target_init_params=init_params,
+            target_init_state=warm.state if warm is not None else None,
+            ref_params=ref_params,
             generator_tokenizer=gen_tok,
             target_tokenizer=tgt_tok,
             mesh=mesh,
@@ -278,22 +327,34 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
         cursor = 0
         order = torch.randperm(len(train_prompt_ids), generator=order_gen).tolist()
 
-        def next_prompts(n: int) -> list[list[int]]:
+        def next_prompts(n: int) -> list[int]:
             nonlocal cursor, order
-            batch: list[list[int]] = []
+            batch: list[int] = []
             while len(batch) < n:
                 if cursor >= len(order):
                     order = torch.randperm(len(train_prompt_ids), generator=order_gen).tolist()
                     cursor = 0
-                batch.append(train_prompt_ids[order[cursor]])
+                batch.append(order[cursor])
                 cursor += 1
             return batch
 
         is_val_lm = cfg["target"]["type"] == "val_language_modeling"
+        resample = int(cfg["target"].get("resample_batches", 0))
+        all_target_batches = target_batches
+        phi_gen = torch.Generator(device="cpu").manual_seed(seed + 1)
+        assert not resample or (target_batches and resample <= len(target_batches)), (
+            "target.resample_batches needs a batched target with at least that many batches"
+        )
         history: list[dict] = []
         for step in range(total_steps):
-            batch_prompts = next_prompts(grpo_cfg.prompts_per_step)
-            m = trainer.train_step(batch_prompts)
+            picked = next_prompts(grpo_cfg.prompts_per_step)
+            batch_prompts = [train_prompt_ids[i] for i in picked]
+            batch_suffixes = None if train_suffix_ids is None else [train_suffix_ids[i] for i in picked]
+            if resample:
+                # a fresh phi subset each step: the generator can't fit one fixed slice
+                pick = torch.randperm(len(all_target_batches), generator=phi_gen)[:resample]
+                trainer.target_batches = [all_target_batches[i] for i in pick.tolist()]
+            m = trainer.train_step(batch_prompts, batch_suffixes)
             row = m.to_dict()
             if is_val_lm:
                 row["target_metric/lm_loss"] = -m.target_metric
@@ -313,9 +374,10 @@ def run_dpg(cfg: dict, *, steps_override: int | None = None, output_override: st
                 if wb_run is not None:
                     wb_run.log(row, step=step)
                 extras = " ".join(f"{k}={v:.4f}" for k, v in m.target_extras.items())
+                delta_str = "" if m.target_theta0 is None else f" d={m.target_metric - m.target_theta0:+.5f}"
                 print(
                     f"step {step + 1:4d}/{total_steps} | "
-                    f"target={m.target_metric:+.5f} {extras} | "
+                    f"target={m.target_metric:+.5f}{delta_str} {extras} | "
                     f"rew_std={m.reward_std:.3e} | pg={m.pg_loss:+.4f} | "
                     f"gnorm={m.grad_norm:.3f} | "
                     f"t={m.rollout_sec:.1f}+{m.metagrad_sec:.1f}+{m.update_sec:.1f}s",

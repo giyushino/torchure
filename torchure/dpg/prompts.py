@@ -152,7 +152,7 @@ def render_prompt_ids(
     """render one PromptItem to token ids, truncated on the right to `max_prompt_len`."""
     if isinstance(prompt.content, list):
         if chat_format is not None:
-            text = chat_format.render_prompt(prompt.content)
+            text = chat_format.render(prompt.content)
         else:
             # fallback if no chat template is configured
             text = "\n".join(m.get("content", "") for m in prompt.content)
@@ -167,4 +167,9 @@ def render_prompt_ids(
     if not ids:
         # generate_ids requires non-empty prompts
         ids = [0]
+    # cutting a chat prompt would drop the assistant header the model
+    # continues from: shorten the content instead (callers' job)
+    assert not (chat_format is not None and len(ids) > max_prompt_len), (
+        f"chat prompt is {len(ids)} tokens, over max_prompt_len={max_prompt_len}"
+    )
     return ids[:max_prompt_len]

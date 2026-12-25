@@ -653,6 +653,7 @@ class MetagradEngine:
         *,
         target_batches: list[dict[str, torch.Tensor]] | None = None,
         init_params: ParamDict | None = None,
+        init_state: OptState | None = None,
         data_weights: torch.Tensor | None = None,
         shuffle: bool = True,
         seed: int = 42,
@@ -681,7 +682,15 @@ class MetagradEngine:
             else {k: v.detach().to(device=self.device, dtype=self.dtype).clone()
                   for k, v in init_params.items()}
         )
-        base_state = self.optimizer.init_state(base_params)
+        # a warm state (e.g. the adamw moments of a pretraining checkpoint)
+        # makes the inner steps continue that run rather than restart adam
+        base_state = (
+            self.optimizer.init_state(base_params)
+            if init_state is None
+            else init_state.with_tensors(
+                [t.detach().to(device=self.device, dtype=self.dtype) for t in init_state.tensors()]
+            )
+        )
         steps = self._step_partitions(n_examples, shuffle=shuffle, seed=seed)
         num_steps = len(steps)
 
@@ -785,6 +794,100 @@ class MetagradEngine:
                 store.close()
 
 
+def shared_tangent(
+    engine: MetagradEngine,
+    ref_ids: torch.Tensor,
+    ref_labels: torch.Tensor,
+    target_fn: TargetFn | TargetBatchFn,
+    *,
+    target_batches: list[dict[str, torch.Tensor]] | None = None,
+    init_params: ParamDict | None = None,
+    init_state: OptState | None = None,
+) -> tuple[ParamDict, ParamDict, float]:
+    """
+    the cotangent v = dJ(theta_1) / d g_bar of one reference step from
+    (init_params, init_state). returns (v, theta_0 params, J(theta_1)).
+    an example's M=1 metagradient against this step is <v, grad ell_i(theta_0)>
+    divided by the reference batch size.
+    """
+    device = engine.device
+    params = (
+        extract_params(engine.model, dtype=engine.dtype)
+        if init_params is None
+        else {k: v.detach().to(device=device, dtype=engine.dtype) for k, v in init_params.items()}
+    )
+    state = (
+        engine.optimizer.init_state(params)
+        if init_state is None
+        else init_state.with_tensors(
+            [t.detach().to(device=device, dtype=engine.dtype) for t in init_state.tensors()]
+        )
+    )
+    ref_ids, ref_labels = ref_ids.to(device), ref_labels.to(device)
+    n_ref = int(ref_ids.size(0))
+    ones = torch.ones(n_ref, dtype=engine.dtype, device=device)
+    grads, _ = engine._compute_step_grads(
+        params, ref_ids, ref_labels, ones, torch.arange(n_ref, dtype=torch.long)
+    )
+    with torch.no_grad():
+        params_1, _ = engine.optimizer.step(params, state, grads)
+    target_val, params_cot, _ = engine._eval_target(
+        params_1, target_fn, target_batches, need_grad=True
+    )
+    assert params_cot is not None
+    v, _, _ = opt_step_vjp(
+        engine.optimizer, params, state, grads, params_cot, zero_state_like(state)
+    )
+    return v, params, target_val
+
+
+def score_with_shared_tangent(
+    engine: MetagradEngine,
+    ref_ids: torch.Tensor,
+    ref_labels: torch.Tensor,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    target_fn: TargetFn | TargetBatchFn,
+    *,
+    target_batches: list[dict[str, torch.Tensor]] | None = None,
+    init_params: ParamDict | None = None,
+    init_state: OptState | None = None,
+    chunk: int = 4096,
+) -> tuple[torch.Tensor, float]:
+    """
+    M=1 metagradients of many examples against ONE reference step.
+
+    scoring a pool with independent `run()` calls gives each chunk its own
+    step (grad norm, clip scale, theta_1), so scores from different chunks
+    are different linear functionals and don't rank together. here one
+    reference batch (a typical training batch) fixes the step and its
+    cotangent v = dJ/d g_bar once; every example is then scored as
+    <v, grad ell_i(theta_0)> / |ref batch|: the metagradient its weight
+    would have if it were in that batch. when the scored examples ARE the
+    reference batch this equals `engine.run(...)` with one inner step.
+
+    returns (scores aligned with input_ids, J(theta_1) of the reference step).
+    """
+    device = engine.device
+    v, params, target_val = shared_tangent(
+        engine, ref_ids, ref_labels, target_fn,
+        target_batches=target_batches, init_params=init_params, init_state=init_state,
+    )
+    n_ref = int(ref_ids.size(0))
+    n = int(input_ids.size(0))
+    mg_dtype = torch.float64 if engine.dtype == torch.float64 else torch.float32
+    scores = torch.zeros(n, dtype=mg_dtype, device=device)
+    for start in range(0, n, chunk):
+        idx = torch.arange(start, min(start + chunk, n), dtype=torch.long)
+        part = torch.zeros(n, dtype=mg_dtype, device=device)
+        # _compute_step_jvp divides by the chunk size; rescale to the ref batch
+        engine._compute_step_jvp(params, v, input_ids.to(device), labels.to(device), idx, part)
+        scores += part * (idx.numel() / n_ref)
+    if engine.mesh is not None and engine.dp_size > 1:
+        all_reduce(scores, engine.mesh, engine.dp_axis, op="sum")
+    return scores, target_val
+
+
 def compute_metagrads_unrolled(
     model: nn.Module,
     optimizer: FunctionalOptimizer,
@@ -794,6 +897,7 @@ def compute_metagrads_unrolled(
     *,
     target_batches: list[dict[str, torch.Tensor]] | None = None,
     init_params: ParamDict | None = None,
+    init_state: OptState | None = None,
     data_weights: torch.Tensor | None = None,
     microbatch_size: int = 8,
     grad_accum_steps: int = 1,
@@ -827,7 +931,11 @@ def compute_metagrads_unrolled(
     )
     params = {k: v.requires_grad_(True) for k, v in params.items()}
     buffers = extract_buffers(model)
-    opt_state = optimizer.init_state(params)
+    opt_state = (
+        optimizer.init_state(params)
+        if init_state is None
+        else init_state.with_tensors([t.detach().to(device) for t in init_state.tensors()])
+    )
     keys = list(params.keys())
 
     if shuffle:

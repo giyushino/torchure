@@ -264,7 +264,25 @@ def build_target(
             max_rows=max_examples,
         )
         seqs = [tokenizer.encode(t, add_special_tokens=False).ids for t in texts]
-        batches = make_val_batches(seqs, seq_len=seq_len, microbatch_size=mb, pad_token_id=pad_id)
+        if target_cfg.get("pack", False):
+            # as the trainer's eval sees text: documents joined by eos, cut into
+            # full rows (the final partial row dropped). one-doc-per-row padding
+            # instead keeps only each document's first seq_len tokens
+            eos_tok = target_cfg.get("eos_token")
+            assert isinstance(eos_tok, str), "target.pack needs target.eos_token"
+            eos_id = tokenizer.token_to_id(eos_tok)
+            assert eos_id is not None, f"eos_token {eos_tok!r} not in vocab"
+            stream = [t for seq in seqs for t in (*seq, eos_id)]
+            rows = len(stream) // (seq_len + 1)
+            assert rows > 0, "target.pack: fewer tokens than one row"
+            tok_t = torch.tensor(stream[: rows * (seq_len + 1)], dtype=torch.long).view(rows, seq_len + 1)
+            ids_t, lbl_t = tok_t[:, :-1].contiguous(), tok_t[:, 1:].contiguous()
+            batches = [
+                {"input_ids": ids_t[i : i + mb], "labels": lbl_t[i : i + mb]}
+                for i in range(0, rows, mb)
+            ]
+        else:
+            batches = make_val_batches(seqs, seq_len=seq_len, microbatch_size=mb, pad_token_id=pad_id)
         return ValLMTarget(pad_token_id=pad_token_id), batches
 
     raise ValueError(

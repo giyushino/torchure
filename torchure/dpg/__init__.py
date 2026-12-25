@@ -26,6 +26,8 @@ from torchure.dpg.metagrad import (
     extract_buffers,
     extract_params,
     lm_head_param_key,
+    score_with_shared_tangent,
+    shared_tangent,
     weighted_lm_loss,
 )
 from torchure.dpg.optim import (
@@ -75,5 +77,7 @@ __all__ = [
     "pack_target_sequences",
     "partition_inverse_groups",
     "render_prompt_ids",
+    "score_with_shared_tangent",
+    "shared_tangent",
     "weighted_lm_loss",
 ]

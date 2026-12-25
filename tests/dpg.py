@@ -9,6 +9,10 @@ covers:
   - MetagradEngine exactness vs unrolled autograd and central finite differences
     (M=1 and M=3, SGD and AdamW, activation checkpointing off/on, cpu/gpu/disk
     stores, tied and untied Llama3 + Qwen3, grad accumulation, padding)
+  - warm start from a torchure trainer checkpoint (adamw moments, decay groups,
+    scheduler lr, grad clip) matches torch.optim's next step; exact metagrads
+  - shared-tangent pool scoring equals engine.run at M=1; per-token rewards;
+    packed phi batches
   - target metrics (ValLMTarget, L2NormTarget, WeightPatternTarget / sixseven)
     and first-order Taylor improvement check
   - prompt loaders (parquet with DPG chat schema, jsonl, txt), packing, advantages
@@ -275,6 +279,189 @@ def test_metagrad_exactness_m1_and_multi_step() -> None:
         assert abs(got - fd) < max(1e-6, 1e-4 * abs(fd)), f"fd mismatch at {idx}: got={got}, fd={fd}"
 
 
+def test_warm_start_from_trainer_checkpoint() -> None:
+    """
+    the inner loop started from a pretraining checkpoint must continue that
+    run: one functional step from load_warm_start equals torch.optim.AdamW
+    (torchure's decay groups, scheduler lr, grad clip) taking the next step,
+    and metagradients through warm-started steps stay exact.
+    """
+    import torch.nn.functional as F
+    from torch.func import functional_call
+
+    from torchure.checkpoint.checkpointer import Checkpointer
+    from torchure.dpg.warm_start import load_warm_start
+    from torchure.optimizer.builder import build_optimizer, build_scheduler
+
+    vocab, seq_len, max_norm = 48, 10, 0.05  # small max_norm so the clip is active
+    cfg = {
+        "model": {"name": "qwen3_dense", "config": dict(
+            num_layers=2, num_heads=4, num_kv_heads=2, head_dim=8, emb_dim=32,
+            vocab_size=vocab, ffn_dim=64)},
+        "optimizer": {
+            "name": "adamw",
+            "config": {"lr": 1e-2, "weight_decay": 0.1, "betas": (0.9, 0.95)},
+            "max_norm": max_norm,
+            "scheduler": {"type": "wsd", "warmup_ratio": 0.25, "decay_ratio": 0.5, "total_steps": 8},
+        },
+        "data": {"tokenizer": "none"},
+    }
+    from torchure.models.builder import build_model
+
+    torch.manual_seed(5)
+    model = build_model(cfg["model"]["name"], cfg["model"]["config"])
+    model.init_weights()
+    opt = build_optimizer(model, "adamw", dict(cfg["optimizer"]["config"]))
+    sched = build_scheduler(opt, dict(cfg["optimizer"]["scheduler"]))
+    batches = [(torch.randint(1, vocab, (4, seq_len)), torch.randint(1, vocab, (4, seq_len)))
+               for _ in range(5)]
+
+    def loss_of(m_out, y):
+        return F.cross_entropy(m_out.reshape(-1, vocab), y.reshape(-1))
+
+    def torch_step(x, y):
+        opt.zero_grad()
+        loss_of(model(x), y).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+        opt.step()
+        sched.step()
+
+    for x, y in batches[:4]:
+        torch_step(x, y)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ck = Checkpointer(tmp)
+        ck.begin(4)
+        ck.save_model(model, 4)
+        ck.save_optimizer(opt, 4, model=model)
+        ck.save_scheduler(sched, 4)
+        ck.save_trainer({"step": 4, "config": cfg}, 4)
+        ck.commit(4)
+        ws = load_warm_start(tmp, 4, torch.device("cpu"))
+
+    assert ws.state.step == 4 and abs(ws.lr - sched.get_last_lr()[0]) < 1e-12
+    assert any(not d for d in ws.optimizer.weight_decay_mask.values()), "norms must be undecayed"
+
+    # functional next step vs torch's next step on the same batch
+    x, y = batches[4]
+    p_in = {k: v.detach().clone().requires_grad_(True) for k, v in ws.params.items()}
+    out = functional_call(ws.model, (p_in, dict(ws.model.named_buffers())), (x,))
+    grads = dict(zip(p_in, torch.autograd.grad(loss_of(out, y), list(p_in.values())), strict=True))
+    new_p, _ = ws.optimizer.step(ws.params, ws.state, grads)
+    torch_step(x, y)
+    for k, p in model.named_parameters():
+        assert torch.allclose(new_p[k], p.detach(), atol=1e-6, rtol=1e-5), (
+            f"{k}: functional warm step differs by {(new_p[k] - p.detach()).abs().max().item()}"
+        )
+
+    # exactness through warm-started steps (M=3, clip + decay mask inside the vjp)
+    n_examples, pad_id = 12, 0
+    torch.manual_seed(11)
+    ids = torch.randint(1, vocab, (n_examples, seq_len))
+    labels = torch.randint(1, vocab, (n_examples, seq_len))
+    val_batches = [{"input_ids": torch.randint(1, vocab, (4, seq_len)),
+                    "labels": torch.randint(1, vocab, (4, seq_len))}]
+    target_fn = ValLMTarget(pad_token_id=pad_id)
+    engine = MetagradEngine(ws.model, ws.optimizer, microbatch_size=2, grad_accum_steps=2,
+                            pad_token_id=pad_id)
+    res = engine.run(ids, labels, target_fn, target_batches=val_batches, init_params=ws.params,
+                     init_state=ws.state, shuffle=True, seed=3)
+    ref_mg, ref_val = compute_metagrads_unrolled(
+        ws.model, ws.optimizer, ids, labels, target_fn, target_batches=val_batches,
+        init_params=ws.params, init_state=ws.state, microbatch_size=2, grad_accum_steps=2,
+        pad_token_id=pad_id, shuffle=True, seed=3,
+    )
+    assert abs(res.target_metric - ref_val) < 1e-5
+    assert torch.allclose(res.metagrads, ref_mg, atol=2e-6, rtol=5e-3), (
+        f"warm metagrads max diff {(res.metagrads - ref_mg).abs().max().item()}"
+    )
+    # a warm state must actually change the answer vs a fresh adam state
+    cold = engine.run(ids, labels, target_fn, target_batches=val_batches, init_params=ws.params,
+                      shuffle=True, seed=3)
+    assert not torch.allclose(cold.metagrads, res.metagrads, rtol=1e-2)
+
+
+def test_shared_tangent_scoring_and_per_token() -> None:
+    """
+    the pool scorer is engine.run's M=1 metagradient when it scores its own
+    reference batch (warm state, clip); scoring other examples against the
+    same step stays linear; per_token_reward divides by target tokens; a
+    packed phi keeps every token instead of each doc's first seq_len.
+    """
+    from torchure.dpg import score_with_shared_tangent
+
+    torch.manual_seed(21)
+    vocab, seq_len, n, pad_id = 48, 10, 8, 0
+    model = _tiny_qwen(seed=4)
+    init_p = extract_params(model)
+    state = FunctionalAdamW().init_state(init_p)
+    state = state.with_tensors([torch.rand_like(t) * 1e-3 for t in state.tensors()])
+    state = type(state)(step=17, m=state.m, v=state.v)
+    opt = FunctionalAdamW(lr=1e-3, eps_root=1e-24, weight_decay=0.1, max_norm=0.05)
+    ids = torch.randint(1, vocab, (n, seq_len))
+    labels = torch.randint(1, vocab, (n, seq_len))
+    labels[0, -3:] = pad_id
+    val = [{"input_ids": torch.randint(1, vocab, (4, seq_len)),
+            "labels": torch.randint(1, vocab, (4, seq_len))}]
+    target_fn = ValLMTarget(pad_token_id=pad_id)
+    engine = MetagradEngine(model, opt, microbatch_size=4, grad_accum_steps=2, pad_token_id=pad_id)
+    res = engine.run(ids, labels, target_fn, target_batches=val, init_params=init_p,
+                     init_state=state, shuffle=False)
+    scores, j = score_with_shared_tangent(
+        engine, ids, labels, ids, labels, target_fn, target_batches=val,
+        init_params=init_p, init_state=state, chunk=3,
+    )
+    assert abs(j - res.target_metric) < 1e-6
+    assert torch.allclose(scores, res.metagrads, atol=1e-9, rtol=1e-4), (
+        f"shared-tangent scores differ by {(scores - res.metagrads).abs().max().item()}"
+    )
+    # other examples against the same reference step: scoring them in any
+    # chunking gives the same numbers
+    other = torch.randint(1, vocab, (5, seq_len))
+    other_lbl = torch.randint(1, vocab, (5, seq_len))
+    a, _ = score_with_shared_tangent(engine, ids, labels, other, other_lbl, target_fn,
+                                     target_batches=val, init_params=init_p, init_state=state, chunk=2)
+    b, _ = score_with_shared_tangent(engine, ids, labels, other, other_lbl, target_fn,
+                                     target_batches=val, init_params=init_p, init_state=state, chunk=5)
+    assert torch.allclose(a, b, atol=1e-10, rtol=1e-5)
+
+    # per-token rewards: divide by non-pad, non-ignored target tokens
+    trainer = DPGTrainer(
+        generator=_tiny_qwen(seed=1), metagrad_engine=engine, target_fn=target_fn,
+        cfg=GRPOConfig(per_token_reward=True, pad_token_id=pad_id), target_batches=val,
+    )
+    r = torch.tensor([2.0, 3.0], dtype=torch.float64)
+    lbl = torch.tensor([[5, 6, pad_id, -100], [5, 6, 7, 8]])
+    assert torch.allclose(trainer._per_token(r, lbl, False), torch.tensor([1.0, 0.75], dtype=torch.float64))
+    assert torch.equal(trainer._per_token(r, lbl, True), r)
+
+    # packed phi: every token of every doc lands in a row, in order
+    from torchure.dpg.targets import build_target
+
+    class _Tok:
+        def encode(self, text, add_special_tokens=False):
+            return type("E", (), {"ids": [int(t) for t in text.split()]})()
+
+        def token_to_id(self, tok):
+            return 47 if tok == "<eos>" else None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "phi.jsonl"
+        docs = [" ".join(str(i) for i in range(1, 15)), " ".join(str(i) for i in range(20, 27))]
+        path.write_text("".join(json.dumps({"text": d}) + "\n" for d in docs))
+        _, batches = build_target(
+            {"type": "val_language_modeling", "data_path": str(path), "seq_len": 4,
+             "microbatch_size": 2, "pack": True, "eos_token": "<eos>"},
+            model, init_p, tokenizer=_Tok(), pad_token_id=pad_id,
+        )
+    stream = [*range(1, 15), 47, *range(20, 27), 47]
+    rows = torch.cat([b["input_ids"] for b in batches])
+    nxt = torch.cat([b["labels"] for b in batches])
+    assert rows.shape == (len(stream) // 5, 4)
+    assert rows[0].tolist() == stream[0:4] and nxt[0].tolist() == stream[1:5]
+    assert rows[1].tolist() == stream[5:9]
+
+
 def test_targets_and_directional_improvement() -> None:
     model = _tiny_llama(tie_embeddings=True, seed=5)
     init_p = extract_params(model)
@@ -429,6 +616,10 @@ def test_grpo_single_rank_end_to_end() -> None:
         before = {k: p.detach().clone() for k, p in gen.named_parameters()}
         m = trainer.train_step(prompts)
         assert torch.isfinite(torch.tensor(m.target_metric))
+        assert m.target_theta0 is not None and torch.isfinite(torch.tensor(m.target_theta0))
+        d = m.to_dict()
+        assert "target_metric/theta0" in d and "target_metric/delta" in d
+        assert abs(d["target_metric/delta"] - (m.target_metric - m.target_theta0)) < 1e-12
         assert torch.isfinite(torch.tensor(m.grad_norm))
         if not naive:
             assert m.reward_std > 0.0, "expected non-degenerate metagradient spread"
@@ -439,6 +630,25 @@ def test_grpo_single_rank_end_to_end() -> None:
 
         ev = trainer.eval_prompts(prompts[:2])
         assert "val/target_metric" in ev and "val/pixel_accuracy" in ev
+
+    # explicit ref_params (kl_to_base), random_reward, and batch_suffix_ids
+    base_gen = _tiny_llama(tie_embeddings=True, seed=10)
+    ref_p = {k: p.detach().clone() for k, p in base_gen.named_parameters()}
+    moved_gen = _tiny_llama(tie_embeddings=True, seed=99)
+    tgt = _tiny_llama(tie_embeddings=True, seed=11)
+    init_p = extract_params(tgt)
+    opt = FunctionalAdamW(lr=1e-3, eps_root=1e-9)
+    engine = MetagradEngine(tgt, opt, microbatch_size=2, grad_accum_steps=2, pad_token_id=0)
+    cfg = GRPOConfig(
+        prompts_per_step=4, group_size=2, max_response_len=4, target_seq_len=8,
+        rollout_batch_size=4, kv_cache=True, lr=1e-3, ppo_epochs=1, ppo_microbatch_size=4,
+        kl_coef=0.1, per_token_reward=True, random_reward=True, pad_token_id=0, eos_token_id=2, seed=55,
+    )
+    tr_ref = DPGTrainer(moved_gen, engine, L2NormTarget(), cfg, target_init_params=init_p, ref_params=ref_p)
+    suffixes = [[20, 21], [22, 23], [24, 25], [26, 27]]
+    m_ref = tr_ref.train_step(prompts, batch_suffix_ids=suffixes)
+    # moved_gen != base_gen, so KL against explicit base ref_params must be strictly positive
+    assert m_ref.kl_loss > 1e-4, f"expected positive KL against base ref_params, got {m_ref.kl_loss}"
 
     with tempfile.TemporaryDirectory() as tmp:
         ckpt = trainer.save_generator(tmp)
@@ -542,6 +752,8 @@ def main() -> None:
     tests = [
         ("functional_optim_parity", test_functional_optim_parity),
         ("metagrad_exactness_m1_and_multi_step", test_metagrad_exactness_m1_and_multi_step),
+        ("warm_start_from_trainer_checkpoint", test_warm_start_from_trainer_checkpoint),
+        ("shared_tangent_scoring_and_per_token", test_shared_tangent_scoring_and_per_token),
         ("targets_and_directional_improvement", test_targets_and_directional_improvement),
         ("prompts_and_packing", test_prompts_and_packing),
         ("grpo_single_rank_end_to_end", test_grpo_single_rank_end_to_end),
