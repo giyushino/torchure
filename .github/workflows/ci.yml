@@ -26,8 +26,12 @@
 # job pulls ~200MB instead of the multi-GB cuda wheels the lockfile pins for
 # dev boxes. --no-sources is what makes that take effect: without it
 # [tool.uv.sources] in pyproject.toml sends torch back to the cuda index.
-# every other package is held to its uv.lock version by passing the lock's
-# export as constraints, so ci tests what a dev box's `uv sync` installs.
+# it is held to the lockfile's version by $TORCH, and every other package by
+# passing the lock's export as constraints, so ci tests what a dev box's
+# `uv sync` installs.
+#
+# a test step runs even if an earlier one failed (its `if:` line), so one
+# failure doesn't hide the rest; the job still fails.
 
 name: ci
 
@@ -35,6 +39,10 @@ on:
   push:
     branches: [main]
   pull_request:
+
+env:
+  # the uv.lock version (the export below leaves torch out); bump them together
+  TORCH: torch==2.14.1
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -77,71 +85,103 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - name: install (cpu torch)
+        id: install
         run: |
           uv venv -p ${{ matrix.python-version }}
           uv export --frozen --no-hashes --no-emit-project --no-emit-package torch --extra vision --extra hf -o constraints.txt
-          uv pip install --no-sources --torch-backend=cpu -e '.[vision,hf]' -c constraints.txt
+          uv pip install --no-sources --torch-backend=cpu -e '.[vision,hf]' "$TORCH" -c constraints.txt
       - name: config validation
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/config.py
       - name: "torchure command: each subcommand reaches its module's parser, argv passes through"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/cli.py
       - name: placement types (no process group)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/placement.py
       - name: collective ops (gloo, 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/collective.py --world-size 4
       - name: mixture loader (schedule, rank split, resume, http range reads)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/mixture_loader.py
       - name: loader resume on another dp size (each epoch's rows exactly once, loaders only)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/loader_remesh.py
       - name: "raw sources: jsonl byte ranges, zst/gz, parquet, captions, chat templates, resume, http"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/data_sources.py
       - name: train / eval text overlap tool (planted exact and near duplicates, sampling)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/data_overlap.py
       - name: doc mask (packed row == each doc alone, qwen3, llama3, olmo3 windows)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/doc_mask.py
       - name: "decoding through the state protocol == full forward (qwen3, llama3, olmo3, looped)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/decode_state.py
       - name: "decoding kimi: kda state, conv tails, compact and expanded mla"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/decode_kimi.py
       - name: "decoding inkling2: relative bias, sink, conv tails, loop passes"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/decode_inkling2.py
       - name: checkpointer roundtrip
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/checkpointer.py
       - name: sharded checkpoint resharding (gloo, up to 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/sharded_checkpoint.py
       - name: ddp grad parity (gloo, 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/data_parallel.py --world-size 4
       - name: grad clipping (gloo, 2 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/grad_helper.py --world-size 2
       - name: fsdp2 parity + invariants (gloo, 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/fsdp2.py --world-size 4
       - name: fsdp full weight export (gloo, up to 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/fsdp_full_params.py
       - name: tensor parallel equivalence (gloo, up to 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/tensor_parallel.py
       - name: grad sync with missing grads, ddp + fsdp (gloo, 4 ranks)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/missing_grads.py --world-size 4
       - name: "expert parallel: dispatch, grads, meta build, checkpoint (gloo, up to 8 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/expert_parallel.py
       - name: "muon: newton-schulz, update rule, param groups, row shards, ddp + fsdp train + resume (gloo, up to 3 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/muon.py
       - name: "hyperball: muon & adam bases, sphere retraction, param groups, row shards, ddp + fsdp resume (gloo, up to 3 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/hyperball.py
       - name: model contracts (olmo3, kimi k3.1, llama3)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/models.py
       - name: "experimental archs: diffusion, looped, vlm (+ shuffled-image control, vision fsdp units), dit (gloo, 2 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/experimental_archs.py
       - name: "looped: random depth, truncated backprop, state injection; ranks agree on depth; fsdp / tp / pp resume (gloo, up to 4 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/looped_depth.py
       - name: "masked diffusion: bidirectional document masking, monte carlo nll bound (gloo, 2 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/diffusion_lm.py
       - name: "hf import against transformers: local safetensors, selective range reads (no network)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/hf_import.py --repo none
       - name: "benchmark script: MFU arithmetic reproduces the README's published figures (no runs)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync scripts/bench_readme.py --selftest
       - name: "inference: top-p, stop lists, batched == per-prompt greedy, chat template, cli"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/inference.py
       - name: "vlm pretrained weights against transformers: siglip tower, qwen3 decoder (no network)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/vlm_pretrained.py
 
   # the newer parallelisms and the trainer end to end, as their own jobs so
@@ -157,20 +197,26 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - name: install (cpu torch)
+        id: install
         run: |
           uv venv -p 3.14
           uv export --frozen --no-hashes --no-emit-project --no-emit-package torch --extra vision -o constraints.txt
-          uv pip install --no-sources --torch-backend=cpu -e '.[vision]' -c constraints.txt
+          uv pip install --no-sources --torch-backend=cpu -e '.[vision]' "$TORCH" -c constraints.txt
       - name: "context parallel: ring attention equivalence, windows, doc mask, up to fsdp x cp x tp (gloo, up to 8 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/context_parallel.py
       - name: "pipeline parallel: gpipe / 1f1b equivalence, pp x ddp, qwen3 / llama3 / olmo3 / looped / vlm (gloo, up to 4 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/pipeline_parallel.py
       - name: "trainer SIGTERM: one rank signalled, all checkpoint the same step, resume matches (gloo, 2 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/sigterm.py
       - name: "observability: --dry-run, phase times + loader wait, MFU, injected nan stops every rank, loss spike, tp drift (gloo, up to 4 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/observability.py
       # the hard-kill case needs a change in dataloader/mixture.py (docs/observability.md)
       - name: "data workers under a job-wide SIGTERM: ranks exit, no orphan processes (gloo, 2 ranks x 2 workers)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/data_workers_sigterm.py
 
   test-trainer:
@@ -183,9 +229,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - name: install (cpu torch)
+        id: install
         run: |
           uv venv -p 3.14
           uv export --frozen --no-hashes --no-emit-project --no-emit-package torch --extra vision -o constraints.txt
-          uv pip install --no-sources --torch-backend=cpu -e '.[vision]' -c constraints.txt
+          uv pip install --no-sources --torch-backend=cpu -e '.[vision]' "$TORCH" -c constraints.txt
       - name: "trainer on cpu: every layout (pp x fsdp x cp x tp, ep x tp) resumes the ddp reference's checkpoint and loss curve; eval loop (gloo, up to 16 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/trainer.py

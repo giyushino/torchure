@@ -84,6 +84,9 @@ MICRO = 2          # sequences per dp rank per microbatch
 ACCUM = 2
 STEPS = 3
 MAX_NORM = 0.5     # small enough that clipping is active
+# the default 1e-8 lets adam blow fp rounding in a near-zero grad up to ~lr, and
+# which cpu runs the test then decides whether it passes (notes/CI_ROUNDING.md)
+ADAM_EPS = 5e-4
 IGNORE = -100
 # ends a document (doc scenarios). every batch has some, at random places, so
 # documents straddle the chunks different ranks hold
@@ -364,13 +367,13 @@ def train(
 
 def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     ref = build_ref(sc)
-    ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1)
+    ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1, eps=ADAM_EPS)
     peak: dict[str, torch.Tensor] = {}
     ref_losses, ref_norms = train(ref, ref_opt, sc, None, peak)
 
     run = Run(mesh, sc)
     # built after sharding, so adam's moments are allocated sharded
-    optimizer = torch.optim.AdamW(run.model.parameters(), lr=1e-2, weight_decay=0.1)
+    optimizer = torch.optim.AdamW(run.model.parameters(), lr=1e-2, weight_decay=0.1, eps=ADAM_EPS)
     losses, norms = train(run.model, optimizer, sc, run)
 
     assert max(ref_norms) > MAX_NORM, "clipping never engaged; the test would prove less"

@@ -72,8 +72,8 @@ uv pip install --torch-backend=auto -e .          # or cpu, cu126, cu130, cu132
 For torch 2.14.1 PyTorch publishes `cpu`, `cu126`, `cu130` and `cu132`
 builds (checked 2026-12-18). There is no `cu128` build of that version.
 
-To get the lockfile's versions of everything except torch, which is what CI
-does, export them as constraints:
+To get the lockfile's versions of everything except torch, export them as
+constraints:
 
 ```bash
 uv export --frozen --no-hashes --no-emit-project --no-emit-package torch -o constraints.txt
@@ -82,7 +82,7 @@ uv pip install --torch-backend=cpu -e . -c constraints.txt
 
 Without a torch version on that line the newest torch in range is
 installed (2.16.0 today), not the lockfile's 2.14.1. Add `'torch==2.14.1'`
-to hold it.
+to hold it, as CI does.
 
 ## The `torchure` command
 

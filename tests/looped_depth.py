@@ -337,6 +337,11 @@ def test_ranks_agree():
 
 # --- the trainer -------------------------------------------------------------
 
+# at the default 1e-8, adam steps a near-zero grad by ~lr whatever its size, so
+# fp rounding (another cpu's kernels, another torch) moves these losses past
+# trainer_test.TOL with no layout change at all. this keeps rounding under
+# 1e-4, and a dropped or doubled grad sync still fails (notes/CI_ROUNDING.md)
+ADAM_EPS = 5e-4
 LOOPS = re.compile(r"^step=(\d+) .*\|\| loops=([\d.]+)")
 LAYOUTS = [
     ("fsdp dp_shard=2", {"dp_shard": 2}, trainer_test.FSDP),
@@ -365,6 +370,7 @@ def test_trainer():
     with tempfile.TemporaryDirectory() as tmp:
         base = trainer_test.write_inputs(tmp)
         base["model"] = {"name": "looped_qwen3", "config": model_cfg}
+        base["optimizer"]["config"]["eps"] = ADAM_EPS
         root = os.path.join(tmp, "ref_ckpt")
         config = {**base, "mesh": {"dp": 2},
                   "checkpointing": {**base["checkpointing"], "dir": root}}
