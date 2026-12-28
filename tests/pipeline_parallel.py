@@ -103,6 +103,9 @@ SEQ = 12
 MICRO = 2          # sequences per dp rank per microbatch
 STEPS = 3
 MAX_NORM = 0.5     # small enough that clipping is active
+# the default 1e-8 lets adam blow fp rounding in a near-zero grad up to ~lr, and
+# which cpu runs the test then decides whether it passes (notes/CI_ROUNDING.md)
+ADAM_EPS = 5e-4
 IGNORE = -100
 EOS = 0            # ends a document (doc scenarios)
 
@@ -531,7 +534,7 @@ def check_one_step(mesh: Mesh, sc: Scenario, checks: Checks, act_ckpt: bool) -> 
 
 def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
     ref = build_full(sc)
-    ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1)
+    ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.1, eps=ADAM_EPS)
     ref_losses, ref_norms = [], []
     for step in range(STEPS):
         ref_losses.append(float(ref_step(ref, step, sc)))
@@ -540,7 +543,7 @@ def check_training(mesh: Mesh, sc: Scenario, checks: Checks) -> None:
         ref_opt.zero_grad()
 
     run = Run(mesh, sc)
-    optimizer = torch.optim.AdamW(run.model.parameters(), lr=1e-2, weight_decay=0.1)
+    optimizer = torch.optim.AdamW(run.model.parameters(), lr=1e-2, weight_decay=0.1, eps=ADAM_EPS)
     losses, norms = [], []
     for step in range(STEPS):
         losses.append(float(run.step(step)))

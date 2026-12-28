@@ -35,7 +35,7 @@ date the content itself states where that is more precise.
 | [AUDIT.md](AUDIT.md) | 2026-12-11 | correctness audit from `5c4d486`: ten fixed issues and five open findings (A to E). Findings A to D have since been addressed in code, and the leads under E were followed up in DESIGN_LOG and H100_TRAINING_LOG | [DESIGN_LOG.md](DESIGN_LOG.md) for the follow-up |
 | [AUDIT_PROMPT.md](AUDIT_PROMPT.md) | 2026-12-16 | a standing prompt for auditing the repo | - |
 | [DESIGN_LOG.md](DESIGN_LOG.md) | 2026-12-11 | follow-up to the audit: `parallelize.py`, shared `DenseDecoder`, checkpoint layout extraction, selective shard loading, KV cache, `tests/bench_train.py`. CPU measurements only | - |
-| [CI_ROUNDING.md](CI_ROUNDING.md) | 2026-12-28 | why `looped_depth` and `context_parallel` failed only on CI: CPU rounding amplified by Adam's eps; the eps sweep with deliberate sync bugs | current |
+| [CI_ROUNDING.md](CI_ROUNDING.md) | 2026-12-28 | why `looped_depth`, `context_parallel` and `pipeline_parallel` failed only on CI: CPU rounding amplified by Adam's eps; the eps sweep with deliberate sync bugs | current |
 
 ## Change logs
 
