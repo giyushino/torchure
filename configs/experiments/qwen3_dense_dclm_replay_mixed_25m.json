@@ -1,0 +1,5 @@
+{
+  "base": "qwen3_dense_dclm_replay_mixed.json",
+  "run_name": "qwen3_dclm_25m_mixed_replay",
+  "data": {"replay": {"tokens": 25000000}}
+}

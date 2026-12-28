@@ -1,0 +1,5 @@
+{
+  "base": "qwen3_dense_climbmix_ddp_a6000_mixed.json",
+  "run_name": "climbmix_ddp_a6000_rolling",
+  "data": {"shuffle_buffer_rows": 2048}
+}

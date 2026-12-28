@@ -1,0 +1,5 @@
+{
+  "base": "qwen3_base_sft_dolci_ddp_2xh100.json",
+  "run_name": "qwen3_base_sft_dolci_fsdp_2xh100",
+  "parallelism": "fsdp"
+}

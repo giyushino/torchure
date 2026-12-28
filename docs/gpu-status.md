@@ -100,8 +100,8 @@ dev box has had two.
 | Weighted mix with a schedule | `tests/mixture_loader.py`, `tests/trainer.py` | 60-step check with resume, 4x H100 NVL, 2026-11-19 | [DATA_MIXING.md](../notes/DATA_MIXING.md) |
 | Rolling shuffle (`data.shuffle_buffer_rows`) | `tests/mixture_loader.py` | **never** (landed 2026-12-17; its example config is not in the repo at `a18e5e7`) | [DATA_LOADING.md](../notes/DATA_LOADING.md) |
 | Fixed-token replay (`data.replay`) | `tests/data_sources.py`, `tests/trainer.py` | no run recorded in `notes/` ("No full 300M DCLM build or GPU training run yet"). The ordering study's 13M-parameter arm reuses packed rows from tiny replay runs made with the trainer at `66220d7`, which are not written up | [REPLAY.md](../notes/REPLAY.md), [ORDERING_STUDY.md](../notes/ORDERING_STUDY.md) |
-| Conversation SFT, chat templates | `tests/data_sources.py`, `tests/trainer.py` | **never**: one end-to-end CPU smoke (HF init, packed ChatML, doc mask, eval, checkpoint, export) | [NEXT_PHASE.md](../notes/NEXT_PHASE.md) |
-| `init_from` (checkpoint or HF Qwen3) | `tests/hf_import.py`, `tests/trainer.py` | weight init from a torchure checkpoint exercised on 2x H100; HF init on GPU not recorded | [NEXT_PHASE.md](../notes/NEXT_PHASE.md) |
+| Conversation SFT, chat templates | `tests/data_sources.py`, `tests/trainer.py` | 2x H100 NVL, 2026-12-27: Qwen3-0.6B-Base on Dolci, 400 steps each under DDP and FSDP, held-out loss 1.424 -> 1.111. No benchmark score | [SFT_H100.md](../notes/SFT_H100.md) |
+| `init_from` (checkpoint or HF Qwen3) | `tests/hf_import.py`, `tests/trainer.py` | weight init from a torchure checkpoint exercised on 2x H100; HF init of Qwen3-0.6B-Base under DDP 2 and FSDP 2, 2026-12-27 | [NEXT_PHASE.md](../notes/NEXT_PHASE.md), [SFT_H100.md](../notes/SFT_H100.md) |
 | HF export, lm-eval adapter | `tests/hf_import.py` | a real step-200 checkpoint was exported and ran a 4-example ARC-Easy integration check on CPU. No benchmark score exists | [NEXT_PHASE.md](../notes/NEXT_PHASE.md) |
 | KV-cache decoding | `tests/models.py` | **never**: CPU fp32 timings on 4-layer fixtures only | [DESIGN_LOG.md](../notes/DESIGN_LOG.md) |
 | Comm/compute overlap profiler | - | DDP 2, 2x H100: 86.5% of NCCL time hidden behind compute | [H100_TRAINING_LOG.md](../notes/H100_TRAINING_LOG.md) |
@@ -122,8 +122,7 @@ dev box has had two.
 | Qwen3 DiT | `tests/experimental_archs.py` | 1x H100, 2,000 steps. DDP only; FSDP untested | [EXPERIMENTAL_ARCHS.md](../notes/EXPERIMENTAL_ARCHS.md) |
 | Any experimental model under FSDP or TP | 2-rank gloo FSDP for looped and VLM | **never** | [EXPERIMENTAL_ARCHS.md](../notes/EXPERIMENTAL_ARCHS.md) |
 
-No model has a downstream benchmark score. No model was initialized from
-pretrained weights and trained on a GPU on record.
+No model has a downstream benchmark score.
 
 ## Known open issues
 

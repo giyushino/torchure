@@ -69,6 +69,7 @@ What these add up to is tabulated in
 | [DATA_LOADING.md](DATA_LOADING.md) | 2026-10-09 to 12-17 | the streaming loader's design, the rolling shuffle (12-17), loader throughput | [docs/data.md](../docs/data.md) for usage |
 | [DATA_MIXING.md](DATA_MIXING.md) | 2026-11-19 to 12-08 | weighted mixes: the per-step plan, credit rounding, GPU check | [docs/data.md](../docs/data.md) for usage |
 | [DATALOADER_BENCHMARK.md](DATALOADER_BENCHMARK.md) | 2026-11-22 | loader-only throughput against torch DataLoader, grain and zephon (CPU) | - |
+| [SFT_H100.md](SFT_H100.md) | 2026-12-27 | Qwen3-0.6B-Base SFT on Dolci, 2x H100 NVL: DDP vs FSDP loss and throughput, loader stall fixed with `data.workers` | current |
 | [EVAL_INPUT_BENCHMARK.md](EVAL_INPUT_BENCHMARK.md) | 2026-12-04 | A/B of eval and packed-text input staging | - |
 | [REPLAY.md](REPLAY.md) | 2026-12-17 | fixed-token replay: semantics, multi-shard sampling, validation split, verification | [docs/data.md](../docs/data.md) for usage |
 | [FABLE_REPLAY_DISCUSSION.md](FABLE_REPLAY_DISCUSSION.md) | 2026-12-17 | a design exchange on small-pool replay; nothing in it was implemented or measured | [REPLAY.md](REPLAY.md) for what was built |

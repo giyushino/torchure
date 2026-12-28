@@ -4,11 +4,14 @@ Starting a run from existing weights, fine-tuning on conversations, and
 exporting the result. Moved here from the README; each statement was checked
 against the code at `a18e5e7`.
 
-**Status.** This path has been exercised end to end on CPU only (HF
+**Status.** This path has been exercised end to end on CPU (HF
 initialization of a tiny model, packed ChatML rows with document masking,
 evaluation, checkpoint, export), and the pieces are covered by
-`tests/data_sources.py`, `tests/hf_import.py` and `tests/trainer.py`. No SFT
-run on a GPU is on record, and no exported model has a benchmark score. See
+`tests/data_sources.py`, `tests/hf_import.py` and `tests/trainer.py`. On GPUs,
+Qwen3-0.6B-Base was tuned on Dolci for 400 steps under DDP and FSDP on
+2x H100 ([SFT_H100.md](../notes/SFT_H100.md)). Conversations are rendered in
+4 worker processes per rank by default (`data.workers`), because rendering on
+threads stalls training. No exported model has a benchmark score. See
 [gpu-status.md](gpu-status.md).
 
 ## `init_from`: weights only

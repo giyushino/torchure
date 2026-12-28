@@ -1,0 +1,18 @@
+{
+  "base": "qwen3_dense_dclm_replay.json",
+  "run_name": "qwen3_dclm_300m_replay_eval",
+  "data": {
+    "replay": {
+      "validation_tokens": 5000000,
+      "split_seed": 2026
+    }
+  },
+  "eval": {
+    "every": 100,
+    "tokens": 1000000,
+    "seed": 1337,
+    "sources": {
+      "climbmix": "hf://datasets/OptimalScale/ClimbMix@6d467b96d8f26cbe7465e2d70e36191aa75867ac"
+    }
+  }
+}

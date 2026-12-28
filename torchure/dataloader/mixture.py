@@ -49,10 +49,12 @@ is still read exactly once, in a new order (remesh.py, docs/data.md).
 no torch DataLoader. for text (`workers: 0`) blocks are fetched, tokenized
 and decoded on `fetch_threads` threads in the trainer's process, and the
 trainer's thread only gathers rows into a batch. with `workers: N`, N
-processes do that work instead. that pays off for images, whose decoding
-holds the gil long enough to slow the training loop (notes/DATA_LOADING.md);
-text tokenizing doesn't. so the config default (`workers: null`) is 0 for
-text sources and IMAGE_WORKERS for image sources. either way a block is fetched once, by one rank.
+processes do that work instead. that pays off for images (decoding,
+notes/DATA_LOADING.md) and conversations (template rendering and packing,
+notes/SFT_H100.md), which slow the training loop when they share its
+process; text tokenizing doesn't. so the config default (`workers: null`) is
+0 for text sources, IMAGE_WORKERS for image sources and CHAT_WORKERS for
+conversation sources. either way a block is fetched once, by one rank.
 """
 
 import importlib.util
@@ -77,8 +79,9 @@ from torchure.dataloader.remesh import dealt, remainder
 from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
 
 
-# worker processes for image sources when `data.workers` is left unset
+# worker processes for image / conversation sources when `data.workers` is left unset
 IMAGE_WORKERS = 8
+CHAT_WORKERS = 4
 
 
 def load_mix(path: str, text: str | None = None):
@@ -559,9 +562,15 @@ class MixtureLoader:
         self.workers = None
         workers = data_cfg.get("workers", 0)
         if workers is None:
-            # the config default: processes for image sources, whose decoding
-            # on threads slows the training loop 15-30% (notes/DATA_LOADING.md)
-            workers = IMAGE_WORKERS if "pixel_values" in self.keys else 0
+            # the config default: processes where the same work on threads slows
+            # the training loop: image decoding, 15-30% (notes/DATA_LOADING.md),
+            # and chat rendering, whole stalled steps (notes/SFT_H100.md)
+            if "pixel_values" in self.keys:
+                workers = IMAGE_WORKERS
+            elif "labels" in self.keys:  # only conversation rows carry their own
+                workers = CHAT_WORKERS
+            else:
+                workers = 0
         if workers > 0:
             # spawn, not fork: the parent has threads (fetch pool, tokenizers)
             self.workers = ProcessPoolExecutor(

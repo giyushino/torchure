@@ -1,0 +1,18 @@
+{
+  "base": "qwen3_sft_dolci.json",
+  "run_name": "qwen3_base_sft_dolci_ddp_2xh100",
+  "init_from": {"hf": "hf://Qwen/Qwen3-0.6B-Base@da87bfb608c14b7cf20ba1ce41287e8de496c0cd"},
+  "mesh": {"dp": 2},
+  "parallelism": "ddp",
+  "optimizer": {
+    "config": {"lr": 0.00005},
+    "scheduler": {"total_steps": 400, "warmup_ratio": 0.05, "decay_ratio": 0.5}
+  },
+  "data": {
+    "tokenizer": "Qwen/Qwen3-0.6B-Base@da87bfb608c14b7cf20ba1ce41287e8de496c0cd",
+    "global_batch_size": 32,
+    "micro_batch_size": 8
+  },
+  "eval": {"every": 50, "batches": 16},
+  "checkpointing": {"save_steps": 200, "keep_last_n": 1, "resume": "auto"}
+}

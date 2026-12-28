@@ -38,7 +38,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 
 from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.chat import FORMATS, InvalidConversation
-from torchure.dataloader.mixture import MixtureLoader
+from torchure.dataloader.mixture import CHAT_WORKERS, MixtureLoader
 from torchure.dataloader.replay import cached_eval, eval_sources
 from torchure.dataloader.shards import write_index
 from torchure.dataloader.sources import RowConfig, Vision, open_source, source_manifest
@@ -753,7 +753,27 @@ def test_workers(root: str) -> None:
         resumed.close()
         for i, (x, y) in enumerate(zip(head + tail, ref, strict=True)):
             assert x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x), i
-    print("ok  workers: process workers match threads batch for batch, through a resume")
+    # the default (null): processes for conversations, threads for plain text
+    chat = f"{root}/chat_workers.jsonl"
+    with open(chat, "w") as f:
+        for i in range(400):
+            f.write(json.dumps({"messages": [{"role": "user", "content": f"d{i}"},
+                                             {"role": "assistant", "content": f"d{i + 1} d{i + 2}"}]}) + "\n")
+    cfg = loader_cfg(source={"path": chat, "messages_field": "messages", "whole_conversations": True})
+    batches = []
+    for workers, want in ((0, None), (None, CHAT_WORKERS)):
+        loader = MixtureLoader(cfg | {"workers": workers}, 0, 2, 10, tokenizer=TOK, pin_memory=False)
+        assert (loader.workers and loader.workers._max_workers) == want
+        batches.append(run(loader, 20))
+        loader.close()
+    for x, y in zip(*batches, strict=True):
+        assert x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x)
+    text = MixtureLoader(loader_cfg(source=f"{root}/jsonl", workers=None), 0, 2, 10,
+                         tokenizer=TOK, pin_memory=False)
+    assert text.workers is None
+    text.close()
+    print("ok  workers: process workers match threads batch for batch, through a resume; "
+          "on by default for conversations")
 
 
 def test_ranks_disjoint(root: str, buffer_rows: int = 0) -> None:

@@ -105,6 +105,9 @@ is the direct fix — phase 2 is a throughput lever here, not only a memory one.
 - **a vlm config needs `data.workers`** (`qwen3_vl_coco.json` sets 8): on
   threads the vlm trains 15-30% slower from gil contention
   (DATA_LOADING.md). it could default on for caption sources.
+- fixed 12/28: rendering conversation (SFT) rows on threads stalled whole
+  steps, 123k -> 154k tok/s with 4 workers at 0.6B on 2x h100 (SFT_H100.md).
+  `data.workers: null` now means 4 processes for conversation sources.
 - **the SIGTERM stop is checked every `checkpointing.stop_check_every`
   steps (default: the log points)**, so the worst case before the
   checkpoint starts is that many steps. each check is a host sync, which is

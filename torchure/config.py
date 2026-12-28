@@ -119,8 +119,9 @@ SCHEMA = {
         "fetch_threads": 8,
         # > 0: that many processes fetch / tokenize / decode instead of the
         # threads, keeping the gil free for the training loop. worth it for
-        # images, not for text (notes/DATA_LOADING.md), so null picks 0 for
-        # text sources and mixture.IMAGE_WORKERS for image sources
+        # images (notes/DATA_LOADING.md) and conversations (notes/SFT_H100.md),
+        # not for plain text, so null picks mixture.IMAGE_WORKERS,
+        # mixture.CHAT_WORKERS and 0
         "workers": None,
     },
     "checkpointing": {
@@ -219,7 +220,7 @@ DOCS = {
     "data.prefetch_windows": ("int", "Windows downloading ahead of the current one."),
     "data.fetch_threads": ("int", "Threads that download, tokenize and decode."),
     "data.workers": ("int or null", "> 0: that many processes fetch / tokenize / decode instead of the threads. "
-                     "null = 0 for text sources, 8 for image sources."),
+                     "null = 0 for text sources, 8 for image sources, 4 for conversation sources."),
     "checkpointing.save_steps": ("int", "Steps between checkpoints."),
     "checkpointing.resume": ("null, `\"auto\"` or int", "null starts fresh, `auto` resumes the latest complete checkpoint if any, an int that step."),
     "checkpointing.resume_scheduler": ("bool", "Restore the LR scheduler state; false for an intentional schedule change."),

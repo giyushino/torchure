@@ -140,7 +140,7 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `data.shuffle_buffer_rows` | int | `0` | Per-source, per-rank row buffer that shuffles across streaming windows; 0 = off. Not with `data.replay`. |
 | `data.prefetch_windows` | int | `2` | Windows downloading ahead of the current one. |
 | `data.fetch_threads` | int | `8` | Threads that download, tokenize and decode. |
-| `data.workers` | int or null | `null` | > 0: that many processes fetch / tokenize / decode instead of the threads. null = 0 for text sources, 8 for image sources. |
+| `data.workers` | int or null | `null` | > 0: that many processes fetch / tokenize / decode instead of the threads. null = 0 for text sources, 8 for image sources, 4 for conversation sources. |
 
 ### checkpointing
 
