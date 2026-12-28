@@ -561,6 +561,9 @@ def test_inkling_moe_and_softcap():
     model = build(Inkling2, INKLING_CFG | {"logit_softcap": 1.5}, seed=4)
     with torch.no_grad():
         model.lm_head.weight.mul_(40)
+    # fp64 (the losses still compute in fp32): in fp32 throughout, rounding alone
+    # put the grads below at up to 1.2x their limit, depending on the cpu
+    model.double()
     ids = torch.randint(0, 128, (2, SEQ))
     logits = model(ids)
     assert 1.4 < logits.abs().max() <= 1.5, logits.abs().max()
