@@ -234,6 +234,8 @@ class PP:
         if self.stages == 1:
             return
         for param in self._tied_params():
+            if not param.requires_grad:
+                continue
             assert param.grad is not None, "a shared weight has no grad on one end stage"
             theirs = torch.empty_like(param.grad)
             other = self._other_end()

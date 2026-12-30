@@ -81,6 +81,11 @@ def check_refused_compositions():
     cfg["objective"]["name"] = "AR"
     validate(cfg, 2)
 
+    lora_cfg = load_config(str(BASE))
+    lora_cfg["mesh"] = {"tp": 2}
+    lora_cfg["lora"]["enabled"] = True
+    assert _refusal(lora_cfg, 2) == REFUSED["lora+tp"][1]
+
     # no model declares both axes of the other two, so the model check comes
     # first; lend kimi the axes to reach the rule itself
     kimi = MODEL_REGISTRY["kimi_k31"]
@@ -333,6 +338,13 @@ def check_experiment_options():
              "eval": {"sources": {"heldout": "other"}}},
             {"eval": {"tokens": 0}},
             {"eval": {"sources": {"other": {"path": "text", "tokens": 2}}}},
+            {"lora": {"enabled": "yes"}},
+            {"lora": {"enabled": True, "r": 0}},
+            {"lora": {"enabled": True, "alpha": -1}},
+            {"lora": {"enabled": True, "dropout": 1.0}},
+            {"lora": {"enabled": True, "targets": []}},
+            {"lora": {"enabled": True, "base_dtype": "int8"}},
+            {"lora": {"enabled": True, "save_base": False}},
         ):
             path.write_text(json.dumps({"base": str(BASE), **override}))
             try:

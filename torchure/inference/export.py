@@ -1,10 +1,12 @@
 """
-write a checkpoint's model weights as ONE plain state_dict file.
+write a checkpoint's model weights as ONE plain state_dict file, an HF
+directory, or a LoRA adapter state_dict.
 
 a run under fsdp, tensor parallel or expert parallel saves its weights as
 one file per shard. this reassembles them (the same resharding load every
-resume uses) into a single `torch.save`d state_dict that loads anywhere with
-`model.load_state_dict(torch.load(path))`.
+resume uses) into a single file or HF directory. for LoRA runs, `--format
+torch` and `--format hf` fold the adapters into the base weights first;
+`--format lora` writes only the LoRA adapter tensors.
 
     uv run -m torchure.inference.export \
         --config configs/examples/qwen3_dense_climbmix_fsdp_h100.json --step 42000 \
@@ -18,7 +20,8 @@ import torch
 
 from torchure.checkpoint.checkpointer import Checkpointer
 from torchure.config import load_config
-from torchure.models.builder import build_model
+from torchure.inference.common import load_checkpoint_model
+from torchure.models.lora import has_lora, lora_state_dict
 from torchure.utils import checkpoint_dir, load_tokenizer
 
 
@@ -26,8 +29,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--step", type=int, default=None, help="default: the latest complete step")
-    parser.add_argument("--out", required=True, help="path of the state_dict file to write")
-    parser.add_argument("--format", choices=("torch", "hf"), default="torch")
+    parser.add_argument("--out", required=True, help="path of the state_dict file or HF dir to write")
+    parser.add_argument("--format", choices=("torch", "hf", "lora"), default="torch")
     return parser.parse_args()
 
 
@@ -41,8 +44,17 @@ def main() -> None:
         + (f" at step {args.step}" if args.step is not None else "")
         + f" in {checkpointer.checkpoint_save_path}"
     )
-    model = build_model(config["model"]["name"], config["model"]["config"])
-    checkpointer.load_model(model, step)
+    if args.format == "lora":
+        model = load_checkpoint_model(config, step, merge=False, adapters_only=True)
+        if not has_lora(model):
+            raise ValueError("--format lora requires a LoRA config")
+        adapters = lora_state_dict(model)
+        torch.save(adapters, args.out)
+        params = sum(t.numel() for t in adapters.values())
+        print(f"step {step}: {params / 1e6:.2f}M adapter params -> {args.out}")
+        return
+
+    model = load_checkpoint_model(config, step, merge=True)
     if args.format == "hf":
         from torchure.inference.hf_export import export_hf
         export_hf(model, config, load_tokenizer(config["data"]["tokenizer"]), args.out)

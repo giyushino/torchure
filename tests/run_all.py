@@ -72,6 +72,7 @@ QUICK = (
     "tests/models.py",
     "tests/experimental_archs.py",
     "tests/hf_import.py",
+    "tests/lora.py",
     "tests/sigterm.py",
     "scripts/bench_readme.py",
 )

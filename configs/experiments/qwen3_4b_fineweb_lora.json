@@ -1,0 +1,59 @@
+{
+  "base": "../examples/qwen3_dense_climbmix.json",
+  "run_name": "qwen3_4b_fineweb_lora_2bt",
+  "model": {
+    "config": {
+      "num_layers": 36,
+      "num_heads": 32,
+      "num_kv_heads": 8,
+      "emb_dim": 2560,
+      "head_dim": 128,
+      "ffn_dim": 9728,
+      "vocab_size": 151936
+    }
+  },
+  "init_from": {
+    "hf": "hf://Qwen/Qwen3-4B-Base"
+  },
+  "lora": {
+    "enabled": true,
+    "r": 16,
+    "alpha": 32.0,
+    "dropout": 0.0,
+    "base_dtype": "bfloat16"
+  },
+  "mesh": {
+    "dp": 1
+  },
+  "parallelism": "ddp",
+  "doc_mask": true,
+  "activation_checkpointing": false,
+  "log_every": 10,
+  "optimizer": {
+    "config": {
+      "lr": 1e-4,
+      "weight_decay": 0.01,
+      "betas": [0.9, 0.95],
+      "fused": true
+    },
+    "max_norm": 1.0,
+    "scheduler": {
+      "type": "wsd",
+      "warmup_ratio": 0.02,
+      "decay_ratio": 0.1,
+      "total_steps": 7630
+    }
+  },
+  "data": {
+    "source": "hf://datasets/HuggingFaceFW/fineweb/sample/10BT",
+    "tokenizer": "Qwen/Qwen3-4B-Base",
+    "global_batch_size": 64,
+    "micro_batch_size": 4,
+    "seq_len": 4096
+  },
+  "checkpointing": {
+    "save_steps": 500,
+    "keep_last_n": 3,
+    "resume": "auto"
+  }
+}

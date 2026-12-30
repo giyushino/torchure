@@ -59,6 +59,18 @@ Keys are written as dotted paths: `data.seq_len` is `{"data": {"seq_len": ...}}`
 | `model.name` | string | required | Architecture, a key of `MODEL_REGISTRY` (see [model.config](#modelconfig)). |
 | `model.config` | object | `{}` | Constructor options of that architecture, checked against its signature. |
 
+### lora
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `lora.enabled` | bool | `false` | Wrap target linear layers with LoRA adapters (`models/lora.py`) and freeze all other weights. |
+| `lora.r` | int | `16` | Adapter rank. |
+| `lora.alpha` | number | `32.0` | LoRA scaling numerator (`delta` is scaled by `alpha / r`). |
+| `lora.dropout` | number | `0.0` | Dropout probability on the LoRA branch input, in `[0, 1)`. |
+| `lora.targets` | list of string or null | `null` | Leaf `nn.Linear` attribute names to wrap; null = `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`. |
+| `lora.base_dtype` | string or null | `null` | Dtype to store frozen base weights in (`bfloat16`, `float16`, `float32`, null = as built). |
+| `lora.save_base` | bool or null | `null` | Whether checkpoints include frozen base weights; null = false when `init_from` is set (adapter-only checkpoints) and true otherwise. |
+
 ### init_from
 
 | key | type | default | meaning |
@@ -611,6 +623,7 @@ shown, because the code underneath cannot run them.
 | `mesh.cp > 1` with `mesh.ep > 1` | context parallel with expert parallel (mesh.cp > 1 and mesh.ep > 1) is unsupported: neither MoE model can run ring attention (kimi_k31's KDA is a recurrence along the sequence; inkling2_mini needs a relative position bias the ring kernel lacks and its short convolutions read the tokens before a chunk), and the mesh builds its grad-sync axes for cp or for ep, never both |
 | `mesh.pp > 1` with `mesh.ep > 1` | pipeline parallel with expert parallel (mesh.pp > 1 and mesh.ep > 1) is unsupported: the MoE models have no pipeline plan (a kimi_k31 / inkling2_mini block reads every earlier block group's output, and a stage boundary carries one tensor per microbatch) |
 | `mesh.pp > 1` with an objective other than `AR` | pipeline parallel (mesh.pp > 1) is unsupported with objective '<name>', only with 'AR': the objective runs on the last stage alone, so the noise masked_diffusion puts on the inputs would never reach the embedding on stage 0 (earlier stages run the model on the clean input_ids), and flow_matching's model has no pipeline plan |
+| `lora.enabled: true` with `mesh.tp > 1` | LoRA with tensor parallel (mesh.tp > 1) is unsupported: tensor parallel shards plain nn.Linear weights directly and does not shard low-rank adapter matrices |
 
 ## Derived values
 

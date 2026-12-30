@@ -436,18 +436,28 @@ class Checkpointer:
             meta = _legacy_meta(meta, shards, pick_of)
         return shards, meta
 
-    def save_model(self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED) -> None:
+    def save_model(
+        self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED,
+        *, only_trainable: bool = False,
+    ) -> None:
         # remove_duplicate=False: a tied weight is two state_dict keys
         named = [
             (name, p)
             for name, p in model.named_parameters(remove_duplicate=False)
-            if id(p) in layout.splits
+            if id(p) in layout.splits and (not only_trainable or p.requires_grad)
         ]
         meta = {
             "splits": {name: layout.splits[id(p)] for name, p in named},
             "shapes": {name: layout.shapes[id(p)] for name, p in named},
         }
-        self._save_shard(model.state_dict(), step, f"{self.part}model", layout, meta)
+        state = model.state_dict()
+        if only_trainable:
+            keep = {
+                name for name, p in model.named_parameters(remove_duplicate=False)
+                if p.requires_grad
+            }
+            state = {name: tensor for name, tensor in state.items() if name in keep}
+        self._save_shard(state, step, f"{self.part}model", layout, meta)
 
     def save_optimizer(
         self, optimizer: torch.optim.Optimizer, step: int, layout: ShardLayout = UNSHARDED,
@@ -510,13 +520,18 @@ class Checkpointer:
     def load_model(
         self, model: nn.Module, step: int, layout: ShardLayout = UNSHARDED,
         parts: list[str] | None = None,
+        *, ignore_missing: set[str] | None = None,
     ) -> None:
         """
         parts: the part prefixes the checkpoint was saved with, when they are
         not this checkpointer's own (a different pipeline stage count). each
         of the model's tensors is then read from the part that holds it.
+        ignore_missing: state_dict keys allowed to be absent from the
+        checkpoint (e.g. LoRA params when loading base weights, or frozen
+        weights + buffers when loading an adapter-only checkpoint).
         """
         pick_of = lambda name, key: (lambda shard: shard[name])  # noqa: E731
+        ignore = set(ignore_missing) if ignore_missing else set()
         want = {
             name: layout.splits[id(p)]
             for name, p in model.named_parameters(remove_duplicate=False)
@@ -532,7 +547,12 @@ class Checkpointer:
             sources = {}
             for name in model.state_dict():
                 holders = [(shards, meta) for shards, meta in saved if name in shards[0]]
-                assert holders, f"{name} is in no part ({parts}) of the checkpoint at step {step}"
+                if not holders:
+                    if name in ignore:
+                        continue
+                    raise AssertionError(
+                        f"{name} is in no part ({parts}) of the checkpoint at step {step}"
+                    )
                 sources[name] = holders[0]
         state = {}
         for name, (shards, meta) in sources.items():
@@ -545,7 +565,13 @@ class Checkpointer:
                 want.get(name, ()),
                 layout,
             )
-        model.load_state_dict(state)
+        if ignore_missing is None:
+            model.load_state_dict(state)
+            return
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        assert not unexpected, f"unexpected keys in checkpoint {step}: {sorted(unexpected)}"
+        unallowed = set(missing) - ignore
+        assert not unallowed, f"checkpoint {step} missing required keys: {sorted(unallowed)}"
 
     def parts_for(self, step: int, stages: int) -> list[str] | None:
         """Part prefixes for a layout change; None when the stage layout matches."""

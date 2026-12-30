@@ -81,9 +81,17 @@ def preflight(trainer) -> None:
     # this rank's shapes, on meta
     trainer.model = model = parallel.plan()
     local = parallel.local_numel(model)
-    # fp32 masters; the grads the optimizer sees have the same shape
+    local_trainable = sum(
+        parallel.local_numel_of(p) for p in model.parameters() if p.requires_grad
+    )
+    # stored params (may include bf16 frozen weights under LoRA); grads and
+    # optimizer state only exist for trainable parameters
     param_bytes = sum(
         parallel.local_numel_of(p) * p.element_size() for p in model.parameters()
+    )
+    trainable_bytes = sum(
+        parallel.local_numel_of(p) * p.element_size()
+        for p in model.parameters() if p.requires_grad
     )
     state_tensors, state_note = optimizer_state_per_param(config)
 
@@ -122,11 +130,13 @@ def preflight(trainer) -> None:
     )
     accumulation = trainer.global_batch_size // seqs_per_backward
 
-    table = gather(trainer, [local, param_bytes])
+    table = gather(trainer, [local, param_bytes, local_trainable, trainable_bytes])
     if trainer.rank != 0:
         return
 
     whole = meta_model(config)
+    from torchure.models.lora import apply_lora_config
+    apply_lora_config(whole, config)
     flops, flops_note = flops_per_token(config, whole)
     tokens_per_step = trainer.global_batch_size * data["seq_len"]
     steps = trainer.num_train_steps
@@ -135,7 +145,13 @@ def preflight(trainer) -> None:
     print(line("config", f"{config['run_name']} ({config['model']['name']}, {config['objective']['name']})"))
     print(line("mesh", f"{config['mesh'] or {'dp': 1}} = {trainer.world_size} ranks, "
                f"{config['parallelism']}, {trainer.dp_size} data ranks"))
-    print(line("parameters", f"{count_params(whole):,}"))
+    total_params = count_params(whole)
+    trainable_params = sum(p.numel() for p in whole.parameters() if p.requires_grad)
+    if trainable_params < total_params:
+        pct = 100.0 * trainable_params / max(total_params, 1)
+        print(line("parameters", f"{total_params:,} ({trainable_params:,} trainable, {pct:.2f}%)"))
+    else:
+        print(line("parameters", f"{total_params:,}"))
     print(line("accumulation steps", f"{accumulation} microbatches of {trainer.micro_batch_size} "
                f"x {data['seq_len']} per rank per optimizer step"))
     print(line("tokens per step", f"{tokens_per_step:,}"))
@@ -162,11 +178,11 @@ def preflight(trainer) -> None:
         print(line("eval", "off (eval.every is null)"))
     print(line("memory per rank", "params + grads + optimizer state "
                f"({state_note}); activations, gathered fsdp units and buffers are extra"))
-    for rank, (numel, nbytes) in enumerate(table):
+    for rank, (numel, nbytes, _t_numel, t_bytes) in enumerate(table):
         if state_tensors is None:
-            state, total = "?", f">= {size(2 * nbytes)}"
+            state, total = "?", f">= {size(nbytes + t_bytes)}"
         else:
-            state, total = size(state_tensors * nbytes), size((2 + state_tensors) * nbytes)
+            state, total = size(state_tensors * t_bytes), size(nbytes + (1 + state_tensors) * t_bytes)
         print(f"dry run:   rank {rank}: {int(numel):,} params stored = {size(nbytes)} "
-              f"+ grads {size(nbytes)} + optimizer {state} = {total}")
+              f"+ grads {size(t_bytes)} + optimizer {state} = {total}")
     print("dry run: ok. nothing was trained or written")

@@ -183,6 +183,9 @@ jobs:
       - name: "vlm pretrained weights against transformers: siglip tower, qwen3 decoder (no network)"
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: uv run --no-sync tests/vlm_pretrained.py
+      - name: "lora: wrap, merge, checkpointing, resharding (ddp / fsdp / pp), hf import/export (gloo, up to 2 ranks)"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: uv run --no-sync tests/lora.py
 
   # the newer parallelisms and the trainer end to end, as their own jobs so
   # the three run side by side. pinned to 4 cores on the dev box, tests/trainer.py

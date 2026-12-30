@@ -29,6 +29,12 @@ from torchure.dataloader.builder import build_dataloader
 from torchure.dataloader.mixture import MixtureLoader
 from torchure.dataloader.prefetcher import CUDAPrefetcher, move_batch
 from torchure.dataloader.replay import ReplayLoader, cached_eval, eval_sources
+from torchure.models.lora import (
+    has_lora,
+    lora_param_names,
+    non_trainable_keys,
+    save_adapter_only,
+)
 from torchure.objectives.autoregressive import SourceLoss
 from torchure.objectives.builder import build_objective
 from torchure.optimizer.builder import build_optimizer, build_scheduler
@@ -528,9 +534,12 @@ class Trainer:
         if resync:
             # (the step loop does it itself, before it logs the save's step)
             self._tp_resync(step)
+        adapter_only = save_adapter_only(self.config)
         if self._writes_model_state():
             layout = self._shard_layout()
-            self.checkpointer.save_model(self.model, step, layout)
+            self.checkpointer.save_model(
+                self.model, step, layout, only_trainable=adapter_only,
+            )
             self.checkpointer.save_optimizer(self.optimizer, step, layout, model=self.model)
         if self.rank == 0:
             self.checkpointer.save_scheduler(self.scheduler, step)
@@ -538,6 +547,7 @@ class Trainer:
                 {
                     "step": step,
                     "config": self.config,
+                    "adapter_only": adapter_only,
                     "wandb_id": self.wandb_run.id if self.wandb_run else None,
                     "attempt": self.record.id if self.record else None,
                     # Replay regenerates the held batch, even on a different mesh.
@@ -781,7 +791,21 @@ class Trainer:
         # count now, every tensor is looked up across all of them
         parts = self.checkpointer.parts_for(step, self.parallel.pp_size)
         layout = self._shard_layout()
-        self.checkpointer.load_model(self.model, step, layout, parts=parts)
+        if state.get("adapter_only"):
+            init = self.config["init_from"]
+            if not (init["hf"] or init["checkpoint"]):
+                saved_init = state.get("config", {}).get("init_from")
+                raise ValueError(
+                    f"checkpoint {step} saved adapters only and needs init_from to reload base "
+                    f"weights (original init_from: {saved_init})"
+                )
+            self._initialize_weights()
+            self.checkpointer.load_model(
+                self.model, step, layout, parts=parts,
+                ignore_missing=non_trainable_keys(self.model),
+            )
+        else:
+            self.checkpointer.load_model(self.model, step, layout, parts=parts)
         self._resume_optimizer(step, layout, parts)
 
         dp_rank = self.mesh.coordinate("dp")
@@ -834,9 +858,11 @@ class Trainer:
             step = source.latest() if init["step"] is None else source.valid_step(init["step"])
             if step is None:
                 raise ValueError(f"no complete initialization checkpoint in {path}")
+            lora_keys = lora_param_names(self.model) if has_lora(self.model) else None
             source.load_model(
                 self.model, step, self._shard_layout(),
                 parts=source.parts_for(step, self.parallel.pp_size),
+                ignore_missing=lora_keys,
             )
             self.parent_checkpoint = {"kind": "weights", "path": path, "step": step}
         elif init["hf"]:
@@ -865,12 +891,14 @@ class Trainer:
             if stored != requested:
                 raise ValueError(f"init_from.hf rope_scaling={stored}, model requests {requested}")
             params = dict(self.model.named_parameters())
+            lora_keys = lora_param_names(self.model) if has_lora(self.model) else None
             load_hf_weights(
                 self.model, init["hf"], model_name,
                 tensors=read_tensors(
                     reader, include=lambda name: hf_weight_key(name, model_name, params) in params,
                 ),
                 layout=self._shard_layout(),
+                ignore_missing=lora_keys,
             )
             self.parent_checkpoint = {
                 "kind": "hf", "path": init["hf"], "revision": getattr(reader, "revision", None),

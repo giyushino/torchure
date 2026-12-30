@@ -378,20 +378,23 @@ def _model_tensors(reader: Reader, model_name: str):
 @torch.no_grad()
 def load_hf_weights(model: nn.Module, location: str, model_name: str | None = None,
                     tensors=None, *, stream: bool = False,
-                    layout: ShardLayout | None = None) -> None:
+                    layout: ShardLayout | None = None,
+                    ignore_missing: set[str] | None = None) -> None:
     """
     copy the repo's weights into `model` (already built, any float dtype).
-    every parameter must be filled exactly once, with the stored shape.
+    every parameter (other than `ignore_missing`) must be filled exactly once,
+    with the stored shape.
     `tensors`: a read_tensors() of the location that is already running.
     model_name None = by the repo's config.json.
     """
     if model_name is None:
         model_name = hf_model_name(json.loads(open_repo(location).read("config.json")))
     params = dict(model.named_parameters())  # a tied weight appears once
+    ignore = set(ignore_missing) if ignore_missing else set()
     def key_of(name):
         return hf_weight_key(name, model_name, params)
 
-    missing = set(params)
+    missing = set(params) - ignore
     # a head filled from the embedding (hf_weight_key). an untied repo also
     # stores the real lm_head.weight, which wins in either file order
     borrowed = set()

@@ -45,6 +45,20 @@ SCHEMA = {
     "run_name": REQUIRED,
     "seed": 67,
     "model": {"name": REQUIRED, "config": FREE},
+    # Low-rank adaptation: wrap target nn.Linear layers, freeze base weights.
+    "lora": {
+        "enabled": False,
+        "r": 16,
+        "alpha": 32.0,
+        "dropout": 0.0,
+        # leaf linear names to wrap; null = default attention + mlp projections
+        "targets": None,
+        # dtype for frozen base weights ("bfloat16" | "float16" | "float32" | null = as built)
+        "base_dtype": None,
+        # false: checkpoints save only trainable LoRA weights (default when init_from is set);
+        # true: save full weights (default when init_from is unset)
+        "save_base": None,
+    },
     # Fresh optimizer, schedule and data. A later resume="auto" takes precedence.
     "init_from": {"checkpoint": None, "step": None, "hf": None},
     # axis sizes; see core/mesh.py build_mesh
@@ -163,6 +177,13 @@ DOCS = {
     "seed": ("int", "Seed for weight init (offset per shard cell) and the objective's noise."),
     "model.name": ("string", "Architecture, a key of `MODEL_REGISTRY` (see [model.config](#modelconfig))."),
     "model.config": ("object", "Constructor options of that architecture, checked against its signature."),
+    "lora.enabled": ("bool", "Wrap target linear layers with LoRA adapters (`models/lora.py`) and freeze all other weights."),
+    "lora.r": ("int", "Adapter rank."),
+    "lora.alpha": ("number", "LoRA scaling numerator (`delta` is scaled by `alpha / r`)."),
+    "lora.dropout": ("number", "Dropout probability on the LoRA branch input, in `[0, 1)`."),
+    "lora.targets": ("list of string or null", "Leaf `nn.Linear` attribute names to wrap; null = `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`."),
+    "lora.base_dtype": ("string or null", "Dtype to store frozen base weights in (`bfloat16`, `float16`, `float32`, null = as built)."),
+    "lora.save_base": ("bool or null", "Whether checkpoints include frozen base weights; null = false when `init_from` is set (adapter-only checkpoints) and true otherwise."),
     "init_from.checkpoint": ("string or null", "Run directory to load weights from, with a fresh optimizer, schedule and data stream. "
                              "A later `checkpointing.resume: \"auto\"` checkpoint takes precedence."),
     "init_from.step": ("int or null", "Step of `init_from.checkpoint` to load; null = its latest complete checkpoint."),
@@ -567,6 +588,25 @@ def _check_values(config: dict) -> None:
                f"optimizer.config.base {base!r}: expected 'muon' or 'adam'")
     ckpt = config["checkpointing"]
     init = config["init_from"]
+    lora = config["lora"]
+    expect(type(lora["enabled"]) is bool, "lora.enabled must be a boolean")
+    positive("lora.r", lora["r"])
+    number = lambda v: type(v) in (int, float)  # noqa: E731
+    expect(number(lora["alpha"]) and lora["alpha"] > 0, "lora.alpha must be a positive number")
+    expect(number(lora["dropout"]) and 0 <= lora["dropout"] < 1, "lora.dropout must be in [0, 1)")
+    expect(
+        lora["targets"] is None or (
+            isinstance(lora["targets"], list) and bool(lora["targets"])
+            and all(isinstance(t, str) and bool(t) for t in lora["targets"])
+        ),
+        "lora.targets must be null or a nonempty list of module names",
+    )
+    expect(
+        lora["base_dtype"] in (None, "float32", "bfloat16", "float16"),
+        f"lora.base_dtype {lora['base_dtype']!r}: expected null, 'float32', 'bfloat16' or 'float16'",
+    )
+    expect(lora["save_base"] is None or type(lora["save_base"]) is bool,
+           "lora.save_base must be null or a boolean")
     expect(not (init["checkpoint"] and init["hf"]), "init_from needs checkpoint or hf, not both")
     for key in ("checkpoint", "hf"):
         expect(init[key] is None or isinstance(init[key], str) and bool(init[key]),
@@ -574,6 +614,11 @@ def _check_values(config: dict) -> None:
     expect(init["step"] is None or (
         init["checkpoint"] and type(init["step"]) is int and init["step"] >= 0
     ), "init_from.step requires init_from.checkpoint and a nonnegative integer")
+    if lora["enabled"] and lora["save_base"] is False:
+        expect(
+            bool(init["hf"] or init["checkpoint"]),
+            "lora.save_base=false requires init_from.hf or init_from.checkpoint so resume can reload base weights",
+        )
     if init["hf"]:
         from torchure.models.hf_import import IMPORTERS
         expect(config["model"]["name"] in IMPORTERS,
@@ -585,7 +630,6 @@ def _check_values(config: dict) -> None:
     for key in ("keep_last_n", "stop_check_every"):
         if ckpt[key] is not None:
             positive(f"checkpointing.{key}", ckpt[key])
-    number = lambda v: type(v) in (int, float)  # noqa: E731
     expect(ckpt["stop_check_seconds"] is None or number(ckpt["stop_check_seconds"]) and ckpt["stop_check_seconds"] > 0,
            "checkpointing.stop_check_seconds must be null or a positive number")
     perf, monitor = config["perf"], config["monitor"]
@@ -708,6 +752,11 @@ REFUSED = {
         "inputs would never reach the embedding on stage 0 (earlier stages run the model on the "
         "clean input_ids), and flow_matching's model has no pipeline plan",
     ),
+    "lora+tp": (
+        "`lora.enabled: true` with `mesh.tp > 1`",
+        "LoRA with tensor parallel (mesh.tp > 1) is unsupported: tensor parallel shards plain "
+        "nn.Linear weights directly and does not shard low-rank adapter matrices",
+    ),
 }
 
 
@@ -747,6 +796,7 @@ def validate(config: dict, world_size: int) -> None:
 
     tp, ep = mesh.get("tp", 1), mesh.get("ep", 1)
     cp, pp = mesh.get("cp", 1), mesh.get("pp", 1)
+    expect(not (config["lora"]["enabled"] and tp > 1), REFUSED["lora+tp"][1])
     expect(config["parallelism"] != "fsdp" or mesh.get("dp_shard", 1) > 1,
            "parallelism 'fsdp' needs mesh.dp_shard > 1; use 'ddp' for pure replication")
     expect(cp == 1 or ep == 1, REFUSED["cp+ep"][1])

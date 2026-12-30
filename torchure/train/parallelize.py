@@ -7,6 +7,7 @@ from torchure.core.grad_helper import clip_grad_norm
 from torchure.core.mesh import Mesh
 from torchure.core.meta import materialize
 from torchure.models.builder import build_model
+from torchure.models.lora import apply_lora_config, has_lora, init_lora_weights
 from torchure.parallelism.context_parallel import CP
 from torchure.parallelism.data_parallel import DDP
 from torchure.parallelism.expert_parallel import EP
@@ -72,14 +73,18 @@ class ParallelContext:
         sharded = self.parallelism == "fsdp" or self.tp_size > 1 or self.ep_size > 1
         if not sharded and self.pp_size == 1:
             model = build_model(model_cfg["name"], model_cfg["config"])
+            apply_lora_config(model, self.config)
             model.to(self.device)
             model.init_weights()
+            if has_lora(model):
+                init_lora_weights(model)
             self.cp = self._context_parallelize(model)
             self._parallelize(model)
             return model
 
         with torch.device("meta"):
             model = build_model(model_cfg["name"], model_cfg["config"])
+            apply_lora_config(model, self.config)
         self.pp = self._pipeline_parallelize(model)
         self.tp = self._tensor_parallelize(model)
         self.cp = self._context_parallelize(model)
@@ -104,6 +109,7 @@ class ParallelContext:
         model_cfg = self.config["model"]
         with torch.device("meta"):
             model = build_model(model_cfg["name"], model_cfg["config"])
+            apply_lora_config(model, self.config)
         self.pp = self._pipeline_parallelize(model)
         self.tp = self._tensor_parallelize(model)
         self.cp = self._context_parallelize(model)
@@ -116,7 +122,11 @@ class ParallelContext:
         shape as it is under ddp; under fsdp its rows are split over
         dp_shard, padded up to a whole row per rank (fsdp2.py).
         """
-        shards = self.mesh.size("dp_shard") if self.parallelism == "fsdp" else 1
+        shards = (
+            self.mesh.size("dp_shard")
+            if self.parallelism == "fsdp" and param.requires_grad
+            else 1
+        )
         rows = param.shape[0] if param.dim() else 1
         return -(-rows // shards) * (param.numel() // max(rows, 1))
 
@@ -327,6 +337,8 @@ class ParallelContext:
         cell = cell * self.ep_size + (self.mesh.coordinate("ep") if self.ep else 0)
         torch.manual_seed(self.seed + cell)
         model.init_weights()
+        if has_lora(model):
+            init_lora_weights(model)
         if self.parallelism == "fsdp":
             self.dp.finish_init()
         if self.tp is not None:

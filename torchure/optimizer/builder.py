@@ -9,6 +9,7 @@ learned queries, log-rates) are exempt, whatever their shape.
 import torch.nn as nn
 import torch.optim as optim
 
+from torchure.models.lora import LoRALinear
 from torchure.models.moe import GroupedLinear
 
 from torchure.checkpoint.layout import UNSHARDED, ShardLayout
@@ -49,27 +50,32 @@ def _matrix_params(
     for name, module in model.named_modules():
         if not isinstance(module, (nn.Linear, GroupedLinear)):
             continue
-        weight = module.weight
-        if name.rpartition(".")[2] == "lm_head" or id(weight) in embeddings or not weight.requires_grad:
-            continue
-        # a cut over a leading dim (expert parallel, fsdp of an expert bank)
-        # keeps each matrix whole. a cut through the matrix leaves this rank a
-        # piece of it, and neither orthogonalization nor uncoordinated norm
-        # reduction applies across arbitrary axes
-        cuts = [
-            (layout.axes[axis] if layout.axes else None, dim % weight.dim())
-            for axis, dim in layout.splits.get(id(weight), ())
-            if dim % weight.dim() >= weight.dim() - 2
-        ]
-        if cuts and (cuts != [(_ROW_SHARD_AXIS, 0)] or mesh is None):
-            raise ValueError(
-                f"{opt_name} needs each weight matrix whole on its rank, or cut by rows over "
-                f"{_ROW_SHARD_AXIS} alone (fsdp), but {name}.weight is sharded along dim "
-                f"{cuts[0][1]} over {cuts[0][0] or 'an unnamed axis'}: tensor parallel isn't supported"
-            )
-        if cuts:
-            rows[id(weight)] = layout.shapes[id(weight)][0]
-        out.add(id(weight))
+        candidates = (
+            [("lora_a", module.lora_a), ("lora_b", module.lora_b)]
+            if isinstance(module, LoRALinear)
+            else [("weight", module.weight)]
+        )
+        for attr, weight in candidates:
+            if name.rpartition(".")[2] == "lm_head" or id(weight) in embeddings or not weight.requires_grad:
+                continue
+            # a cut over a leading dim (expert parallel, fsdp of an expert bank)
+            # keeps each matrix whole. a cut through the matrix leaves this rank a
+            # piece of it, and neither orthogonalization nor uncoordinated norm
+            # reduction applies across arbitrary axes
+            cuts = [
+                (layout.axes[axis] if layout.axes else None, dim % weight.dim())
+                for axis, dim in layout.splits.get(id(weight), ())
+                if dim % weight.dim() >= weight.dim() - 2
+            ]
+            if cuts and (cuts != [(_ROW_SHARD_AXIS, 0)] or mesh is None):
+                raise ValueError(
+                    f"{opt_name} needs each weight matrix whole on its rank, or cut by rows over "
+                    f"{_ROW_SHARD_AXIS} alone (fsdp), but {name}.{attr} is sharded along dim "
+                    f"{cuts[0][1]} over {cuts[0][0] or 'an unnamed axis'}: tensor parallel isn't supported"
+                )
+            if cuts:
+                rows[id(weight)] = layout.shapes[id(weight)][0]
+            out.add(id(weight))
     return out, RowShards(mesh, _ROW_SHARD_AXIS, rows) if rows else None
 
 
@@ -87,6 +93,12 @@ def build_optimizer(
         for module in model.modules()
         if isinstance(module, _DECAYED_MODULES) and module.weight is not None
     }
+    decayed.update(
+        id(p)
+        for module in model.modules()
+        if isinstance(module, LoRALinear)
+        for p in (module.lora_a, module.lora_b)
+    )
     params = [p for p in model.parameters() if p.requires_grad]
     decay_params = [p for p in params if id(p) in decayed]
     nodecay_params = [p for p in params if id(p) not in decayed]

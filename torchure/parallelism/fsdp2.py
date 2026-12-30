@@ -304,6 +304,13 @@ class FSDP:
             st.sharded[st.valid:].zero_()
             if st.replicate_dim is not None:
                 broadcast(st.sharded, self.mesh, st.replicate_dim, src=0)
+        # frozen params are unsharded replicas; sync from shard 0 so per-cell
+        # meta init doesn't leave ranks with different frozen weights
+        for param in self.model.parameters():
+            if not param.requires_grad:
+                broadcast(param.detach(), self.mesh, self.shard_dim, src=0)
+                if self._replicate_dim(param) is not None:
+                    broadcast(param.detach(), self.mesh, self._replicate_dim(param), src=0)
         for buf in self.model.buffers():
             broadcast(buf, self.mesh, self.shard_dim, src=0)
             if self.replicate_size > 1:
